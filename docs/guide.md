@@ -994,7 +994,7 @@ blocks a second:
 
 ### The spawn point
 
-The **Spawn point** tool (in the Navigate group), as WorldPainter's Spawn tool, sets where players appear the first time they join the world. Click the 2D map or a 3D view: the spawn point goes on the ground of that column, or on the water over it, as one step to undo. A pin marks it on the map and in the 3D views (in the accent colour while the tool is in hand); drag it on the map to move it. With the Pan tool or this one, a right-click on the map opens a menu with **Set spawn here**. The spawn point is in the Overworld; **File ▸ World Information…** shows and sets its numbers, and the export's **Spawn point** can still set another for one export.
+The **Spawn point** tool (in the Navigate group), as WorldPainter's Spawn tool, sets where players appear the first time they join the world. Click the 2D map or a 3D view: the spawn point goes on the ground of that column, or on the water over it, as one step to undo. A pin marks it on the map and in the 3D views (in the accent colour while the tool is in hand); drag it on the map to move it. With the Pan tool or this one, a right-click on the map opens a menu with **Set spawn here** and **Go there in 3D**, which brings the 3D view (its camera, or its player) to that place. The spawn point is in the Overworld; **File ▸ World Information…** shows and sets its numbers, and the export's **Spawn point** can still set another for one export.
 
 ## Noise painting
 
