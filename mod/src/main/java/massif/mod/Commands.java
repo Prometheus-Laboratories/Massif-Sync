@@ -77,6 +77,28 @@ final class Commands<S> {
 			b.events = v;
 			s.sendFeedback(Component.translatable(v ? "massif.events.on" : "massif.events.off"));
 		}));
+		root.then(toggle("collab", (b, s, v) -> {
+			b.collab(v);
+			s.sendFeedback(Component.translatable(v ? "massif.collab.on" : "massif.collab.off"));
+		}));
+		LiteralArgumentBuilder<S> invite = literal("invite");
+		// Alone: Massif's own invite link, when it hosts the map (singleplayer).
+		invite.executes(c -> {
+			Source s = source.apply(c.getSource());
+			Path file = s.getClient().gameDirectory.toPath().resolve("massif-link").resolve("invite.txt");
+			try {
+				String link = Files.readString(file).trim();
+				s.sendFeedback(Component.translatable("massif.invite.link", Component.literal(link).withStyle(st -> st.withColor(0x55FFFF).withUnderlined(true).withClickEvent(new net.minecraft.network.chat.ClickEvent.CopyToClipboard(link)))));
+			} catch (IOException e) {
+				s.sendError(Component.translatable("massif.invite.no_link"));
+			}
+			return 1;
+		});
+		invite.then(RequiredArgumentBuilder.<S, String>argument("player", StringArgumentType.word())
+			.executes(c -> invite(StringArgumentType.getString(c, "player"), false))
+			.then(literal("editor").executes(c -> invite(StringArgumentType.getString(c, "player"), false)))
+			.then(literal("viewer").executes(c -> invite(StringArgumentType.getString(c, "player"), true))));
+		root.then(invite);
 		root.then(on("launch", (b, s) -> {
 			if (b.request != null) b.launch(s.getClient());
 			else b.request(s.getClient());
@@ -118,6 +140,7 @@ final class Commands<S> {
 			return 1;
 		});
 		admin.then(literal("allow").then(word("player", (s, p) -> permit(p, 1))));
+		admin.then(literal("viewer").then(word("player", (s, p) -> permit(p, 2))));
 		admin.then(literal("deny").then(word("player", (s, p) -> permit(p, 0))));
 		admin.then(literal("default").then(word("player", (s, p) -> permit(p, -1))));
 		admin.then(literal("newcomers")
@@ -183,6 +206,14 @@ final class Commands<S> {
 			b.request(s.getClient(), whole);
 			s.sendFeedback(b.status);
 		}
+	}
+
+	private static int invite(String player, boolean viewer) {
+		var m = Net.op("invite");
+		m.putString("player", player);
+		m.putBoolean("viewer", viewer);
+		Bridge.toServer(m);
+		return 1;
 	}
 
 	/** {@code player}: a name, or none for those not decided for. */
