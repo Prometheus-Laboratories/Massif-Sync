@@ -166,8 +166,15 @@ thread_local! {
     static COVER_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// How far from the middle of the view the covers' plants are drawn as they
+/// are in the game, in blocks: a tile of them is as heavy as its land. Past
+/// it they colour the ground they grow on.
+const PLANTS_REACH: f64 = 192.0;
+
 /// In a face's `dir`: see [`Face`].
 const GROWN: u8 = 1 << 6;
+/// The `dir` of a face of a model: see [`Face`].
+const MODEL: u8 = 7;
 
 /// One face, drawn as an instanced quad. Positions are in blocks from the
 /// north-west corner of the chunk.
@@ -183,6 +190,9 @@ const GROWN: u8 = 1 << 6;
 /// A side whose grass its biome tints is one block high and has [`GROWN`] in
 /// `dir`: `h` and the colour's alpha hold its [`Skin::grown`] (red and green,
 /// then blue).
+///
+/// A face of a model ([`MODEL`] in `dir`) is the `len`th of the model of
+/// `mat`, in the block `x`, `y`, `z`, tinted by its colour.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct Face {
@@ -240,6 +250,17 @@ pub struct ChunkFaces {
     /// The floors and ceilings of the caves under the ground, drawn through
     /// it while the X-ray is on.
     pub xray: Vec<Face>,
+    /// The blocks that are no whole cubes, a face of their model each.
+    pub models: Vec<Face>,
+    /// The covers' plants are among them (see [`PLANTS_REACH`]).
+    pub planted: bool,
+}
+
+impl ChunkFaces {
+    /// Those always drawn.
+    fn count(&self) -> usize {
+        self.solid.len() + self.water.len() + self.models.len()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -906,13 +927,7 @@ impl Colors<'_> {
                 let state = &self.reg.block(block).state;
                 let grass = state.split('[').next().is_some_and(|n| n.ends_with("grass_block")) && !state.contains("snowy=true");
                 let grown = if grass { top } else { bare };
-                if let Some(def) = self.reg.cover(cover)
-                    && !def.hidden
-                    && !(depth > 0 && self.lava)
-                    && (!def.soil_only || massif_core::registry::is_soil(&self.reg.block(block).state))
-                    && let Some(g) = def.growth(x, z, self.seed)
-                    && def.grows_at(&g, depth)
-                {
+                if let Some((def, g)) = self.grown(cover, block, x, z, depth) {
                     let truth = |p: &str| self.truth.as_ref().zip(biome).and_then(|(t, b)| t.state(p, b, y1)).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8));
                     let plant = def.plants.get(g.plant).and_then(|p| truth(&p.0).or_else(|| massif_core::registry::plant_color(&p.0))).unwrap_or(def.color);
                     let k = 0.75;
@@ -961,6 +976,25 @@ impl Colors<'_> {
         let p = &def.plants.get(g.plant)?.0;
         let truth = self.truth.as_ref().and_then(|t| t.state(p, self.auto.resolve(self.reg, sample, self.sea), y)).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8));
         Some(truth.or_else(|| massif_core::registry::plant_color(p)).unwrap_or(def.color))
+    }
+
+    /// What cover `cover` grows on `block` at `(x, z)`, `depth` blocks under
+    /// water (0: dry).
+    fn grown(&self, cover: u16, block: BlockId, x: i32, z: i32, depth: i32) -> Option<(&massif_core::registry::CoverDef, massif_core::registry::Growth)> {
+        let def = self.reg.cover(cover).filter(|d| !d.hidden && !(depth > 0 && self.lava) && (!d.soil_only || massif_core::registry::is_soil(&self.reg.block(block).state)))?;
+        def.growth(x, z, self.seed).filter(|g| def.grows_at(g, depth)).map(|g| (def, g))
+    }
+
+    /// The colour a model tinted by `tint` takes in the column's biome.
+    fn model_tint(&self, tint: massif_assets::Tint, sample: &Sample) -> [u8; 3] {
+        use massif_assets::Tint;
+        let biome = || self.reg.biome(massif_core::BiomeId(self.auto.resolve(self.reg, sample, self.sea)));
+        match tint {
+            Tint::Grass => biome().grass,
+            Tint::Foliage => biome().foliage,
+            _ => None,
+        }
+        .unwrap_or(tint.color())
     }
 
     /// Whether a column's walls are its colour all the way down (what the
@@ -1129,13 +1163,16 @@ fn xray_color(y: i32, min_y: i32, top: i32) -> [u8; 4] {
 /// faces of the others and of its water.
 pub fn build_tile(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: TilePos, style: Style) -> TileBuild {
     profiling::scope!("3D build tile");
-    build_tile_part(dim, reg, sea, seed, tile, style, None)
+    build_tile_part(dim, reg, sea, seed, tile, style, None, None)
 }
 
 /// [`build_tile`], or with `every` only the traced columns at the middle of
 /// each `every` × `every` square of the tile, without faces: what a coarse
-/// cell of the grid keeps of it (see [`build_coarse`]).
-fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: TilePos, style: Style, every: Option<usize>) -> TileBuild {
+/// cell of the grid keeps of it (see [`build_coarse`]). With `seen`, its
+/// blocks that are no whole cubes by these models, if they are this
+/// registry's, and its covers' plants too when it says so, near the eyes.
+#[allow(clippy::too_many_arguments)]
+fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: TilePos, style: Style, every: Option<usize>, seen: Option<(&crate::textures::Models, bool)>) -> TileBuild {
     // The streams painted near it drawn as the export makes them: their bed
     // cut, their water, on a copy of the tiles around.
     let baked = crate::streams_ui::excerpt(dim, tile, &reg.streams);
@@ -1177,6 +1214,59 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
     };
     let (min_y, max_y) = (dim.min_y, dim.max_y);
     let clamp16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    // The blocks that are no whole cubes go out of the columns, whose faces
+    // beside them then show, and are drawn by their models; the plants of the
+    // covers with them, where the ground they grow on is left bare.
+    let plants = seen.is_some_and(|s| s.1);
+    let models = seen.map(|s| s.0).filter(|m| matches!(style.mode, MapMode::Terrain | MapMode::TrueColour) && m.key == crate::textures::materials_key(reg));
+    let mut shaped: Vec<(usize, usize, i32, i32, u16)> = Vec::new();
+    let mut bare = vec![false; n * n];
+    if let Some(models) = models {
+        let of_terrain: Vec<u16> = reg.terrains.iter().map(|t| match t.strata.as_slice() {
+            // One block however deep: what an import keeps block by block.
+            [s] if s.depth.0 >= 4096 && s.blocks.len() == 1 => material(s.blocks[0].0.0 as u32),
+            _ => 0,
+        }).collect();
+        let spans = std::mem::take(&mut grid.spans);
+        let mut from = 0;
+        for c in 0..grid.w * grid.d {
+            let to = grid.offsets[c + 1] as usize;
+            let (i, j) = ((c % grid.w) as i32 - ring, (c / grid.w) as i32 - ring);
+            for s in &spans[from..to] {
+                let m = if s.color.is_some() { s.mat } else { of_terrain.get(s.terrain as usize).copied().unwrap_or(0) };
+                if m == 0 || s.y0 <= min_y || models.model(m).is_none() {
+                    grid.spans.push(*s);
+                } else if (0..n as i32).contains(&i) && (0..n as i32).contains(&j) {
+                    shaped.push((i as usize, j as usize, s.y0, s.y1, m));
+                }
+            }
+            grid.offsets[c + 1] = grid.spans.len() as u32;
+            from = to;
+        }
+        let stepped: std::collections::HashSet<(usize, usize)> = smoothed.iter().map(|p| (p.0, p.1)).collect();
+        for (j, i) in (0..n).flat_map(|j| (0..n).map(move |i| (j, i))).filter(|_| plants) {
+            let (x, z) = (cx + i as i32, cz + j as i32);
+            let c = grid.cell(x, z);
+            let spans = grid.spans(x, z);
+            let Some(k) = spans.iter().rposition(|s| s.color.is_none()).filter(|_| grid.cover[c] != 0 && !stepped.contains(&(i, j))) else { continue };
+            let s = spans[k];
+            let block = colors.mat.block(&Span { y0: s.y0, y1: s.y1, terrain: TerrainId(s.terrain), top: s.y1 as f32 }, x, s.y1 - 1, z, false);
+            let depth = if grid.fluid[c] == i32::MIN { 0 } else { (grid.fluid[c] - s.y1).max(0) };
+            // Snow and lava, and covers as thick as the ground's precise
+            // height asks, colour the ground only.
+            let Some((def, g)) = colors.grown(grid.cover[c], block, x, z, depth).filter(|(d, _)| !d.changes_water() && !d.smooth) else { continue };
+            let Some(m) = models.plant(grid.cover[c], g.plant, false) else { continue };
+            let top = s.y1 + def.plant_height(&g);
+            if spans.get(k + 1).is_some_and(|o| o.y0 < top) || shaped.iter().rev().take_while(|b| (b.0, b.1) == (i, j)).any(|b| b.2 < top && b.3 > s.y1) {
+                continue;
+            }
+            bare[j * n + i] = true;
+            match models.plant(grid.cover[c], g.plant, true) {
+                Some(upper) => shaped.extend([(i, j, s.y1, s.y1 + 1, m), (i, j, s.y1 + 1, s.y1 + 2, upper)]),
+                None => shaped.push((i, j, s.y1, top, m)),
+            }
+        }
+    }
     // A column the tracer draws: one span from the bottom of the world.
     let traced = |x: i32, z: i32| {
         let s = grid.spans(x, z);
@@ -1225,7 +1315,7 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
                             _ if grid.fluid[c] != i32::MIN => (grid.fluid[c] - s.y1).max(0),
                             _ => 0,
                         };
-                        let skin = colors.top(s.terrain, s.y0, s.y1, x, z, slope, &sample, if on_top { cover } else { 0 }, depth);
+                        let skin = colors.top(s.terrain, s.y0, s.y1, x, z, slope, &sample, if on_top && !bare[j as usize * n + i as usize] { cover } else { 0 }, depth);
                         match density.get(j as usize * n + i as usize) {
                             // The land tinted by its density, its blocks'
                             // pictures left out for the tint to show.
@@ -1610,6 +1700,16 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
                     continue;
                 }
                 if let Some(color) = colors.floating(grid.cover[g], x, z, &grid.top[g], hi + 1, hi + 1 - ground[g]) {
+                    // Reeds drawn from their foot up.
+                    if bare[c] {
+                        continue;
+                    }
+                    if let Some(models) = models.filter(|_| plants)
+                        && let Some(m) = reg.cover(grid.cover[g]).filter(|d| d.on_water).and_then(|d| d.growth(x, z, seed as u64)).and_then(|p| models.plant(grid.cover[g], p.plant, false))
+                    {
+                        shaped.push((i, j, hi + 1, hi + 2, m));
+                        continue;
+                    }
                     out.solid.push(face(i as u8, j as u8, part(UP, 1), 1, clamp16(hi + 1), 1, rgba(color, 255), 0));
                 }
             }
@@ -1641,6 +1741,14 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
             }
         }
     }
+    if let Some(models) = models {
+        for (i, j, y0, y1, m) in shaped {
+            let Some((faces, tint)) = models.model(m) else { continue };
+            let color = rgba(colors.model_tint(tint, &grid.top[grid.cell(cx + i as i32, cz + j as i32)]), 255);
+            out.models.extend((y0..y1).flat_map(|y| (0..faces).map(move |k| face(i as u8, j as u8, MODEL, k, clamp16(y), 0, color, m))));
+        }
+    }
+    out.planted = plants;
     TileBuild {
         heights,
         colors: column_colors,
@@ -1951,6 +2059,34 @@ struct VertexOut {
     @location(5) @interpolate(flat) grown: vec4<f32>,
 };
 
+fn quad_texel(k: u32) -> vec4<f32> {
+    return textureLoad(quads, vec2<i32>(i32(k % 1024u), i32(k / 1024u)), 0);
+}
+
+/// A corner of a face of a model: where it is on its texture in `color` (z:
+/// 1 when it is lit by the way it faces), its layer in `mat`, its tint in
+/// `grown`.
+fn model_vertex(vi: u32, f: FaceIn) -> VertexOut {
+    let first = u32(quad_texel(f.mat.x).x) + f.xz_dir_len.w * 5u;
+    let face = quad_texel(first + 4u);
+    // Corners 0 1 2, 0 2 3.
+    let corner = quad_texel(first + ((0x320210u >> (4u * vi)) & 3u));
+    let slot = i32(f.mat.y);
+    let tile = textureLoad(chunk_tiles, vec2<i32>(slot % 256, slot / 256), 0).xy;
+    let at = vec3<f32>(f32(tile.x * 128 - i32(g.eye.w)) + f32(f.xz_dir_len.x), f32(f.y_h.x), f32(tile.y * 128 - i32(g.cam_k.w)) + f32(f.xz_dir_len.y));
+    let flags = u32(face.w);
+    let uv = u32(corner.w);
+    var out: VertexOut;
+    out.world = at + corner.xyz;
+    out.clip = g.view_proj * vec4<f32>(out.world, 1.0);
+    out.normal = face.xyz;
+    out.color = vec4<f32>(f32(uv >> 12u) / 2048.0, f32(uv & 4095u) / 2048.0, f32((flags >> 17u) & 1u), 1.0);
+    out.water = 0.0;
+    out.mat = flags & 65535u;
+    out.grown = vec4<f32>(select(vec3<f32>(1.0), f.color.rgb, (flags & 65536u) != 0u), 0.0);
+    return out;
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, f: FaceIn) -> VertexOut {
     // Corners (0,0) (1,0) (1,1) (0,0) (1,1) (0,1): two triangles.
@@ -1965,6 +2101,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, f: FaceIn) -> VertexOut {
     let x = f32(f.xz_dir_len.x);
     let z = f32(f.xz_dir_len.y);
     let len = f32(f.xz_dir_len.w);
+    if (MODEL) {
+        return model_vertex(vi, f);
+    }
     let y = f32(f.y_h.x) + select(0.0, part, half && dir == 0u);
     // A side with its grass's colour: one block high (see `Face`).
     let grown = (f.xz_dir_len.z & 64u) != 0u;
@@ -2099,6 +2238,29 @@ fn game_fragment(in: VertexOut, n: vec3<f32>, d: f32) -> vec4<f32> {
     return vec4<f32>(mix(c, cl.rgb, cl.a), in.color.a);
 }
 
+/// A model's face: its texture, holes left out, tinted, in the light of the
+/// look (in flat colours, the mean of its texture).
+fn model_fragment(in: VertexOut, n: vec3<f32>, d: f32) -> vec4<f32> {
+    let view = normalize(in.world - g.eye.xyz);
+    let uv = clamp(in.color.xy, vec2<f32>(0.001), vec2<f32>(0.999));
+    let tex = texel(in.mat, uv, tex_lod(d, abs(dot(n, view))));
+    if (tex.a < 0.25) {
+        discard;
+    }
+    var base = tex.rgb;
+    if (!TEXTURED) {
+        base = texel(in.mat, uv, 4.0).rgb;
+    }
+    base = base * to_linear(in.grown.rgb);
+    let lit = select(vec3<f32>(0.0, 1.0, 0.0), n, in.color.z > 0.5);
+    if (GAME_LOOK) {
+        let c = game_marks(game_light(base, lit, 1.0, d), in.world, n, d);
+        let cl = game_clouds(g.eye.xyz, view, d);
+        return vec4<f32>(mix(c, cl.rgb, cl.a), 1.0);
+    }
+    return vec4<f32>(shade_lit(base, lit, d, 1.0), 1.0);
+}
+
 /// A random number in -1..1 for each cell `c` of a grid.
 fn cell_hash(c: vec2<i32>) -> f32 {
     var h = (bitcast<u32>(c.x) * 0x8da6b343u) ^ (bitcast<u32>(c.y) * 0xd8163841u);
@@ -2146,6 +2308,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Blocks across a pixel, here (before any branch: derivatives need
     // every pixel of the quad).
     let fw = max(length(dpdx(in.world.xz)), length(dpdy(in.world.xz)));
+    if (MODEL) {
+        return model_fragment(in, n, d);
+    }
     if (GAME_LOOK) {
         return game_fragment(in, n, d);
     }
@@ -3149,9 +3314,8 @@ struct Range {
 /// solid faces and water.
 struct GpuChunk {
     slot: u16,
-    solid: Option<Range>,
-    water: Option<Range>,
-    xray: Option<Range>,
+    /// Solid, water, x-ray and models.
+    ranges: [Option<Range>; 4],
 }
 
 /// One vertex buffer holding the faces of many chunks, each a range of it:
@@ -3272,6 +3436,7 @@ struct MadeAtlas {
     atlas: wgpu::TextureView,
     materials: wgpu::TextureView,
     colors: wgpu::TextureView,
+    quads: wgpu::TextureView,
     /// Materials, and bytes of memory taken.
     count: u32,
     bytes: u64,
@@ -3289,6 +3454,8 @@ pub struct Renderer3d {
     copier: Option<crate::view_image::Copier>,
     /// In each [`Look`].
     opaque_pipeline: [wgpu::RenderPipeline; 3],
+    /// The faces of models, their textures' holes left out.
+    model_pipeline: [wgpu::RenderPipeline; 3],
     water_pipeline: [wgpu::RenderPipeline; 3],
     /// The same under the Shaders, the water marked in the frame (see
     /// `fs_post`).
@@ -3321,8 +3488,8 @@ pub struct Renderer3d {
     chunk_group: wgpu::BindGroup,
     slot_tiles: Vec<[i32; 2]>,
     free_slots: Vec<u16>,
-    /// The faces of every chunk: solid, then water.
-    arenas: [Vec<Arena>; 3],
+    /// The faces of every chunk: solid, water, x-ray, models.
+    arenas: [Vec<Arena>; 4],
     terrain: wgpu::Buffer,
     palette: wgpu::Texture,
     /// The blocks of every colour pair (see [`Skin`]).
@@ -3378,9 +3545,12 @@ impl Renderer3d {
                 source: wgpu::ShaderSource::Wgsl(Cow::Owned(format!("const GAME_LOOK: bool = {game};\nconst TEXTURED: bool = {textured};\n{GLOBALS_WGSL}{}{body}", crate::textures::LOOK_WGSL))),
             })
         };
-        // The meshes twice more: solid, and water (its surface a little
-        // below its blocks' tops, see-through).
-        let (solid_wgsl, water_wgsl) = (format!("const WATER: bool = false;\n{MESH_WGSL}"), format!("const WATER: bool = true;\n{MESH_WGSL}"));
+        // The meshes three times: solid, water (its surface a little below
+        // its blocks' tops, see-through), and models (their textures have
+        // holes, which would cost the solid faces their early depth test).
+        let mesh_wgsl = |water: bool, model: bool| format!("const WATER: bool = {water};\nconst MODEL: bool = {model};\n{MESH_WGSL}");
+        let (solid_wgsl, water_wgsl, model_wgsl) = (mesh_wgsl(false, false), mesh_wgsl(true, false), mesh_wgsl(false, true));
+        let model_shaders = Look::ALL.map(|look| shader("massif 3d models", &model_wgsl, look));
         let mesh_shaders = Look::ALL.map(|look| shader("massif 3d meshes", &solid_wgsl, look));
         let water_shaders = Look::ALL.map(|look| shader("massif 3d water", &water_wgsl, look));
         let trace_shaders = Look::ALL.map(|look| shader("massif 3d tracer", TRACE_WGSL, look));
@@ -3451,6 +3621,7 @@ impl Renderer3d {
                 texture(2, uint, wgpu::TextureViewDimension::D2),
                 texture(3, wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2),
                 texture(4, wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX, ..texture(5, wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2) },
             ],
         });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3593,6 +3764,7 @@ impl Renderer3d {
             })
         };
         let opaque_pipeline = mesh_shaders.each_ref().map(|m| pipeline("massif 3d opaque", wgpu::BlendState::REPLACE, true, wgpu::CompareFunction::Greater, Some(wgpu::Face::Back), m));
+        let model_pipeline = model_shaders.each_ref().map(|m| pipeline("massif 3d models", wgpu::BlendState::REPLACE, true, wgpu::CompareFunction::Greater, Some(wgpu::Face::Back), m));
         let water_pipeline = water_shaders.each_ref().map(|m| pipeline("massif 3d water", wgpu::BlendState::ALPHA_BLENDING, false, wgpu::CompareFunction::Greater, None, m));
         // Under the Shaders the water takes the alpha of the frame away, which
         // the opaque draw left at 1: their pass tells it by that.
@@ -3701,6 +3873,7 @@ impl Renderer3d {
             queue: queue.clone(),
             samples,
             opaque_pipeline,
+            model_pipeline,
             water_pipeline,
             water_marked_pipeline,
             xray_pipeline,
@@ -3721,7 +3894,7 @@ impl Renderer3d {
             chunk_group,
             slot_tiles: Vec::new(),
             free_slots: Vec::new(),
-            arenas: [Vec::new(), Vec::new(), Vec::new()],
+            arenas: Default::default(),
             terrain,
             palette,
             pair_mats,
@@ -3860,12 +4033,41 @@ impl Renderer3d {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        // The models: a texel a material, where its faces start; five a face,
+        // its corners (w: where on the texture, 2,048ths, 12 bits each way),
+        // then the way it faces and its layer (17th bit: tinted, 18th: lit).
+        // Past what the texture holds, a face of no size.
+        let most = ROW * device.limits().max_texture_dimension_2d as usize;
+        let mut quads = vec![[0f32; 4]; atlas.quads.len()];
+        for (k, faces) in atlas.quads.iter().enumerate() {
+            quads[k][0] = quads.len() as f32;
+            for q in faces {
+                quads.extend((0..4).map(|i| [q.at[i][0], q.at[i][1], q.at[i][2], (((q.uv[i][0] * 2048.0) as u32) << 12 | (q.uv[i][1] * 2048.0) as u32) as f32]));
+                quads.push([q.normal[0], q.normal[1], q.normal[2], (q.layer as u32 | (q.tinted as u32) << 16 | (q.shade as u32) << 17) as f32]);
+            }
+        }
+        quads.truncate(most);
+        let rows = quads.len().div_ceil(ROW).max(1);
+        quads.resize(rows * ROW, [0.0; 4]);
+        let extent = wgpu::Extent3d { width: ROW as u32, height: rows as u32, depth_or_array_layers: 1 };
+        let models = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("massif 3d models"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(models.as_image_copy(), bytemuck::cast_slice(&quads), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ROW as u32 * 16), rows_per_image: Some(rows as u32) }, extent);
         // Each layer and its levels of detail (a third more), the tables.
-        let bytes = layers as u64 * (SIDE * SIDE * 4) as u64 * 4 / 3 + (w * h * 12) as u64;
+        let bytes = layers as u64 * (SIDE * SIDE * 4) as u64 * 4 / 3 + (w * h * 12) as u64 + (quads.len() * 16) as u64;
         MadeAtlas {
             atlas: array,
             materials: materials.create_view(&wgpu::TextureViewDescriptor::default()),
             colors: colors.create_view(&wgpu::TextureViewDescriptor::default()),
+            quads: models.create_view(&wgpu::TextureViewDescriptor::default()),
             count: count as u32,
             bytes,
         }
@@ -3928,6 +4130,10 @@ impl Renderer3d {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&made.colors),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&made.quads),
                 },
             ],
         })
@@ -4055,7 +4261,7 @@ impl Renderer3d {
                 // A new page, twice the last (or as large as these faces).
                 let capacity = arenas.last().map_or(FIRST_ARENA_FACES, |a| (a.capacity * 2).min(ARENA_FACES)).max(count);
                 let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(["massif 3d faces", "massif 3d water faces", "massif 3d x-ray faces"][kind]),
+                    label: Some(["massif 3d faces", "massif 3d water faces", "massif 3d x-ray faces", "massif 3d model faces"][kind]),
                     size: capacity as u64 * size_of::<Face>() as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
@@ -4073,7 +4279,7 @@ impl Renderer3d {
 
     /// Give a chunk's faces and slot back.
     fn free_chunk(&mut self, chunk: GpuChunk) {
-        for (kind, range) in [(0, chunk.solid), (1, chunk.water), (2, chunk.xray)] {
+        for (kind, range) in chunk.ranges.into_iter().enumerate() {
             if let Some(r) = range {
                 self.arenas[kind][r.page as usize].free.give(r.start, r.count);
             }
@@ -4434,14 +4640,12 @@ impl Renderer3d {
         if let Some(old) = self.chunks.remove(&tile) {
             self.free_chunk(old);
         }
-        if faces.solid.is_empty() && faces.water.is_empty() && faces.xray.is_empty() {
+        if faces.count() == 0 && faces.xray.is_empty() {
             return;
         }
         let slot = self.take_slot(tile);
-        let solid = self.place(0, &faces.solid, slot);
-        let water = self.place(1, &faces.water, slot);
-        let xray = self.place(2, &faces.xray, slot);
-        self.chunks.insert(tile, GpuChunk { slot, solid, water, xray });
+        let ranges = [(0, &faces.solid), (1, &faces.water), (2, &faces.xray), (3, &faces.models)].map(|(kind, f)| self.place(kind, f, slot));
+        self.chunks.insert(tile, GpuChunk { slot, ranges });
     }
 
     /// Forget a tile that left the map.
@@ -4454,7 +4658,7 @@ impl Renderer3d {
 
     pub fn clear(&mut self) {
         self.chunks.clear();
-        self.arenas = [Vec::new(), Vec::new(), Vec::new()];
+        self.arenas = Default::default();
         self.slot_tiles.clear();
         self.free_slots.clear();
         self.tracer = None;
@@ -4544,7 +4748,7 @@ impl Renderer3d {
         // The faces to draw, solid and water, in the order they lie in the
         // arenas: ranges side by side are drawn in one call.
         let runs = |kind: usize| -> Vec<Range> {
-            let mut ranges: Vec<Range> = tiles.iter().filter_map(|t| self.chunks.get(t)).filter_map(|c| [c.solid, c.water, c.xray][kind]).collect();
+            let mut ranges: Vec<Range> = tiles.iter().filter_map(|t| self.chunks.get(t)).filter_map(|c| c.ranges[kind]).collect();
             ranges.sort_unstable_by_key(|r| (r.page, r.start));
             let mut runs: Vec<Range> = Vec::with_capacity(ranges.len());
             for r in ranges {
@@ -4555,7 +4759,8 @@ impl Renderer3d {
             }
             runs
         };
-        let draws = [runs(0), runs(1), runs(2)];
+        // The models before the water, which shows them through.
+        let draws = [0, 3, 1, 2].map(|kind| (kind, runs(kind)));
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(globals));
         let unit = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0];
         let uniform = |tr: &Tracer, hole: [i32; 4]| {
@@ -4664,12 +4869,12 @@ impl Renderer3d {
                     pass.draw(0..3, 0..1);
                 }
             }
-            for (kind, runs) in draws.iter().enumerate() {
+            for &(kind, ref runs) in &draws {
                 if runs.is_empty() {
                     continue;
                 }
                 let water = if post { &self.water_marked_pipeline } else { &self.water_pipeline };
-                pass.set_pipeline([&self.opaque_pipeline[look], &water[look], &self.xray_pipeline[look]][kind]);
+                pass.set_pipeline([&self.opaque_pipeline[look], &water[look], &self.xray_pipeline[look], &self.model_pipeline[look]][kind]);
                 pass.set_bind_group(1, &self.chunk_group, &[]);
                 let mut page = u32::MAX;
                 for r in runs {
@@ -5108,7 +5313,7 @@ impl Near {
 
     /// Build the window's tiles away from the frames, the nearest `eye`
     /// first, from a cold copy of the map.
-    fn start(&mut self, doc: &mut Document, eye: [f64; 3], ctx: &egui::Context) {
+    fn start(&mut self, doc: &mut Document, eye: [f64; 3], models: std::sync::Arc<crate::textures::Models>, ctx: &egui::Context) {
         let mut order = self.tiles.clone();
         let n = TILE_SIZE as f64;
         order.sort_by(|a, b| {
@@ -5144,7 +5349,7 @@ impl Near {
                         level.warm(&read);
                         level.trim(WARM_TILES.max(read.len()));
                     }
-                    let built: Vec<(TilePos, TileBuild)> = part.par_iter().map(|&t| (t, build_cell(&dim, &reg, sea, seed, t, 1, style))).collect();
+                    let built: Vec<(TilePos, TileBuild)> = part.par_iter().map(|&t| (t, build_seen(&dim, &reg, sea, seed, t, 1, 0, style, &models, false))).collect();
                     for b in built {
                         if tx.send(b).is_err() {
                             return;
@@ -5405,7 +5610,7 @@ fn build_sampled(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Til
         for rx in 0..stride {
             let real = TilePos::new(cell.x * stride + rx, cell.z * stride + rz);
             let Some(view) = ground.view(real) else { continue };
-            let b = build_tile_part(dim, reg, sea, seed, real, style, Some(step));
+            let b = build_tile_part(dim, reg, sea, seed, real, style, Some(step), None);
             let base = pairs.len() as u16;
             pairs.extend(&b.pairs);
             // Places of the cell a tile covers, along each side.
@@ -5463,6 +5668,8 @@ fn build_sampled(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Til
 struct TileInfo {
     faces: usize,
     stale: bool,
+    /// Its covers' plants are drawn (see [`PLANTS_REACH`]).
+    planted: bool,
     /// Its level of detail (see [`crate::lod`]): a column every `2^level`
     /// places of the grid.
     level: u8,
@@ -5585,6 +5792,17 @@ fn build_level(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: TileP
         build_cell(dim, reg, sea, seed, cell, stride, style)
     } else {
         build_sampled(dim, reg, sea, seed, cell, stride, 1 << level.min(crate::lod::max_level(stride)), style)
+    }
+}
+
+/// [`build_level`], with these models up close, and the covers' plants when
+/// `plants` (see [`PLANTS_REACH`]).
+#[allow(clippy::too_many_arguments)]
+fn build_seen(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: TilePos, stride: i32, level: u8, style: Style, models: &crate::textures::Models, plants: bool) -> TileBuild {
+    if stride <= 1 && level == 0 {
+        build_tile_part(dim, reg, sea, seed, cell, style, None, Some((models, plants)))
+    } else {
+        build_level(dim, reg, sea, seed, cell, stride, level, style)
     }
 }
 
@@ -5728,6 +5946,9 @@ pub struct View3d {
     /// The game's blocks, for its textures in the player's view (set by the
     /// app as they are read).
     pub catalogue: Option<std::sync::Arc<massif_assets::Catalogue>>,
+    /// The models of the blocks that are no whole cubes, as the textures on
+    /// the graphics card number them; none until the game's blocks are read.
+    models: std::sync::Arc<crate::textures::Models>,
     /// What the atlas on the graphics card was made from (the catalogue,
     /// the registry's materials and their colours), and the document and
     /// catalogue last checked against it.
@@ -5945,6 +6166,7 @@ impl Default for View3d {
             last_camera: None,
             reduce_while_moving: !cfg!(test),
             catalogue: None,
+            models: Default::default(),
             look_key: None,
             look_seen: None,
             shown_pass: 0,
@@ -6096,7 +6318,7 @@ impl View3d {
                 }
             }
             let mut next = Near::new(doc.dimension(), page0, doc.generation, style);
-            next.start(doc, eye, ctx);
+            next.start(doc, eye, self.models.clone(), ctx);
             self.near_next = Some(next);
         }
         // What the builder brought for the pages being made, a frame's
@@ -6128,7 +6350,7 @@ impl View3d {
                 if n.stale.contains(t) {
                     continue;
                 }
-                n.built.insert(*t, b.faces.solid.len() + b.faces.water.len());
+                n.built.insert(*t, b.faces.count());
                 built_any = true;
             }
         }
@@ -6137,6 +6359,7 @@ impl View3d {
             let reg = &doc.world.registry;
             let (sea, seed) = (doc.world.meta.sea_level as f32, doc.world.meta.seed);
             let batch = rayon::current_num_threads().clamp(2, 16);
+            let models = self.models.clone();
             for next in [true, false] {
                 let Some(n) = (if next { &self.near_next } else { &self.near }) else { continue };
                 let todo: Vec<TilePos> = n.stale.iter().copied().collect();
@@ -6145,13 +6368,13 @@ impl View3d {
                         more = true;
                         break;
                     }
-                    let built: Vec<(TilePos, TileBuild)> = part.par_iter().map(|&t| (t, build_cell(dim, reg, sea, seed, t, 1, style))).collect();
+                    let built: Vec<(TilePos, TileBuild)> = part.par_iter().map(|&t| (t, build_seen(dim, reg, sea, seed, t, 1, 0, style, &models, false))).collect();
                     for (t, b) in built {
                         let packed = self.pairs.pack(&b);
                         renderer.upload_near_columns(t, &packed, next);
                         renderer.upload(t, &b.faces);
                         let n = if next { self.near_next.as_mut() } else { self.near.as_mut() }.expect("listed above");
-                        n.built.insert(t, b.faces.solid.len() + b.faces.water.len());
+                        n.built.insert(t, b.faces.count());
                         n.stale.remove(&t);
                         built_any = true;
                     }
@@ -6255,7 +6478,8 @@ impl View3d {
         }
         self.builder = None;
         for n in [&mut self.near, &mut self.near_next].into_iter().flatten() {
-            n.stale.extend(n.built.keys().copied());
+            // Those its builder has yet to bring too: from a copy of before.
+            n.stale.extend(n.tiles.iter().copied());
         }
     }
 
@@ -6888,6 +7112,21 @@ impl View3d {
         cells
     }
 
+    /// Whether tile `t` is to show its covers' plants: near the middle of the
+    /// view, seen from not far; kept until twice as far, so that moving back
+    /// and forth builds nothing again.
+    // shortcut: none on a map so large that its grid skips blocks (stride > 1), plants there need a build of the near pages by distance.
+    fn planted(&self, t: TilePos, stride: i32) -> bool {
+        if stride > 1 || self.catalogue.is_none() {
+            return false;
+        }
+        let n = TILE_SIZE as f64;
+        let off = |v: f64, tile: i32| (tile as f64 * n - v).max(v - (tile + 1) as f64 * n).max(0.0);
+        let d = off(self.camera.target[0], t.x).hypot(off(self.camera.target[2], t.z));
+        let have = self.tiles.get(&t).is_some_and(|c| c.planted);
+        d <= if have { PLANTS_REACH * 2.0 } else { PLANTS_REACH } && (have || (self.camera.distance as f64) < PLANTS_REACH * 2.0)
+    }
+
     /// Build the tiles missing or out of date, the nearest first: many at
     /// once away from the frames (see [`Builder`]), a few here within
     /// `budget`. Whether to draw again at once.
@@ -6955,7 +7194,8 @@ impl View3d {
                         self.tiles.insert(
                             t,
                             TileInfo {
-                                faces: built.faces.solid.len() + built.faces.water.len(),
+                                faces: built.faces.count(),
+                                planted: built.faces.planted,
                                 // A first look stays to build.
                                 stale: edited || level.is_none(),
                                 level: level.unwrap_or(FIRST_LOOK),
@@ -7022,6 +7262,11 @@ impl View3d {
             }
         }
         self.built_for = Some(rings.full);
+        // The plants come and go as the view moves.
+        let planted: HashSet<TilePos> = cells.iter().copied().filter(|&t| self.planted(t, stride)).collect();
+        for (t, c) in &mut self.tiles {
+            c.stale |= c.level == 0 && c.planted != planted.contains(t);
+        }
         let mut todo: Vec<(f64, TilePos, u8)> = cells
             .iter()
             .filter_map(|&t| {
@@ -7045,7 +7290,7 @@ impl View3d {
         // brings them. Until it lets go, they are shown as they were.
         if todo.len() > BUILD_AWAY && self.builder.is_none() && !doc.history.is_recording() {
             let order: Vec<(TilePos, u8, bool)> = todo.drain(..).map(|(_, t, l)| (t, l, !self.tiles.contains_key(&t))).collect();
-            self.start_builder(doc, order, style, stride, (tx, tz), ctx);
+            self.start_builder(doc, order, style, stride, (tx, tz), planted.clone(), ctx);
         }
         // A few: here, now (while a view moves, nothing: a tile takes
         // longer than a frame should).
@@ -7058,11 +7303,12 @@ impl View3d {
             let dim = doc.dimension();
             let reg = &doc.world.registry;
             let (sea, seed) = (doc.world.meta.sea_level as f32, doc.world.meta.seed);
+            let models = self.models.clone();
             for part in todo.chunks(batch) {
                 if done > 0 && started.elapsed() > budget {
                     break;
                 }
-                let built: Vec<(TilePos, TileBuild, u8)> = part.par_iter().map(|&(_, t, l)| (t, build_level(dim, reg, sea, seed, t, stride, l, style), l)).collect();
+                let built: Vec<(TilePos, TileBuild, u8)> = part.par_iter().map(|&(_, t, l)| (t, build_seen(dim, reg, sea, seed, t, stride, l, style, &models, planted.contains(&t)), l)).collect();
                 for (t, b, level) in built {
                     let packed = self.pairs.pack(&b);
                     renderer.upload_columns(t, &packed);
@@ -7072,7 +7318,8 @@ impl View3d {
                     self.tiles.insert(
                         t,
                         TileInfo {
-                            faces: b.faces.solid.len() + b.faces.water.len(),
+                            faces: b.faces.count(),
+                            planted: b.faces.planted,
                             stale: false,
                             level,
                         },
@@ -7105,13 +7352,14 @@ impl View3d {
     /// Each cell at its level of detail (see [`crate::lod`]), and whether
     /// the view shows nothing of it yet.
     #[allow(clippy::too_many_arguments)]
-    fn start_builder(&mut self, doc: &mut Document, order: Vec<(TilePos, u8, bool)>, style: Style, stride: i32, at: (f64, f64), ctx: &egui::Context) {
+    fn start_builder(&mut self, doc: &mut Document, order: Vec<(TilePos, u8, bool)>, style: Style, stride: i32, at: (f64, f64), planted: HashSet<TilePos>, ctx: &egui::Context) {
         let around_at = (!crate::graphics::loading().whole).then_some(at);
         // A copy that encodes nothing here: the tiles changed since they
         // were last saved are encoded by the builder's thread (a map
         // edited at length took seconds of the frame to freeze).
         let copy = doc.world.dims[doc.dim].copy_unfrozen();
         let reg = doc.world.registry.clone();
+        let models = self.models.clone();
         // The tiles around a cell its build reads: its neighbours' columns
         // (walls, slopes), the objects that reach over it.
         let ring = if style.mode == MapMode::Slope { SLOPE_REACH } else { 1 };
@@ -7180,7 +7428,7 @@ impl View3d {
                             .map(|&(t, level)| {
                                 let b = match (pass, level, glimpse.as_deref()) {
                                     (Pass::Glimpse, _, Some(g)) => build_glimpse(&dim, &reg, sea, seed, t, stride, style, g),
-                                    (_, Some(l), _) => build_level(&dim, &reg, sea, seed, t, stride, l, style),
+                                    (_, Some(l), _) => build_seen(&dim, &reg, sea, seed, t, stride, l, style, &models, planted.contains(&t)),
                                     _ => build_rough(&dim, &reg, sea, seed, t, stride, style),
                                 };
                                 (t, b, level)
@@ -7231,13 +7479,15 @@ impl View3d {
             None => crate::textures::Atlas::plain(),
         };
         renderer.set_look(&atlas, &crate::textures::clouds(self.catalogue.as_deref()));
+        self.models = std::sync::Arc::new(atlas.models);
         // Said once a change, in startup.log: what the textured look has.
         crate::startup::note(&match &self.catalogue {
             None => "the 3D views' game textures: the game's blocks are not read (no Minecraft jar found or chosen), the views draw each block in its colour".to_owned(),
             Some(_) => format!("the 3D views' game textures: {} layers for {} of the map's {} materials", atlas.layers.len(), atlas.materials.iter().filter(|m| m[0] != 0).count(), atlas.materials.len()),
         });
-        // Objects added or gone: their materials are numbered anew.
-        if self.look_key.is_some_and(|k| k.1 != key.1) {
+        // Objects added or gone: their materials are numbered anew. The
+        // game's blocks read: their models are there.
+        if self.look_key.is_none_or(|k| (k.0, k.1) != (key.0, key.1)) {
             self.invalidate_all();
         }
         self.look_key = Some(key);
@@ -8284,6 +8534,11 @@ impl Still3d {
         cells.sort_unstable_by_key(|t| (t.z, t.x));
         cells.dedup();
         let (sea, seed) = (world.meta.sea_level as f32, world.meta.seed);
+        let most = device.limits().max_texture_array_layers as usize;
+        let atlas = match catalogue {
+            Some(c) => crate::textures::atlas(reg, c, most),
+            None => crate::textures::Atlas::plain(),
+        };
         let mut pairs = Pairs::default();
         let mut tiles = Vec::new();
         // A few at a time: the builds of a large map would not all fit.
@@ -8291,10 +8546,10 @@ impl Still3d {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let built: Vec<(TilePos, TileBuild)> = part.par_iter().map(|&c| (c, build_cell(d, reg, sea, seed, c, shape.stride, style))).collect();
+            let built: Vec<(TilePos, TileBuild)> = part.par_iter().map(|&c| (c, build_seen(d, reg, sea, seed, c, shape.stride, 0, style, &atlas.models, false))).collect();
             for (c, b) in built {
                 renderer.upload_columns(c, &pairs.pack(&b));
-                if !b.faces.solid.is_empty() || !b.faces.water.is_empty() {
+                if b.faces.count() > 0 {
                     renderer.upload(c, &b.faces);
                     tiles.push(c);
                 }
@@ -8303,11 +8558,6 @@ impl Still3d {
         }
         renderer.flush();
         renderer.set_palette(pairs.list());
-        let most = device.limits().max_texture_array_layers as usize;
-        let atlas = match catalogue {
-            Some(c) => crate::textures::atlas(reg, c, most),
-            None => crate::textures::Atlas::plain(),
-        };
         renderer.set_look(&atlas, &crate::textures::clouds(catalogue));
         let (materials, fluids) = renderer.look_info();
         let wk = reg.well_known;
@@ -8600,7 +8850,7 @@ mod tests {
         for stride in [2usize, 4] {
             for tile in [TilePos::new(0, -1), TilePos::new(-1, 0), TilePos::new(1, 1)] {
                 let whole = build_tile(dim, &w.registry, 63.0, w.meta.seed, tile, STYLE);
-                let part = build_tile_part(dim, &w.registry, 63.0, w.meta.seed, tile, STYLE, Some(stride));
+                let part = build_tile_part(dim, &w.registry, 63.0, w.meta.seed, tile, STYLE, Some(stride), None);
                 assert!(part.faces.solid.is_empty() && part.faces.water.is_empty());
                 let mut kept = 0;
                 for j in (stride / 2..128).step_by(stride) {
@@ -8697,6 +8947,82 @@ mod tests {
         // Its columns, one every 8, each stand for those up to the next.
         bare(build_glimpse(&w.dims[0], &w.registry, 63.0, w.meta.seed, pos, 1, STYLE, &glimpse), 68, "glimpse");
         bare(b, 64, "near");
+    }
+
+    /// A vine kept block by block over the ground, and the plants of a cover,
+    /// are drawn by their models, not as cubes: the ground beside and under
+    /// them shows, and is traced again. Without the game's blocks, or far off,
+    /// they are as before. (The user's report: lichen and vines as cubes of
+    /// stone, leaf litter as patches of colour.)
+    #[test]
+    fn blocks_that_are_no_cubes_take_their_models() {
+        use massif_core::registry::{CoverDef, Mix, Stratum, TerrainDef};
+        use massif_core::world::{Dimension, DimensionKind, WorldMeta};
+        let mut files = massif_core::zip::Writer::default();
+        for (block, faces) in [("vine", r##""north":{"texture":"#t","tintindex":0},"south":{"texture":"#t","tintindex":0}"##), ("tall_grass", r##""south":{"texture":"#t"}"##)] {
+            let half = if block == "vine" { [""; 2] } else { ["half=lower", "half=upper"] };
+            files.add(&format!("assets/minecraft/blockstates/{block}.json"), &format!(r#"{{"variants":{{"{}":{{"model":"block/{block}"}},"{}":{{"model":"block/{block}"}}}}}}"#, half[0], half[1]).into_bytes());
+            files.add(&format!("assets/minecraft/models/block/{block}.json"), &format!(r##"{{"textures":{{"t":"block/{block}"}},"elements":[{{"from":[0,0,1],"to":[16,16,1],"faces":{{{faces}}}}}]}}"##).into_bytes());
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(16, 16, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            files.add(&format!("assets/minecraft/textures/block/{block}.png"), png.get_ref());
+        }
+        let jar = std::env::temp_dir().join(format!("massif-view-models-{}.jar", std::process::id()));
+        std::fs::write(&jar, files.finish()).unwrap();
+        let cat = massif_assets::load(&jar, "1.21").unwrap();
+        let mut w = World::new(WorldMeta::default());
+        let vine = w.registry.intern_block("minecraft:vine", [1, 2, 3]);
+        w.registry.terrains.push(TerrainDef { name: "Vine".into(), group: "Imported blocks".into(), color: [1, 2, 3], strata: vec![Stratum { blocks: vec![(vine, 1)], depth: (4096, 4096), mix: Mix::Grain }], submerged_top: None, biome_hint: None });
+        let hanging = TerrainId((w.registry.terrains.len() - 1) as u16);
+        let mut grass = CoverDef::new("Tall", [9, 9, 9], &[("minecraft:tall_grass", 1)], 1.0);
+        grass.soil_only = false;
+        let cover = w.registry.add_cover(grass);
+        let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320);
+        let mut tile = massif_core::tile::Tile::ground(40.0, TerrainId::ROCK.0, NO_FLUID);
+        tile.cover.set(local_index(20, 20), cover);
+        dim.ground_mut().insert(TilePos::new(0, 0), tile);
+        w.dims = vec![dim];
+        // Two blocks of vine a block over the ground.
+        let mut v = massif_core::voxel::VoxelChunk::air();
+        for ly in 0..9 {
+            v.set(5, ly, 5, 255);
+        }
+        v.set(5, 8, 5, 0);
+        for ly in [9, 10] {
+            v.set(5, ly, 5, 255);
+            v.set_terrain(5, ly, 5, Some(hanging));
+        }
+        for c in (0..256).filter(|c| *c != 5 * 16 + 5) {
+            (0..8).for_each(|ly| v.set(c % 16, ly, c / 16, 255));
+        }
+        w.dims[0].voxels.insert(massif_core::voxel::ChunkPos { x: 0, y: 2, z: 0 }, std::sync::Arc::new(v));
+        let c5 = 5 * 128 + 5;
+        let cubes = build_tile(&w.dims[0], &w.registry, 63.0, 0, TilePos::new(0, 0), STYLE);
+        assert_eq!(cubes.heights[c5], 0, "without models, the vine is meshed as cubes");
+        assert!(cubes.faces.models.is_empty() && cubes.faces.solid.iter().any(|f| f.mat == vine.0));
+        let atlas = crate::textures::atlas(&w.registry, &cat, 256);
+        assert_eq!(atlas.models.model(vine.0).map(|m| m.0), Some(2));
+        let build = |plants: bool| build_tile_part(&w.dims[0], &w.registry, 63.0, 0, TilePos::new(0, 0), STYLE, None, Some((&atlas.models, plants)));
+        let (far, near) = (build(false), build(true));
+        assert_eq!(far.heights[c5], 104, "the ground under the vine is traced");
+        assert!(far.faces.solid.iter().all(|f| f.mat != vine.0));
+        let hung: Vec<(u8, u8, i16, u8)> = far.faces.models.iter().map(|f| (f.x, f.z, f.y, f.len)).collect();
+        assert_eq!(hung, [(5, 5, 41, 0), (5, 5, 41, 1), (5, 5, 42, 0), (5, 5, 42, 1)]);
+        assert_eq!(far.faces.models[0].color[..3], massif_assets::Tint::Foliage.color());
+        assert!(!far.faces.planted);
+        // Its lower half on the ground, its upper one over it.
+        let at: Vec<(u8, u8, i16)> = near.faces.models[4..].iter().map(|f| (f.x, f.z, f.y)).collect();
+        assert_eq!(at, [(20, 20, 40), (20, 20, 41)]);
+        assert_ne!(near.faces.models[4].mat, near.faces.models[5].mat);
+        assert!(near.faces.models[4..].iter().all(|f| f.dir == MODEL && f.len == 0));
+        // The ground under it is its own colour again.
+        let top = |b: &TileBuild| b.pairs[b.colors[20 * 128 + 20] as usize].top;
+        assert_eq!(top(&near), near.pairs[near.colors[0] as usize].top);
+        assert_ne!(top(&far), top(&near));
+        // Another registry's numbers are not taken for this one's.
+        w.registry.intern_block("minecraft:stone_bricks", [5, 5, 5]);
+        assert!(build_tile_part(&w.dims[0], &w.registry, 63.0, 0, TilePos::new(0, 0), STYLE, None, Some((&atlas.models, true))).faces.models.is_empty());
+        std::fs::remove_file(&jar).unwrap();
     }
 
     /// Ground at the bottom of the world (the deep sea of a map whose ocean
@@ -9325,7 +9651,7 @@ mod tests {
             .map(|&t| build_tile(dim, &world.registry, world.meta.sea_level as f32, world.meta.seed, t, STYLE))
             .collect();
         let ms = started.elapsed().as_secs_f64() * 1000.0;
-        let faces: usize = built.iter().map(|b| b.faces.solid.len() + b.faces.water.len()).sum();
+        let faces: usize = built.iter().map(|b| b.faces.count()).sum();
         let shape = GridShape::of(dim, PAGE_BUDGET).unwrap();
         let pages = shape.present.iter().filter(|p| **p).count();
         let per_page = (PAGE * PAGE) as f64 * (4.0 + 0.5 * 4.0 / 3.0);

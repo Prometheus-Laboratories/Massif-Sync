@@ -1079,7 +1079,8 @@ fn region_work(file: &RegionFile, ctx: &Ctx) -> RegionOut {
                                             Class::Lava => v.set_fluid(lx, ly, lz, Some(Fluid::Lava)),
                                             _ => {
                                                 v.set(lx, ly, lz, 255);
-                                                let t = if y >= top - 6 {
+                                                // What hangs in a cave stays itself, however near the top.
+                                                let t = if y >= top - 6 && class(b) == Class::Ground {
                                                     ground_terrain[col]
                                                 } else {
                                                     Some(TerrainId(match cave_terrains.get(&b) {

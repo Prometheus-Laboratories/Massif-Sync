@@ -1,0 +1,3 @@
+**Blocks in their real shape in the 3D View**
+
+Vines, glow lichen, stairs, fences, bamboo, flowers and every other block that is no whole cube are drawn in the 3D View with the model the game gives them, holes and all, where they were cubes with stone on top. Near the middle of the view, the plants of the ground covers (grass, leaf litter, flowers, lily pads) stand on the ground as they do in the game; farther off they still colour it. It works for the blocks of mods too, and needs the game's blocks read, as the textures do. Chests, signs and beds, and the blocks of placed objects, stay cubes. Vines and lichen in the mouths of caves are no longer imported as soil: import the world again to see them.
