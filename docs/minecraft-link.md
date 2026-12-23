@@ -60,7 +60,7 @@ The mod works on a multiplayer server as in singleplayer, once it is installed o
 - What you change in Massif goes to the server, which writes it into the world. Everyone sees it outlined in **your colour**: each player gets one of their own the first time they link, and can change it with the coloured square beside the menu's title.
 - **Preview** stays yours alone until you apply it, as in singleplayer.
 - **Undo** and **Redo**: while Massif is open, they step Massif's own history, and what comes of it is written as any change. Once Massif is closed, they take back your last change, or write again the last you took back, from the server's log.
-- **Massif's eye** is seen by everyone in the same dimension: each player's in their colour and with their name.
+- **Massif's eye** is seen by everyone in the same dimension: each player's in their colour and with their name. When a player's Massif hosts its map (File ▸ Work Together…), the people who joined it show too, under the name they have there; the server needs this version of the mod for the other players to see them.
 - A server's height is its admins' to change: when an admin's map is made taller or lower in Massif, its data pack goes to the server's world, which takes it once the server restarts. A player's map made taller comes in up to the world's height, and the screen says so.
 
 ## Joining a server from Massif
@@ -96,7 +96,7 @@ While linked, the game shows where you look in Massif: a ball 13.6 blocks across
 
 ## The players in Massif
 
-While linked, Massif shows the game's players as they move, live, with no delay. In the 3D views and Sculpt 3D each one stands in the land with their skin and their pose as the game draws them (walking, crouching, swimming, gliding, lying in bed, their arms swinging), their name over them, shortened past 14 letters; on the 2D maps their face stands where they are, their name under it. Only the players in the map's dimension show, those the game sees (on a server, those near enough to be seen), and not the invisible. Their skins come as the game has them. They show over the land, through hills too. In the 3D views, a player more than 32 blocks from the eyes shows as a small, half-seen head instead of their name, so a crowd does not crowd the screen; the pointer over that head brings it back whole, with the name beside it.
+While linked, Massif shows the game's players as they move, live, with no delay. In the 3D views and Sculpt 3D each one stands in the land with their skin and their pose as the game draws them (walking, crouching, swimming, gliding, lying in bed, their arms swinging), their name over them, shortened past 14 letters; on the 2D maps their face stands where they are, their name under it. Only the players in the map's dimension show, those the game sees (on a server, those near enough to be seen), and not the invisible. Their skins come as the game has them. They show over the land, through hills too. In the 3D views, a player more than 32 blocks from the eyes shows as a small, half-seen head instead of their name, so a crowd does not crowd the screen; the pointer over that head brings it back whole, with the name beside it. Host the map with File ▸ Work Together…, and those who join see the game's players as well, twenty times a second at most, and the other Massifs of the game's server.
 
 ## What comes into the world
 

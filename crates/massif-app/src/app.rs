@@ -4354,7 +4354,7 @@ impl MassifApp {
             Team::Host(host) => {
                 host.show(view, pointer);
                 if !between {
-                    return;
+                    return host.watch();
                 }
                 if self.team_generation.is_none() {
                     self.team_generation = Some(generation);
@@ -4381,7 +4381,7 @@ impl MassifApp {
             Team::Guest(guest) => {
                 guest.show(view, pointer);
                 if !between {
-                    return;
+                    return guest.watch();
                 }
                 // Before reading theirs, so that those one's change overtakes
                 // are passed over.
@@ -4427,7 +4427,8 @@ impl MassifApp {
                         }
                         GuestEvent::Closed(reason) => ended = Some(reason),
                         GuestEvent::Graph { graph, .. } => theirs = Some(graph),
-                        GuestEvent::Welcome { .. } | GuestEvent::Roster(_) => {}
+                        // The guest keeps the rest itself (`Guest::watch`).
+                        _ => {}
                     }
                 }
                 if guest.joined
@@ -4564,26 +4565,38 @@ impl MassifApp {
         }
     }
 
-    /// The others to draw: the session's, or else the linked game's
-    /// server's people in their Massif (read twice a second); and for the
-    /// game, the session's link to share in its chat.
+    /// The others to draw: the session's, and the linked game's server's
+    /// people in their Massif (read five times a second), whom a host passes
+    /// on to its guests, as it tells the game of them.
     fn follow_peers(&mut self) {
-        let peers = match &self.team {
-            Some(team) => team.peers(),
-            None => {
-                if self.peers_read.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200)) {
-                    return;
-                }
-                self.peers_read = Some(std::time::Instant::now());
-                // A viewer on the game's server only watches.
-                let label = tr!("Viewer");
-                if self.linked_game().and_then(|l| l.standing()).is_some_and(|s| s.role == "viewer") {
-                    self.doc.read_only = Some(label.into());
-                } else if self.doc.read_only.as_deref() == Some(label) {
-                    self.doc.read_only = None;
-                }
-                self.linked_game().and_then(|l| l.file.parent()).map(crate::team::game_peers).unwrap_or_default()
+        use crate::team::Team;
+        let mut game = None;
+        if !matches!(self.team, Some(Team::Guest(_))) && self.peers_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200)) {
+            self.peers_read = Some(std::time::Instant::now());
+            // A viewer on the game's server only watches.
+            let label = tr!("Viewer");
+            if self.linked_game().and_then(|l| l.standing()).is_some_and(|s| s.role == "viewer") {
+                self.doc.read_only = Some(label.into());
+            } else if self.doc.read_only.as_deref() == Some(label) {
+                self.doc.read_only = None;
             }
+            game = Some(self.linked_game().and_then(|l| l.file.parent()).map(crate::team::game_peers).unwrap_or_default());
+            let guests = if let Some(Team::Host(host)) = &self.team { host.guests() } else { Vec::new() };
+            if self.linked_game().is_some()
+                && let Some(link) = &mut self.game_link
+            {
+                link.show_team(guests);
+            }
+        }
+        let peers = match (&mut self.team, game) {
+            (Some(team), game) => {
+                if let (Team::Host(host), Some(game)) = (&mut *team, game) {
+                    host.show_game(game);
+                }
+                team.peers()
+            }
+            (None, Some(game)) => game,
+            (None, None) => return,
         };
         if *self.peers != peers {
             self.peers = std::sync::Arc::new(peers);
@@ -4963,13 +4976,15 @@ impl MassifApp {
     /// Where Massif looks, from the view the pointer was last over: above
     /// the middle of a 2D map as high as a camera seeing all it shows (at
     /// most 320 blocks over the ground there), or a 3D view's camera; the
-    /// block under the pointer is what it looks at.
+    /// block under the pointer is what it looks at. Before the pointer was
+    /// over any, or once that view is closed, the first map or the 3D view
+    /// open: one is seen by the others as soon as one is in.
     fn game_pov(&self) -> Option<crate::game_link::Pov> {
         // On water, its surface: the eye and what it points at stay above the sea, not on its floor.
         let ground = |x: f64, z: f64| crate::tools::probe(&self.doc, x.floor() as i32, z.floor() as i32).map(|p| if p.fluid != massif_core::tile::NO_FLUID { p.height.max(p.fluid as f32) } else { p.height } as f64);
         let pointed = |or: [f64; 3]| self.hover.and_then(|(x, z)| ground(x as f64 + 0.5, z as f64 + 0.5).map(|y| [x as f64 + 0.5, y, z as f64 + 0.5])).unwrap_or(or);
         let camera = |v: &View3d| crate::game_link::Pov { eye: v.camera.eye(), target: pointed(v.camera.target), area: None, center: Some(v.camera.target), every: self.settings.sync_every_ms, limit: self.settings.sync_limit };
-        match self.pov_from? {
+        let of = |from: PovFrom| match from {
             PovFrom::Map(id) => {
                 let view = self.maps.get(&id)?;
                 let ([x0, z0, x1, z1], _) = view.visible()?;
@@ -4983,7 +4998,11 @@ impl MassifApp {
                 k => self.extra3d.get(k - 1).map(camera),
             },
             PovFrom::Sculpt3d => Some(camera(&self.sculpt3d)),
-        }
+        };
+        let mut open = Vec::new();
+        self.layout.current().root.areas(&mut open);
+        let first = |kind| open.iter().find(|a| a.1 == kind).map(|a| a.0);
+        self.pov_from.and_then(of).or_else(|| of(PovFrom::Map(first(EditorKind::Map)?))).or_else(|| of(PovFrom::View3d(first(EditorKind::View3d)?)))
     }
 
     /// While a game is linked, where Massif looks goes to it as it moves.
@@ -5016,10 +5035,19 @@ impl MassifApp {
             }
             None => self.game_events = None,
         }
-        self.players_shown = match (&mut self.game_players, link) {
-            (Some(players), Some((_, dimension))) => {
+        self.players_shown = match (&mut self.game_players, &mut self.team, link) {
+            // The host's game's.
+            (_, Some(crate::team::Team::Guest(guest)), _) => guest.players.shown(ctx, None).inspect(|_| ctx.request_repaint_after(std::time::Duration::from_millis(50))),
+            (Some(players), team, Some((dir, dimension))) => {
                 players.poll(ctx, std::time::Duration::from_secs(u64::from(self.settings.link_give_up_min) * 60));
-                players.shown(ctx, &dimension)
+                if let Some(crate::team::Team::Host(host)) = team {
+                    host.show_players(players.frame(Some(&dimension)).as_ref(), &dir);
+                }
+                players.shown(ctx, Some(&dimension))
+            }
+            (_, Some(crate::team::Team::Host(host)), _) => {
+                host.show_players(None, std::path::Path::new(""));
+                None
             }
             _ => None,
         };
@@ -12433,6 +12461,67 @@ mod tests {
         if let Some(dir) = &out {
             h.render().unwrap().save(dir.join("team-graph.png")).unwrap();
         }
+    }
+
+    /// Two Massifs, the host's linked with a game: the second one shows the
+    /// game's player and the others of its server, and the game is told of
+    /// the second, before its pointer was over any view.
+    #[test]
+    fn a_guest_and_the_hosts_game_know_of_each_other() {
+        use crate::team::{Guest, Host, Role, Team};
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("massif-team-game-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        std::fs::write(dir.join("players.port"), game.local_addr().unwrap().port().to_string()).unwrap();
+        let file = dir.join("request.massiflink");
+        std::fs::write(&file, r#"{"seq": 1, "world": "C:/saves/New World", "dimension": "overworld", "area": [0, 0, 7, 7], "version": "26.3"}"#).unwrap();
+
+        let mut one = harness(ThemeChoice::Dark);
+        one.run_steps(3);
+        let mut host = Host::start(0, "Test").unwrap();
+        host.address = "127.0.0.1".into();
+        let invite = host.invite(Role::Editor);
+        {
+            let app = one.state_mut();
+            let mut link = crate::game_link::Link::new(file.clone(), crate::game_link::Request::read(&file).unwrap());
+            link.sent = Some((app.doc.generation, app.doc.revision));
+            app.game_link = Some(link);
+            app.team = Some(Team::Host(host));
+        }
+        let mut two = harness(ThemeChoice::Dark);
+        two.run_steps(3);
+        two.state_mut().team = Some(Team::Guest(Guest::connect(invite, "Test")));
+        let mut socket = None;
+        let told = || std::fs::read_to_string(dir.join("team.json")).unwrap_or_default();
+        let start = std::time::Instant::now();
+        loop {
+            // The game writes its people again and again: older, it is gone.
+            std::fs::write(dir.join("peers.json"), r#"[{"name":"Zoe","color":255,"view":{"eye":[1,90,2],"target":[3,64,4]}}]"#).unwrap();
+            one.run_steps(1);
+            two.run_steps(1);
+            if socket.is_none() && one.state().game_players.is_some() {
+                // The game answers once Massif has connected.
+                let (mut s, _) = game.accept().unwrap();
+                writeln!(s, r#"{{"dimension":"overworld","players":[{{"id":"x","name":"Steve","skin":"steve","at":[10,64,20],"quads":[]}}]}}"#).unwrap();
+                socket = Some(s);
+            }
+            let (a, b) = (one.state(), two.state());
+            let names = |app: &MassifApp| app.peers.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+            let steve = b.players_shown.as_ref().is_some_and(|s| s.players()[0].name == "Steve");
+            if steve && names(a) == ["Test 2", "Zoe"] && names(b) == ["Test", "Zoe"] && told().contains("Test 2") {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "host sees {:?}, guest sees {:?}, player {steve}, game told {}", names(a), names(b), told());
+        }
+        // The second one leaves: the game is told so.
+        two.state_mut().team = None;
+        while told() != "[]" {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "still told {}", told());
+            one.run_steps(1);
+        }
+        drop(socket);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A newer version out (GitHub replaced by a fixture): a pill in the top

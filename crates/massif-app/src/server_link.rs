@@ -306,22 +306,24 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// What Massif writes into the folder, sent to the server as it comes:
-/// where it looks, its live changes, a Cancel, and each export once whole
+/// where it looks, the guests of its session, its live changes, a Cancel, and each export once whole
 /// (its `send.json` written), in order, then `sent.json`.
 fn uploads(dir: &Path, out: &Sender<Frame>, stop: &AtomicBool) {
-    let mut view = None;
+    let mut looks = [("view.json", None), ("team.json", None)];
     let mut sent = None;
     let mut done: HashSet<String> = HashSet::new();
     let send = |path: &str, data: Vec<u8>| out.send(file_frame(path, &data)).is_ok();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
-        let at = modified(&dir.join("view.json"));
-        if at.is_some() && at != view {
-            view = at;
-            if let Ok(data) = std::fs::read(dir.join("view.json"))
-                && !send("view.json", data)
-            {
-                return;
+        for (file, last) in &mut looks {
+            let at = modified(&dir.join(*file));
+            if at.is_some() && at != *last {
+                *last = at;
+                if let Ok(data) = std::fs::read(dir.join(*file))
+                    && !send(file, data)
+                {
+                    return;
+                }
             }
         }
         let mut live: Vec<(u64, PathBuf)> = std::fs::read_dir(dir.join("live-out"))

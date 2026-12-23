@@ -125,10 +125,11 @@ final class Remote implements Who {
 	private Path dir;
 	private Link link;
 	private boolean asking, busy;
-	private long receiving, handled, liveIn = System.currentTimeMillis(), viewAt, liveAt, peersAt;
+	private long receiving, handled, liveIn = System.currentTimeMillis(), viewAt, teamAt, liveAt, peersAt;
 	private Link.Request request;
 	private Diff diff;
 	private Link.View told;
+	private List<Link.Mate> toldTeam = List.of();
 	private final Map<String, JsonObject> seen = new HashMap<>();
 
 	private Remote(Channel channel, MinecraftServer server) {
@@ -645,6 +646,12 @@ final class Remote implements Who {
 				m.putInt("limit", view.limit());
 			}
 			MassifServer.receive(this, m);
+		}
+		List<Link.Mate> team = link.team();
+		if (team != toldTeam && (team.isEmpty() || now - teamAt >= 200)) {
+			toldTeam = team;
+			teamAt = now;
+			MassifServer.receive(this, Link.told(team));
 		}
 		if (request == null) return;
 		if (now - liveAt >= 1000) {

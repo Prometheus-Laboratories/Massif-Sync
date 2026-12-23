@@ -72,8 +72,8 @@ public final class Bridge {
 
 	enum Mode { LIVE, PREVIEW }
 
-	/** What the server says of the player: whether they may link, are an admin, their colour, and how many of their changes they can undo and redo. */
-	record Standing(boolean allowed, boolean admin, boolean viewer, int color, int undos, int redos) {}
+	/** What the server says of the player: whether they may link, are an admin, their colour, how many of their changes they can undo and redo, and whether it passes on the guests of their Massif (a mod before did not). */
+	record Standing(boolean allowed, boolean admin, boolean viewer, int color, int undos, int redos, boolean team) {}
 
 	/** What changed, outlined for a while in the colour of whoever changed it. */
 	record Flash(List<AABB> boxes, int color, long until) {}
@@ -123,6 +123,10 @@ public final class Bridge {
 	/** The view last told to the server, and when. */
 	private Link.View told;
 	private long toldAt;
+	/** The guests of the session this Massif hosts, by name, as last told to the server, and when. */
+	private final Map<String, Eye> mates = new HashMap<>();
+	private List<Link.Mate> toldTeam = List.of();
+	private long teamAt;
 	Link.Request request;
 	/** The land asked of the server and not all in yet, and its request once its first chunks came (0 before). */
 	boolean asking;
@@ -252,7 +256,7 @@ public final class Bridge {
 		if (SelfTest.ON) SelfTest.heard(mc, m);
 		switch (m.getStringOr("op", "")) {
 			case "state" -> {
-				standing = new Standing(m.getBooleanOr("allowed", false), m.getBooleanOr("admin", false), m.getBooleanOr("viewer", false), m.getIntOr("color", 0xFFFFFF), m.getIntOr("undos", 0), m.getIntOr("redos", 0));
+				standing = new Standing(m.getBooleanOr("allowed", false), m.getBooleanOr("admin", false), m.getBooleanOr("viewer", false), m.getIntOr("color", 0xFFFFFF), m.getIntOr("undos", 0), m.getIntOr("redos", 0), m.getBooleanOr("team", false));
 				writeStanding(mc);
 				if (current != null && !standing.allowed()) current.asking = false;
 				Component said = m.get("said") == null ? null : ComponentSerialization.CODEC.parse(NbtOps.INSTANCE, m.get("said")).result().orElse(null);
@@ -476,11 +480,13 @@ public final class Bridge {
 		}
 	}
 
-	/** The eyes, each frame: the other players', and one's own while linked. */
+	/** The eyes, each frame: the other players', and while linked one's own and those of the guests of one's Massif. */
 	static void eyes(Minecraft mc, Vec3 cam, PoseStack pose, SubmitNodeCollector nodes) {
 		if (mc.level == null) return;
 		seen.values().forEach(s -> s.eye.draw(mc, cam, pose, nodes));
-		if (current != null && current.request != null) current.eye.draw(mc, cam, pose, nodes);
+		if (current == null || current.request == null) return;
+		current.eye.draw(mc, cam, pose, nodes);
+		current.mates.values().forEach(e -> e.draw(mc, cam, pose, nodes));
 	}
 
 	static void tickAll(Minecraft mc) {
@@ -515,6 +521,7 @@ public final class Bridge {
 		Link.View view = link.view();
 		eye.set(view, mc.player.getName().getString(), color());
 		tell(view);
+		tellTeam();
 		tellEvents(mc);
 		tellLive();
 		tellPeers();
@@ -653,6 +660,18 @@ public final class Bridge {
 			m.putInt("limit", view.limit());
 		}
 		toServer(m);
+	}
+
+	/** The guests of the session Massif hosts: shown here, and told to the server for the other players to see, five times a second at most. */
+	private void tellTeam() {
+		List<Link.Mate> team = link.team();
+		mates.keySet().retainAll(team.stream().map(Link.Mate::name).toList());
+		for (Link.Mate m : team) mates.computeIfAbsent(m.name(), k -> new Eye()).set(m.view(), m.name(), m.color());
+		long now = System.currentTimeMillis();
+		if (team == toldTeam || !team.isEmpty() && now - teamAt < 200 || standing == null || !standing.team()) return;
+		toldTeam = team;
+		teamAt = now;
+		toServer(Link.told(team));
 	}
 
 	/** A send taken, or ({@code sent} null) what the sends held past the world's old limits. */

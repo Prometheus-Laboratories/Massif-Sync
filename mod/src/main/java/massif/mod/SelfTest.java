@@ -174,6 +174,29 @@ final class SelfTest {
 				level.setBlock(beside, Blocks.STONE.defaultBlockState(), Block.UPDATE_ALL);
 			},
 			() -> heard.stream().anyMatch(m -> m.getStringOr("op", "").equals("synced") && !m.getListOrEmpty("chunks").isEmpty())));
+		ServerPlayer other = new ServerPlayer(server, level, new GameProfile(new UUID(3, 4), "Other"), ClientInformation.createDefault());
+		other.setPos(foot.getX(), foot.getY(), foot.getZ());
+		steps.add(new Step("another player sees where Massif looks in 3D, and the guest of its session",
+			() -> {
+				Net.modded = q -> q == p || q == other;
+				Net.toClient = (q, m) -> {
+					if (q == other) heard.add(m.body());
+				};
+				MassifServer.online = s -> List.of(p, other);
+				Link.View view = new Link.View(new double[] {1, 90, 2}, new double[] {3, 64, 4}, null, 0, null, new double[] {5, 64, 6});
+				send(p, "view", m -> m.putIntArray("view", Remote.pack(view)));
+				MassifServer.receive(p, Link.told(List.of(new Link.Mate("Test 2", 0xFF8C42, view))));
+			},
+			() -> looks("SelfTest", 9) && looks("Test 2", 9)));
+		steps.add(new Step("the guest gone, no longer",
+			() -> MassifServer.receive(p, Link.told(List.of())),
+			() -> {
+				if (!looks("", 0)) return false;
+				Net.modded = q -> q == p;
+				Net.toClient = (q, m) -> heard.add(m.body());
+				MassifServer.online = s -> List.of(p);
+				return true;
+			}));
 		steps.add(new Step("a player denied changes nothing",
 			() -> {
 				send(p, "permit", m -> {
@@ -211,6 +234,11 @@ final class SelfTest {
 		m.putBoolean("more", false);
 		m.putLongArray("pos", pos);
 		m.putIntArray("states", states);
+	}
+
+	/** The server passed on where {@code name} looks, in {@code numbers} numbers. */
+	private static boolean looks(String name, int numbers) {
+		return heard.stream().anyMatch(m -> m.getStringOr("op", "").equals("eye") && m.getStringOr("name", "?").equals(name) && m.getIntArray("view").orElse(new int[1]).length == numbers);
 	}
 
 	private static boolean said(String key) {

@@ -15,6 +15,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 
 /**
  * The folder the game and Massif share ({@code massif-link} in the game's folder): the request the game writes
@@ -46,12 +48,20 @@ final class Link {
 		}
 	}
 
+	/** A guest of the session Massif hosts, with no player here: their name there, unique in it, their colour, where they look. */
+	record Mate(String name, int color, View view) {}
+
+	/** The most guests shown for one Massif. */
+	static final int MATES = 16;
+
 	/** Massif says where it looks at least every 2 s: older, it is gone. */
 	static final long VIEW_ALIVE = 5000;
 
 	final Path dir;
 	private long viewTime;
 	private View view;
+	private long teamTime;
+	private List<Mate> team = List.of();
 
 	Link(Path dir) {
 		this.dir = dir;
@@ -107,13 +117,48 @@ final class Link {
 			if (System.currentTimeMillis() - time > VIEW_ALIVE) return null;
 			if (time != viewTime) {
 				View v = GSON.fromJson(Files.readString(dir.resolve("view.json")), View.class);
-				view = v != null && v.eye() != null && v.eye().length == 3 && v.target() != null && v.target().length == 3 && (v.center() == null || v.center().length == 3) ? v : null;
+				view = reads(v) ? v : null;
 				viewTime = time;
 			}
 			return view;
 		} catch (IOException | RuntimeException e) {
 			return null;
 		}
+	}
+
+	private static boolean reads(View v) {
+		return v != null && v.eye() != null && v.eye().length == 3 && v.target() != null && v.target().length == 3 && (v.center() == null || v.center().length == 3);
+	}
+
+	/** The guests of the session Massif hosts ({@code team.json}): the same list until Massif wrote it again, empty once it has not for a while. */
+	List<Mate> team() {
+		Path file = dir.resolve("team.json");
+		try {
+			long time = Files.getLastModifiedTime(file).toMillis();
+			if (System.currentTimeMillis() - time > VIEW_ALIVE) return List.of();
+			if (time != teamTime) {
+				team = Stream.of(GSON.fromJson(Files.readString(file), Mate[].class)).filter(m -> m != null && m.name() != null && reads(m.view())).limit(MATES).toList();
+				teamTime = time;
+			}
+			return team;
+		} catch (IOException | RuntimeException e) {
+			return List.of();
+		}
+	}
+
+	/** Those guests, for the server to pass on. */
+	static CompoundTag told(List<Mate> team) {
+		ListTag all = new ListTag();
+		for (Mate m : team) {
+			CompoundTag t = new CompoundTag();
+			t.putString("name", m.name());
+			t.putInt("color", m.color());
+			t.putIntArray("view", Remote.pack(m.view()));
+			all.add(t);
+		}
+		CompoundTag m = Net.op("team");
+		m.put("team", all);
+		return m;
 	}
 
 	/** Where Massif asked to send the player ({@code teleport.json}: x, z), taken once and removed; null if it did not. */

@@ -88,6 +88,23 @@ class LinkTest {
 	}
 
 	@Test
+	void the_guests_of_massifs_session_are_read_and_told_to_the_server(@TempDir Path dir) throws Exception {
+		Link link = new Link(dir);
+		assertTrue(link.team().isEmpty());
+		Path file = dir.resolve("team.json");
+		// As Massif writes it (Link::show_team): one looking through a 3D view, and one that does not read.
+		Files.writeString(file, "[{\"name\":\"Test 2\",\"color\":16747586,\"view\":{\"eye\":[1.5,90.0,2.0],\"target\":[3.0,64.0,4.0],\"area\":null,\"center\":[5.0,64.0,6.0]}},{\"name\":\"Bad\",\"color\":0,\"view\":null}]");
+		List<Link.Mate> team = link.team();
+		assertEquals(List.of("Test 2"), team.stream().map(Link.Mate::name).toList());
+		assertTrue(team == link.team(), "told again only once written again");
+		var told = Link.told(team).getListOrEmpty("team").getCompoundOrEmpty(0);
+		assertEquals(0xFF8C42, told.getIntOr("color", 0));
+		assertEquals(1.5, Bridge.Seen.unpack(told.getIntArray("view").orElseThrow()).eye()[0]);
+		Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - Link.VIEW_ALIVE - 1000));
+		assertTrue(link.team().isEmpty());
+	}
+
+	@Test
 	void a_view_goes_to_the_other_players_in_sixteenths_of_a_block() {
 		Link.View v = Bridge.Seen.unpack(Bridge.Seen.pack(new Link.View(new double[] {-800.5, 300, -400.5}, new double[] {1.03, 64, 2}, new double[] {-1000, -600, -600, -200})));
 		assertEquals(-800.5, v.eye()[0]);

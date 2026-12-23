@@ -4,11 +4,12 @@
 //! computer whose port it writes in the link's folder (`players.port`, see
 //! the mod's `Players`). Their skins are beside it, in `skins`. The 3D views
 //! draw the players with their skin, the 2D maps their head where they
-//! stand, both with their name.
+//! stand, both with their name. A host of a session (see `team`) passes the
+//! frames and skins on to its guests, whose [`Players`] take them from it.
 
 use egui::epaint::Vertex;
 use egui::{Color32, FontId, Mesh, Painter, Pos2, Rect, TextureHandle, TextureId, pos2, vec2};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A player as the game draws it this frame.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Player {
     pub name: String,
     /// Its skin's file in `skins`, without `.png`.
@@ -31,10 +32,10 @@ pub struct Player {
 }
 
 /// A frame of the game: the dimension it shows, and its players there.
-#[derive(Debug, Deserialize)]
-struct Frame {
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Frame {
     dimension: String,
-    players: Vec<Player>,
+    pub players: Vec<Player>,
 }
 
 /// What the views draw this frame: the players, and their skins loaded.
@@ -46,6 +47,11 @@ pub struct Shown {
 impl Shown {
     pub fn players(&self) -> &[Player] {
         &self.frame.players
+    }
+
+    #[cfg(test)]
+    pub fn has_skin(&self, name: &str) -> bool {
+        self.skins.contains_key(name)
     }
 }
 
@@ -72,11 +78,14 @@ pub struct Players {
     /// When the game wrote its port: written again, it is tried anew.
     written: Option<std::time::SystemTime>,
     skins: HashMap<String, Option<TextureHandle>>,
+    /// The pictures of skins a session's host sent, for want of the game's
+    /// folder.
+    sent: HashMap<String, Vec<u8>>,
 }
 
 impl Players {
     pub fn new(dir: PathBuf) -> Players {
-        Players { dir, frame: Arc::default(), socket: Arc::default(), thread: None, tried: None, lost: None, written: None, skins: HashMap::new() }
+        Players { dir, frame: Arc::default(), socket: Arc::default(), thread: None, tried: None, lost: None, written: None, skins: HashMap::new(), sent: HashMap::new() }
     }
 
     pub fn dir(&self) -> &Path {
@@ -133,17 +142,31 @@ impl Players {
             .ok();
     }
 
-    /// The players in `dimension` (the game's name of it, `overworld`, …),
-    /// their skins loaded as they come; `None` when there are none.
-    pub fn shown(&mut self, ctx: &egui::Context, dimension: &str) -> Option<Arc<Shown>> {
+    /// A frame from the session's host.
+    pub fn take_frame(&mut self, frame: Frame) {
+        *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(frame));
+    }
+
+    /// A skin from the session's host, before the frames that name it.
+    pub fn take_skin(&mut self, name: String, png: Vec<u8>) {
+        self.sent.insert(name, png);
+    }
+
+    /// The players in `dimension` (the game's name of it, `overworld`, …;
+    /// none: whichever, as the session's host sends only the map's); `None`
+    /// when there are none.
+    pub fn frame(&self, dimension: Option<&str>) -> Option<Arc<Frame>> {
         let frame = self.frame.lock().ok()?.clone()?;
-        if frame.dimension != dimension || frame.players.is_empty() {
-            return None;
-        }
+        (dimension.is_none_or(|d| d == frame.dimension) && !frame.players.is_empty()).then_some(frame)
+    }
+
+    /// The same, their skins loaded as they come.
+    pub fn shown(&mut self, ctx: &egui::Context, dimension: Option<&str>) -> Option<Arc<Shown>> {
+        let frame = self.frame(dimension)?;
         for p in &frame.players {
             if !self.skins.contains_key(&p.skin) {
                 // shortcut: a skin that does not read is not tried again; the game writes it before the frame naming it.
-                let texture = load_skin(&self.dir, &p.skin).map(|image| ctx.load_texture(format!("skin {}", p.skin), image, egui::TextureOptions::NEAREST));
+                let texture = self.sent.get(&p.skin).cloned().or_else(|| skin_file(&self.dir, &p.skin)).and_then(|png| read_skin(&png)).map(|image| ctx.load_texture(format!("skin {}", p.skin), image, egui::TextureOptions::NEAREST));
                 self.skins.insert(p.skin.clone(), texture);
             }
         }
@@ -164,11 +187,18 @@ impl Drop for Players {
 }
 
 /// `skins/<name>.png`, the name as the game makes it (letters, digits, `._-`).
-fn load_skin(dir: &Path, name: &str) -> Option<egui::ColorImage> {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-        return None;
-    }
-    let image = image::load_from_memory(&std::fs::read(dir.join("skins").join(format!("{name}.png"))).ok()?).ok()?.to_rgba8();
+pub fn skin_file(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    let named = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    named.then(|| std::fs::read(dir.join("skins").join(format!("{name}.png"))).ok())?
+}
+
+fn read_skin(png: &[u8]) -> Option<egui::ColorImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(png)).with_guessed_format().ok()?;
+    // Maybe another computer's: no picture larger than any skin.
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height) = (Some(2048), Some(2048));
+    reader.limits(limits);
+    let image = reader.decode().ok()?.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
@@ -350,13 +380,13 @@ mod tests {
         writeln!(socket, r#"{{"dimension":"overworld","players":[{{"id":"x","name":"Steve","skin":"steve","at":[10,64,20],"quads":[{up}]}}]}}"#).unwrap();
         let start = Instant::now();
         let shown = loop {
-            if let Some(shown) = players.shown(&ctx, "overworld") {
+            if let Some(shown) = players.shown(&ctx, Some("overworld")) {
                 break shown;
             }
             assert!(start.elapsed() < Duration::from_secs(5), "no frame came");
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert!(players.shown(&ctx, "the_nether").is_none());
+        assert!(players.shown(&ctx, Some("the_nether")).is_none());
         let p = &shown.players()[0];
         assert_eq!((p.name.as_str(), p.at), ("Steve", [10.0, 64.0, 20.0]));
         assert!(shown.skins.contains_key("steve"));
@@ -370,7 +400,7 @@ mod tests {
         drop(socket);
         drop(game);
         let start = Instant::now();
-        while players.shown(&ctx, "overworld").is_some() {
+        while players.shown(&ctx, Some("overworld")).is_some() {
             assert!(start.elapsed() < Duration::from_secs(5), "the players stayed after the game left");
             std::thread::sleep(Duration::from_millis(10));
         }

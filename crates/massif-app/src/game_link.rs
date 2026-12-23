@@ -335,6 +335,8 @@ pub struct Link {
     pub seen: Option<(u64, Instant)>,
     /// Where Massif looked as last told to the game, and when.
     shown: Option<(Pov, Instant)>,
+    /// The guests of one's session as last told to the game, and when.
+    team: Option<(Vec<crate::team::Peer>, Instant)>,
     /// The steps back the game asked for ([`History`]) as last read, and
     /// when its file was written then.
     back: (i64, Option<SystemTime>),
@@ -367,7 +369,7 @@ struct History {
 impl Link {
     pub fn new(file: PathBuf, request: Request) -> Link {
         let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-        let mut link = Link { file, request, modified, checked: Instant::now(), sends: 0, sent: None, importing: false, sending: false, seen: None, shown: None, back: (0, None), imported: None, last: None, known: HashMap::new(), rebased: BTreeSet::new(), following: Default::default(), incoming_checked: Instant::now() };
+        let mut link = Link { file, request, modified, checked: Instant::now(), sends: 0, sent: None, importing: false, sending: false, seen: None, shown: None, team: None, back: (0, None), imported: None, last: None, known: HashMap::new(), rebased: BTreeSet::new(), following: Default::default(), incoming_checked: Instant::now() };
         // Asked of a Massif before, opened again on the same request: done
         // then, and its sends go on after those it made.
         link.history_steps();
@@ -553,6 +555,22 @@ impl Link {
         VIEW_ALIVE
     }
 
+    /// Tells the game who else is on the map it is linked with, with no
+    /// player there: the guests of the session one hosts (`team.json`), for
+    /// it to show and tell its server. Written as they move, and to say they
+    /// are still there; empty once, after the last left.
+    pub fn show_team(&mut self, mut guests: Vec<crate::team::Peer>) {
+        guests.retain(|p| p.view.is_some());
+        let told = self.team.as_ref();
+        if guests.is_empty() && told.is_none() || told.is_some_and(|(t, at)| *t == guests && at.elapsed() < VIEW_ALIVE) {
+            return;
+        }
+        let list: Vec<_> = guests.iter().map(|p| serde_json::json!({ "name": p.name, "color": u32::from_be_bytes([0, p.color[0], p.color[1], p.color[2]]), "view": p.view })).collect();
+        // shortcut: a write that fails is tried again at the next move, unsaid, as in `show`.
+        let _ = massif_core::atomic::write(&self.dir().join("team.json"), serde_json::Value::from(list).to_string().as_bytes(), false);
+        self.team = (!guests.is_empty()).then(|| (guests, Instant::now()));
+    }
+
     /// A new request the game wrote since (G pressed again), looked for
     /// once a second; the same `seq` over a wider area when the game's Whole
     /// world sent only the chunks new or changed into the land already here.
@@ -608,6 +626,15 @@ mod tests {
         assert_eq!((seen["eye"][1].as_f64(), seen["area"][3].as_f64()), (Some(300.0), Some(-200.0)));
         assert!(link.view_wait().is_some());
         assert!(link.show(pov) < VIEW_ALIVE);
+        // The guests of one's session: as they are, then none, once.
+        let guest = |view| crate::team::Peer { name: "Ann".into(), color: [255, 140, 66], view, graph: None };
+        let team = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join("team.json")).unwrap()).unwrap();
+        link.show_team(vec![guest(None)]);
+        assert!(!dir.join("team.json").exists(), "no one looks anywhere yet");
+        link.show_team(vec![guest(Some((&pov).into()))]);
+        assert_eq!((team()[0]["name"].as_str(), team()[0]["color"].as_u64(), team()[0]["view"]["eye"][1].as_f64()), (Some("Ann"), Some(0xFF8C42), Some(300.0)));
+        link.show_team(Vec::new());
+        assert_eq!(team(), serde_json::json!([]));
         // The game's Undo and Redo: the steps asked since last read, once.
         let history = |seq: u64, back: i64| std::fs::write(dir.join("history.json"), format!(r#"{{"seq": {seq}, "back": {back}}}"#)).unwrap();
         history(1, 2);

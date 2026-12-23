@@ -3,6 +3,7 @@ package massif.mod;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -63,9 +64,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p>What the game asks ({@code op}): {@code area} (the land around the player, or all the world's), {@code more} (its next chunks),
  * {@code write} (a change, in parts), {@code undo} and {@code redo} (an entry of the log, or the player's last),
- * {@code admin} (the players and the log), {@code permit} (an admin's choice), {@code view} (where the player's Massif looks) and
- * {@code height} (an admin's Massif's height). What it answers: {@code chunks}, {@code state} (the player's standing, and what
- * just happened), {@code flash} (what changed, outlined), {@code eye} (where another player's Massif looks) and {@code admin}.
+ * {@code admin} (the players and the log), {@code permit} (an admin's choice), {@code view} (where the player's Massif looks),
+ * {@code team} (the guests of the session that Massif hosts, and where they look) and {@code height} (an admin's Massif's height). What it answers: {@code chunks}, {@code state} (the player's standing, and what
+ * just happened), {@code flash} (what changed, outlined), {@code eye} (where another player's Massif looks, or a guest's of it) and {@code admin}.
  */
 public final class MassifServer {
 	static final Logger LOG = LoggerFactory.getLogger("massif");
@@ -104,6 +105,8 @@ public final class MassifServer {
 		boolean sync;
 		/** Live collab (the G screen's switch): the player's changes go to the others on, and theirs to them. */
 		boolean collab;
+		/** The guests of the session the player's Massif hosts, as the others know them ({@link #team}). */
+		Set<UUID> mates = Set.of();
 		/** The changed chunks not sent back yet (see {@link #heartbeat}). */
 		final Set<Long> pending = new LinkedHashSet<>();
 		/** Massif's pace: ticks between two sends (0: every tick), and chunks sent back at most in {@link #WINDOW} ticks. */
@@ -160,6 +163,8 @@ public final class MassifServer {
 
 	static void left(Who p) {
 		eye(p, new int[0]);
+		Session s = session(p);
+		if (s != null) team(p, s, new ListTag());
 		after(p, () -> commit(p));
 	}
 
@@ -221,6 +226,10 @@ public final class MassifServer {
 				}
 				if (session(p) != null && journal.allowed(p.id(), admin)) eye(p, m.getIntArray("view").orElse(new int[0]));
 			}
+			case "team" -> {
+				Session s = session(p);
+				if (s != null && journal.allowed(p.id(), admin)) team(p, s, m.getListOrEmpty("team"));
+			}
 			case "color" -> {
 				if (journal.allowed(p.id(), admin)) {
 					journal.member(p.id(), p.name()).color = m.getIntOr("color", 0xFFFFFF) & 0xFFFFFF;
@@ -254,6 +263,7 @@ public final class MassifServer {
 		m.putInt("color", journal.member(p.id(), p.name()).color);
 		m.putInt("undos", undos[0]);
 		m.putInt("redos", undos[1]);
+		m.putBoolean("team", true);
 		if (said != null) m.put("said", ComponentSerialization.CODEC.encodeStart(NbtOps.INSTANCE, said).getOrThrow());
 		p.send(m);
 	}
@@ -308,6 +318,7 @@ public final class MassifServer {
 		}
 		s.sync = sync;
 		s.collab = before != null && before.collab;
+		if (before != null) s.mates = before.mates;
 		sessions.put(p.key(), s);
 		syncing();
 		state(p, all.size() > MOST ? Component.translatable("massif.status.most", MOST, all.size()) : null);
@@ -771,11 +782,32 @@ public final class MassifServer {
 
 	/** Where a player's Massif looks ({@code Bridge.Seen#pack}; empty for closed), for the others in their level to see, in their colour. */
 	private static void eye(Who p, int[] view) {
-		if (journal == null || view.length != 0 && view.length != 6 && view.length != 10) return;
+		if (journal != null) eye(p, p.key(), p.name(), journal.member(p.id(), p.name()).color, view);
+	}
+
+	/** The guests of the session a player's Massif hosts, shown to the others as Massifs of their own; those gone since, no longer. */
+	private static void team(Who p, Session s, ListTag team) {
+		Set<UUID> now = new HashSet<>();
+		for (int k = 0; k < Math.min(team.size(), Link.MATES); k++) {
+			CompoundTag t = team.getCompoundOrEmpty(k);
+			// Typed by anyone: no colour codes, no line breaks, no name across the screen.
+			String name = t.getStringOr("name", "").replaceAll("\\p{Cntrl}|\\u00a7.?", "").strip();
+			if (name.isEmpty()) continue;
+			name = name.substring(0, Math.min(name.length(), 40));
+			UUID key = UUID.nameUUIDFromBytes((p.key() + "/" + name).getBytes(StandardCharsets.UTF_8));
+			if (now.add(key)) eye(p, key, name, t.getIntOr("color", 0xFFFFFF) & 0xFFFFFF, t.getIntArray("view").orElse(new int[0]));
+		}
+		for (UUID gone : s.mates) if (!now.contains(gone)) eye(p, gone, "", 0, new int[0]);
+		s.mates = now;
+	}
+
+	private static void eye(Who p, UUID key, String name, int color, int[] view) {
+		// Closed, a 2D map's or a 3D view's.
+		if (view.length != 0 && view.length != 6 && view.length != 9 && view.length != 10) return;
 		CompoundTag m = Net.op("eye");
-		m.putString("player", p.key().toString());
-		m.putString("name", p.name());
-		m.putInt("color", journal.member(p.id(), p.name()).color);
+		m.putString("player", key.toString());
+		m.putString("name", name);
+		m.putInt("color", color);
 		m.putIntArray("view", view);
 		for (Who q : everyone(p.level().getServer())) if (!q.key().equals(p.key()) && q.level() == p.level()) q.send(m);
 	}

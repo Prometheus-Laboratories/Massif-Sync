@@ -14,17 +14,23 @@
 //! shares the Generator's graph, whole: of two changes made at once, the
 //! last to reach the host is kept.
 //!
+//! A host linked with a game (see `game_link`) stands between it and its
+//! guests: they get the game's players as it draws them, and the other
+//! Massifs of its server; the game gets the guests ([`Host::guests`]), to
+//! show them and tell its server.
+//!
 //! On the wire, each frame is a `u32` length (little endian), a kind byte and
 //! its payload: [`Msg`] as JSON, a change (`u64` number and the message), a
 //! change of another's, or the map (a `.massif` file). What the host reads
 //! from a guest is capped, so a guest cannot make it hold more than
 //! [`GUEST_FRAME`] at once.
 
+use crate::game_players::{Frame, Players};
 use massif_core::live::Session;
 use massif_core::world::World;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +56,14 @@ const CHANGE: u8 = 1;
 /// Another person's change, relayed by the host.
 const OTHERS: u8 = 2;
 const MAP: u8 = 3;
+/// The players of the host's game ([`Frame`] as JSON, deflated).
+const PLAYERS: u8 = 4;
+/// A skin those players wear: its name's length (a byte), name and picture.
+const SKIN: u8 = 5;
+/// The players of the host's game go to the guests this often at most.
+const PLAYERS_EVERY: Duration = Duration::from_millis(50);
+/// The most a frame of players is read to, inflated.
+const PLAYERS_MAX: u64 = 16 << 20;
 
 /// What a person may do in the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +102,7 @@ impl From<&crate::game_link::Pov> for View {
 }
 
 /// Another person at work on the map, as the views draw them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Peer {
     pub name: String,
     pub color: [u8; 3],
@@ -134,6 +148,8 @@ pub enum Msg {
     /// The Generator's graph after `from`'s change (the host is 0), in the
     /// host's order; null to `from` alone for one not taken.
     Graph { graph: Value, from: u32 },
+    /// The people of the host's game's server in their Massif.
+    Game { peers: Vec<Peer> },
     /// The guest's change `seq` is in the host's order.
     Ack { seq: u64 },
     /// The session is over for this guest.
@@ -259,6 +275,9 @@ fn change(seq: u64, message: &[u8]) -> (u8, Vec<u8>) {
 enum Out {
     Frame(u8, Vec<u8>),
     Map(Box<World>),
+    /// The game's players, and what tells the host they went: a slow
+    /// connection misses the frames between.
+    Players(Arc<Vec<u8>>, Arc<AtomicBool>),
     Close,
 }
 
@@ -276,6 +295,11 @@ fn writer(stream: TcpStream) -> Sender<Out> {
                         let mut bytes = Vec::new();
                         massif_format::write(&world, &mut bytes).map_err(|e| std::io::Error::other(e.to_string())).and_then(|_| write_frame(&mut w, MAP, &bytes))
                     }
+                    Out::Players(payload, busy) => {
+                        let done = write_frame(&mut w, PLAYERS, &payload);
+                        busy.store(false, Ordering::Relaxed);
+                        done
+                    }
                     Out::Close => break,
                 };
                 if done.is_err() {
@@ -287,6 +311,20 @@ fn writer(stream: TcpStream) -> Sender<Out> {
         })
         .expect("a thread");
     tx
+}
+
+fn pack_players(frame: Option<&Frame>) -> Vec<u8> {
+    let none = Frame::default();
+    let json = serde_json::to_vec(frame.unwrap_or(&none)).unwrap_or_default();
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let _ = z.write_all(&json);
+    z.finish().unwrap_or_default()
+}
+
+fn unpack_players(payload: &[u8]) -> Option<Frame> {
+    let mut json = Vec::new();
+    flate2::read::ZlibDecoder::new(payload).take(PLAYERS_MAX).read_to_end(&mut json).ok()?;
+    serde_json::from_slice(&json).ok()
 }
 
 /// This computer's address on its network, as others on it reach it (no
@@ -312,6 +350,11 @@ struct Conn {
     out: Sender<Out>,
     /// Said hello with a good key.
     member: bool,
+    /// The game's players as last sent, the skins sent, and whether the
+    /// last are still on their way.
+    players: Option<Arc<Frame>>,
+    skins: HashSet<String>,
+    busy: Arc<AtomicBool>,
 }
 
 /// Someone with no link, waiting for the owner to let them in.
@@ -337,6 +380,11 @@ pub struct Host {
     stop: Arc<AtomicBool>,
     roster_dirty: bool,
     roster_at: Instant,
+    /// What came while the owner was drawing, for the next [`Host::poll`].
+    waiting: VecDeque<HostEvent>,
+    /// The people of the linked game's server in their Massif.
+    game: Vec<Peer>,
+    players_at: Option<Instant>,
 }
 
 /// What a frame of the session did.
@@ -404,6 +452,9 @@ impl Host {
             stop,
             roster_dirty: true,
             roster_at: Instant::now(),
+            waiting: VecDeque::new(),
+            game: Vec::new(),
+            players_at: None,
         })
     }
 
@@ -449,6 +500,48 @@ impl Host {
         }
     }
 
+    /// The people of the linked game's server in their Massif, for the
+    /// guests to see too.
+    pub fn show_game(&mut self, peers: Vec<Peer>) {
+        if self.game != peers {
+            self.game = peers;
+            let (kind, payload) = json(&Msg::Game { peers: self.game.clone() });
+            self.broadcast(kind, &payload, None);
+        }
+    }
+
+    /// The linked game's players (none: no game, or none in the map's
+    /// dimension), their skins in the link's folder `dir`.
+    pub fn show_players(&mut self, frame: Option<&Arc<Frame>>, dir: &std::path::Path) {
+        if self.members.len() < 2 || self.players_at.is_some_and(|t| t.elapsed() < PLAYERS_EVERY) {
+            return;
+        }
+        self.players_at = Some(Instant::now());
+        let mut packed = None;
+        for c in self.conns.values_mut().filter(|c| c.member) {
+            let same = match (&c.players, frame) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            if same || c.busy.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            for p in frame.iter().flat_map(|f| &f.players) {
+                if c.skins.insert(p.skin.clone())
+                    && let (Ok(n), Some(png)) = (u8::try_from(p.skin.len()), crate::game_players::skin_file(dir, &p.skin))
+                {
+                    let mut payload = vec![n];
+                    payload.extend_from_slice(p.skin.as_bytes());
+                    payload.extend_from_slice(&png);
+                    let _ = c.out.send(Out::Frame(SKIN, payload));
+                }
+            }
+            let payload = packed.get_or_insert_with(|| Arc::new(pack_players(frame.map(|f| &**f)))).clone();
+            let _ = c.out.send(Out::Players(payload, c.busy.clone()));
+            c.players = frame.cloned();
+        }
+    }
+
     /// The owner's change to the Generator's graph, to everyone.
     pub fn publish_graph(&self, graph: &Value) {
         let (kind, payload) = json(&Msg::Graph { graph: graph.clone(), from: 0 });
@@ -482,14 +575,39 @@ impl Host {
         Some(self.members.remove(at).name)
     }
 
+    /// Where everyone looks, taken and passed on at any time: also while
+    /// the owner draws or turns a view, when the rest waits.
+    pub fn watch(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            if let HostEvent::Frame(id, JSON, payload) = &event
+                && let Some(m) = self.members.iter_mut().find(|m| m.id == *id)
+                && let Ok(Msg::View { view, graph }) = serde_json::from_slice::<Msg>(payload)
+            {
+                if (m.view, m.graph) != (view, graph) {
+                    (m.view, m.graph) = (view, graph);
+                    self.roster_dirty = true;
+                }
+                continue;
+            }
+            self.waiting.push_back(event);
+        }
+        if self.roster_dirty && self.roster_at.elapsed() >= Duration::from_millis(100) {
+            self.roster_dirty = false;
+            self.roster_at = Instant::now();
+            let (kind, payload) = json(&Msg::Roster { members: self.members.clone() });
+            self.broadcast(kind, &payload, None);
+        }
+    }
+
     /// What came since the last frame: guests let in (and given `world`),
     /// their changes put into it and passed on, their views.
     pub fn poll(&mut self, world: &mut World, session: &mut Session) -> Polled {
         let mut polled = Polled::default();
-        while let Ok(event) = self.events.try_recv() {
+        self.watch();
+        for event in std::mem::take(&mut self.waiting) {
             match event {
                 HostEvent::Open(id, out) => {
-                    self.conns.insert(id, Conn { out, member: false });
+                    self.conns.insert(id, Conn { out, member: false, players: None, skins: HashSet::new(), busy: Default::default() });
                 }
                 HostEvent::Gone(id) => {
                     if let Some(name) = self.drop_conn(id) {
@@ -509,12 +627,6 @@ impl Host {
                     self.close(id);
                 }
             }
-        }
-        if self.roster_dirty && self.roster_at.elapsed() >= Duration::from_millis(100) {
-            self.roster_dirty = false;
-            self.roster_at = Instant::now();
-            let (kind, payload) = json(&Msg::Roster { members: self.members.clone() });
-            self.broadcast(kind, &payload, None);
         }
         polled
     }
@@ -572,14 +684,6 @@ impl Host {
                 }
                 self.send(id, json(&Msg::Ack { seq }));
             }
-            (true, JSON, Some(Msg::View { view, graph })) => {
-                if let Some(m) = self.members.iter_mut().find(|m| m.id == id)
-                    && (m.view, m.graph) != (view, graph)
-                {
-                    (m.view, m.graph) = (view, graph);
-                    self.roster_dirty = true;
-                }
-            }
             (true, JSON, Some(Msg::Graph { graph, .. })) => {
                 if graph.is_object() && self.members.iter().any(|m| m.id == id && m.role == Role::Editor) {
                     // Back to its sender too: that tells it where its change stands.
@@ -597,12 +701,16 @@ impl Host {
     }
 
     fn admit(&mut self, id: u32, name: String, role: Role, world: &mut World, polled: &mut Polled) {
+        // Told apart from one of the same name: two Massifs of one computer.
+        let taken = |n: &str| self.members.iter().any(|m| m.name == n);
+        let name = if taken(&name) { (2..).map(|k| format!("{name} {k}")).find(|n| !taken(n)).unwrap_or(name) } else { name };
+        let color = *COLORS.iter().find(|c| self.members.iter().all(|m| m.color != **c)).unwrap_or(&COLORS[self.members.len() % COLORS.len()]);
         let Some(c) = self.conns.get_mut(&id) else { return };
         c.member = true;
         let _ = c.out.send(Out::Frame(JSON, json(&Msg::Welcome { you: id, role }).1));
         // The map as it is: what changes from now on is sent after it.
         let _ = c.out.send(Out::Map(Box::new(world.snapshot())));
-        let color = COLORS[self.members.len() % COLORS.len()];
+        let _ = c.out.send(Out::Frame(JSON, json(&Msg::Game { peers: self.game.clone() }).1));
         self.members.push(Member { id, name: name.clone(), color, role, view: None, graph: None });
         self.roster_dirty = true;
         let role = role.label();
@@ -616,8 +724,13 @@ impl Host {
         }
     }
 
-    pub fn peers(&self) -> Vec<Peer> {
+    /// The guests, for the linked game to show and tell its server.
+    pub fn guests(&self) -> Vec<Peer> {
         peers(&self.members, 0)
+    }
+
+    pub fn peers(&self) -> Vec<Peer> {
+        [self.guests(), self.game.clone()].concat()
     }
 }
 
@@ -645,6 +758,9 @@ pub enum GuestEvent {
     Ack(u64),
     Graph { graph: Value, from: u32 },
     Roster(Vec<Member>),
+    Game(Vec<Peer>),
+    Players(Frame),
+    Skin(String, Vec<u8>),
     Closed(String),
 }
 
@@ -661,6 +777,12 @@ pub struct Guest {
     view_at: Option<Instant>,
     /// One's graph changes the host has not sent back yet.
     graph_pending: u32,
+    /// What came while one was drawing, for the next [`Guest::take`].
+    waiting: VecDeque<GuestEvent>,
+    /// The people of the host's game's server in their Massif, and the
+    /// players that game shows.
+    game: Vec<Peer>,
+    pub players: Players,
 }
 
 impl Guest {
@@ -696,11 +818,20 @@ impl Guest {
                             Ok(Msg::Roster { members }) => GuestEvent::Roster(members),
                             Ok(Msg::Ack { seq }) => GuestEvent::Ack(seq),
                             Ok(Msg::Graph { graph, from }) => GuestEvent::Graph { graph, from },
+                            Ok(Msg::Game { peers }) => GuestEvent::Game(peers),
                             Ok(Msg::Bye { reason }) => return Ok(reason),
                             _ => continue,
                         },
                         MAP => GuestEvent::Map(Box::new(massif_format::read(&payload).map_err(|e| tr!("The host's map could not be read: {e}", e))?)),
                         OTHERS => GuestEvent::Others(payload),
+                        PLAYERS => match unpack_players(&payload) {
+                            Some(frame) => GuestEvent::Players(frame),
+                            None => continue,
+                        },
+                        SKIN => match payload.split_first().and_then(|(n, rest)| rest.split_at_checked(*n as usize)) {
+                            Some((name, png)) => GuestEvent::Skin(String::from_utf8_lossy(name).into_owned(), png.to_vec()),
+                            None => continue,
+                        },
                         _ => continue,
                     };
                     if tx.send(event).is_err() {
@@ -711,7 +842,7 @@ impl Guest {
             .unwrap_or_else(|e| e);
             let _ = tx.send(GuestEvent::Closed(reason));
         });
-        Guest { invite, out, events, you: None, role: Role::Viewer, members: Vec::new(), joined: false, view_at: None, graph_pending: 0 }
+        Guest { invite, out, events, you: None, role: Role::Viewer, members: Vec::new(), joined: false, view_at: None, graph_pending: 0, waiting: VecDeque::new(), game: Vec::new(), players: Players::new(Default::default()) }
     }
 
     fn send(&self, frame: (u8, Vec<u8>)) {
@@ -744,20 +875,35 @@ impl Guest {
         self.send(json(&Msg::View { view, graph }));
     }
 
-    pub fn take(&mut self) -> Vec<GuestEvent> {
-        let mut events = Vec::new();
+    /// Who is in and where they look, taken at any time: also while one
+    /// draws or turns a view, when the rest waits.
+    pub fn watch(&mut self) {
         for e in self.events.try_iter() {
-            match &e {
+            match e {
                 GuestEvent::Welcome { you, role } => {
-                    self.you = Some(*you);
-                    self.role = *role;
+                    self.you = Some(you);
+                    self.role = role;
                 }
                 GuestEvent::Roster(members) => {
-                    self.members = members.clone();
                     if let Some(me) = members.iter().find(|m| Some(m.id) == self.you) {
                         self.role = me.role;
                     }
+                    self.members = members;
                 }
+                GuestEvent::Game(peers) => self.game = peers,
+                GuestEvent::Players(frame) => self.players.take_frame(frame),
+                GuestEvent::Skin(name, png) => self.players.take_skin(name, png),
+                e => self.waiting.push_back(e),
+            }
+        }
+    }
+
+    /// What came of the map since last taken.
+    pub fn take(&mut self) -> Vec<GuestEvent> {
+        self.watch();
+        let mut events = Vec::new();
+        for e in std::mem::take(&mut self.waiting) {
+            match &e {
                 GuestEvent::Graph { from, .. } if Some(*from) == self.you => {
                     self.graph_pending = self.graph_pending.saturating_sub(1);
                     continue;
@@ -772,7 +918,7 @@ impl Guest {
     }
 
     pub fn peers(&self) -> Vec<Peer> {
-        self.you.map(|me| peers(&self.members, me)).unwrap_or_default()
+        self.you.map(|me| [peers(&self.members, me), self.game.clone()].concat()).unwrap_or_default()
     }
 }
 
@@ -1131,6 +1277,61 @@ mod tests {
             closed.is_some()
         });
         assert!(closed.unwrap().contains("removed"));
+    }
+
+    /// Two Massifs of one computer, so of one name, the host's linked with a
+    /// game: the guest gets the game's players with their skins and the
+    /// others of its server, its own name and colour, and both see each
+    /// other move while a stroke holds the map back.
+    #[test]
+    fn a_guest_sees_the_hosts_game_and_all_move_during_a_stroke() {
+        let dir = std::env::temp_dir().join(format!("massif-team-players-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("skins")).unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 100, 50, 255])).save(dir.join("skins").join("steve.png")).unwrap();
+        let mut world = map();
+        let mut host = Host::start(0, "Test").unwrap();
+        host.address = "127.0.0.1".into();
+        let mut session = Session::new(&mut world);
+        let looking = |x: f64| Some(View { eye: [x, 90.0, 0.0], target: [0.0; 3], area: None, center: None });
+        let away = Peer { name: "Zoe".into(), color: [1, 2, 3], view: looking(7.0), graph: None };
+        host.show_game(vec![away.clone()]);
+        let mut guest = Guest::connect(host.invite(Role::Editor), "Test");
+        wait_for(|| {
+            host.poll(&mut world, &mut session);
+            guest.take().iter().any(|e| matches!(e, GuestEvent::Map(_)))
+        });
+        assert_eq!((host.members[1].name.as_str(), host.members[1].color), ("Test 2", COLORS[1]));
+
+        // The owner draws from here on: no poll.
+        host.show(looking(1.0), None);
+        wait_for(|| {
+            guest.show(looking(2.0), None);
+            host.watch();
+            guest.watch();
+            host.guests().iter().any(|p| p.name == "Test 2" && p.view == looking(2.0)) && guest.peers().iter().any(|p| p.name == "Test" && p.view == looking(1.0))
+        });
+        assert!(guest.peers().contains(&away), "the others of the host's game's server");
+        assert!(host.peers().contains(&away) && !host.guests().contains(&away), "not told back to the game");
+
+        let frame: Arc<Frame> = Arc::new(serde_json::from_str(r#"{"dimension":"overworld","players":[{"name":"Steve","skin":"steve","at":[10,64,20],"quads":[0.25,1]}]}"#).unwrap());
+        let ctx = egui::Context::default();
+        let mut shown = None;
+        wait_for(|| {
+            host.show_players(Some(&frame), &dir);
+            guest.watch();
+            shown = guest.players.shown(&ctx, None);
+            shown.is_some()
+        });
+        let shown = shown.unwrap();
+        assert_eq!((shown.players()[0].name.as_str(), shown.players()[0].at, shown.players()[0].quads.len()), ("Steve", [10.0, 64.0, 20.0], 2));
+        assert!(shown.has_skin("steve"));
+        // The game left: no players any more.
+        wait_for(|| {
+            host.show_players(None, &dir);
+            guest.watch();
+            guest.players.shown(&ctx, None).is_none()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
