@@ -299,7 +299,7 @@ impl Request {
         let mut opts = Options::new(world, self.kind());
         opts.area = Some(self.area);
         opts.above = Above::Keep;
-        opts.caves = true;
+        (opts.caves, opts.whole) = (true, true);
         opts
     }
 

@@ -155,9 +155,13 @@ pub fn top_block(reg: &Registry, t: TerrainId) -> Option<BlockId> {
 }
 
 /// The block of terrain `t`'s top at `(x, y, z)` in a world of seed
-/// `seed`: of its mix, the one the column has there.
-pub fn surface_block(reg: &Registry, t: TerrainId, x: i32, y: i32, z: i32, seed: u64) -> Option<BlockId> {
-    reg.terrain(t).strata.first().filter(|s| !s.blocks.is_empty()).map(|s| crate::compose::stratum_block(s, x, y, z, seed))
+/// `seed`, the ground's precise height being `top`: of its mix, the one the
+/// column has there.
+pub fn surface_block(reg: &Registry, t: TerrainId, (x, y, z): (i32, i32, i32), top: f32, seed: u64) -> Option<BlockId> {
+    reg.terrain(t).strata.first().filter(|s| !s.blocks.is_empty()).map(|s| match reg.wp_blobs(t, s) {
+        Some(blobs) => blobs.at(x, y, z, Some(top)),
+        None => crate::compose::stratum_block(s, x, y, z, seed),
+    })
 }
 
 // ------------------------------------------------- the profiles' data --
@@ -175,6 +179,11 @@ pub struct SmoothProfile {
     /// the block's name.
     #[serde(default)]
     pub defaults: Vec<SmoothDefault>,
+    /// The blocks with no partial block of their own, in the game or the
+    /// mod, each with the block whose pieces it takes (the game's moss,
+    /// Conquest's light green sphagnum moss).
+    #[serde(default)]
+    pub stand_ins: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -192,6 +201,7 @@ fn vanilla() -> &'static SmoothProfile {
         let rock = ["stone", "cobblestone", "andesite", "diorite", "granite", "deepslate", "tuff", "blackstone", "sandstone", "bricks", "brick", "basalt", "calcite", "planks", "prismarine", "quartz", "purpur", "terracotta"];
         SmoothProfile {
             suffixes: BTreeMap::from([(Shape::Slab, vec!["_slab".into()]), (Shape::Stairs, vec!["_stairs".into()])]),
+            stand_ins: BTreeMap::new(),
             defaults: vec![
                 SmoothDefault { words: vec!["snow".into()], shapes: vec![Shape::Layers] },
                 SmoothDefault { words: rock.map(String::from).to_vec(), shapes: vec![Shape::Slab, Shape::Stairs] },
@@ -320,6 +330,9 @@ pub struct Family {
     pub stairs: Option<String>,
     pub vertical_slab: Option<String>,
     pub corner: Option<String>,
+    /// The block these are the pieces of, when the block has none of its
+    /// own ([`SmoothProfile::stand_ins`]).
+    pub stand_in: Option<String>,
 }
 
 impl Family {
@@ -371,7 +384,22 @@ pub fn bases(path: &str) -> Vec<String> {
 /// `limestone_slab` over `stone_slab`). A block that is itself a slab (a
 /// slab chosen by hand, or a cover's turned into ground) is its own slab,
 /// and its stairs those of its base; a block of layers is its own layers.
+/// A block with no piece at all takes those of the block a profile names in
+/// its stead, where that one is known.
 pub fn family(name: &str, known: &Known) -> Family {
+    let own = own_family(name, known);
+    if !own.shapes().is_empty() {
+        return own;
+    }
+    let other = profiles().into_iter().filter_map(|(_, p)| p.stand_ins.get(name)).find(|b| known.exists(b));
+    match other.map(|b| (b, own_family(b, known))) {
+        Some((b, f)) if !f.shapes().is_empty() => Family { stand_in: Some(b.clone()), ..f },
+        _ => own,
+    }
+}
+
+/// The pieces that are `name`'s own (see [`family`]).
+fn own_family(name: &str, known: &Known) -> Family {
     let (ns, own_path) = name.split_once(':').unwrap_or(("minecraft", name));
     let own_shape = crate::block_families::shape_of(name).map(|s| s.0);
     // The full block a shape is of, for its other shapes.
@@ -432,6 +460,7 @@ pub fn family(name: &str, known: &Known) -> Family {
         stairs: find(Shape::Stairs),
         vertical_slab: find(Shape::VerticalSlab),
         corner: find(Shape::Corner),
+        stand_in: None,
     }
 }
 
@@ -573,6 +602,17 @@ pub struct Column {
     /// a piece in a block under it is waterlogged, the shallowest step of
     /// layered ground under a lake's waterline included.
     pub water: i16,
+    /// Which of its blocks water touches, over it or beside it: bit 0 its
+    /// top block, bit 1 the one under it, bit 2 the place over its top.
+    /// The game's snow, which holds no water, does not last there: water
+    /// runs into it.
+    pub wet: u8,
+}
+
+/// Whether the block of layers `id` gives way to water beside it or over it
+/// (the game's snow; a mod's layers hold it, or are solid).
+pub fn washes_away(id: &str) -> bool {
+    id == "minecraft:snow"
 }
 
 /// The piece of a column, of the shapes it `may` use (those allowed and
@@ -740,11 +780,13 @@ pub fn plan_tile(dim: &Dimension, settings: &SmoothSettings, pos: TilePos) -> Ve
     let side = (TILE_SIZE + 2 * M) as usize;
     let at = |lx: i32, lz: i32| (lz + M) as usize * side + (lx + M) as usize;
     let (mut raw, mut wet) = (vec![None; side * side], vec![false; side * side]);
+    let mut level = vec![crate::NO_FLUID; side * side];
     for lz in -M..TILE_SIZE + M {
         for lx in -M..TILE_SIZE + M {
             let n = neighbour_height(ground, &here, pos, &mut near, lx, lz);
             raw[at(lx, lz)] = n.map(|n| n.0);
-            wet[at(lx, lz)] = n.is_some_and(|n| n.1);
+            level[at(lx, lz)] = n.map_or(crate::NO_FLUID, |n| n.1);
+            wet[at(lx, lz)] = level[at(lx, lz)] != crate::NO_FLUID;
         }
     }
     let mut surface: Vec<Option<(i32, u8)>> = vec![None; side * side];
@@ -787,6 +829,9 @@ pub fn plan_tile(dim: &Dimension, settings: &SmoothSettings, pos: TilePos) -> Ve
             let Some((y1, eighths)) = surface[at(lx, lz)] else { continue };
             let (mut up, mut diag, mut cliff, mut down, mut down2) = (0u8, 0u8, 0u8, 0u8, 0u8);
             let (mut beside, mut across) = ([i8::MIN; 4], [i8::MIN; 4]);
+            // The water over it, from its top up.
+            let own = level[at(lx, lz)];
+            let mut touched = if own != crate::NO_FLUID && own as i32 > y1 { 0b101 } else { 0 };
             for (k, side) in Side::ALL.into_iter().enumerate() {
                 let (dx, dz) = side.step();
                 let n = raw[at(lx + dx, lz + dz)];
@@ -794,6 +839,15 @@ pub fn plan_tile(dim: &Dimension, settings: &SmoothSettings, pos: TilePos) -> Ve
                     Some(t) if t == y1 + 1 => up |= 1 << k,
                     Some(t) if t >= y1 + 2 => cliff |= 1 << k,
                     _ => {}
+                }
+                // The water beside it, over the land there.
+                let there = level[at(lx + dx, lz + dz)];
+                if there != crate::NO_FLUID && let Some(n) = n {
+                    for (bit, y) in [(1, y1 - 1), (2, y1 - 2), (4, y1)] {
+                        if (crate::compose::block_top(n)..there as i32).contains(&y) {
+                            touched |= bit;
+                        }
+                    }
                 }
                 // A side shows where the land beside lies under its top by
                 // more than half an eighth.
@@ -808,26 +862,26 @@ pub fn plan_tile(dim: &Dimension, settings: &SmoothSettings, pos: TilePos) -> Ve
                 beside[k] = rel(y1, lx + dx, lz + dz);
                 across[k] = rel(y1, lx + dx + ex, lz + dz + ez);
             }
-            out.push(Column { cell: i as u16, y1, eighths, up, diag, cliff, down, down2, beside, across, terrain: TerrainId(here.terrain.get(i)), block, water: here.fluid.get(i) });
+            out.push(Column { cell: i as u16, y1, eighths, up, diag, cliff, down, down2, beside, across, terrain: TerrainId(here.terrain.get(i)), block, water: here.fluid.get(i), wet: touched });
         }
     }
     out
 }
 
 /// The height of the ground at `(lx, lz)` from tile `pos`'s corner, in
-/// `here` or a tile around it (read once into `near`), and whether water
-/// lies on it.
-fn neighbour_height<'a>(ground: &'a crate::level::Level, here: &crate::tile::Tile, pos: TilePos, near: &mut HashMap<(i32, i32), Option<TileRef<'a>>>, lx: i32, lz: i32) -> Option<(f32, bool)> {
+/// `here` or a tile around it (read once into `near`), and the level of the
+/// water on it.
+fn neighbour_height<'a>(ground: &'a crate::level::Level, here: &crate::tile::Tile, pos: TilePos, near: &mut HashMap<(i32, i32), Option<TileRef<'a>>>, lx: i32, lz: i32) -> Option<(f32, i16)> {
     if (0..TILE_SIZE).contains(&lx) && (0..TILE_SIZE).contains(&lz) {
         let i = local_index(lx, lz);
-        return Some((here.top.get(i), here.fluid.get(i) != crate::NO_FLUID));
+        return Some((here.top.get(i), here.fluid.get(i)));
     }
     let (tx, tz) = (lx.div_euclid(TILE_SIZE), lz.div_euclid(TILE_SIZE));
     let tile = near.entry((tx, tz)).or_insert_with(|| ground.view(pos.offset(tx, tz)));
     let (ox, oz) = pos.origin();
     tile.as_ref().map(|t| {
         let i = local_index(ox + lx, oz + lz);
-        (t.top.get(i), t.fluid.get(i) != crate::NO_FLUID)
+        (t.top.get(i), t.fluid.get(i))
     })
 }
 
@@ -909,7 +963,7 @@ mod tests {
         let c = |e: u8, up: u8, diag: u8, cliff: u8| {
             let beside = std::array::from_fn(|k| if up & (1 << k) != 0 { 8 } else if cliff & (1 << k) != 0 { 16 } else { 0 });
             let across = std::array::from_fn(|k| if diag & (1 << k) != 0 { 8 } else { 0 });
-            Column { cell: 0, y1: 64, eighths: e, up, diag, cliff, down: 0, down2: 0, beside, across, terrain: TerrainId(0), block: None, water: crate::NO_FLUID }
+            Column { cell: 0, y1: 64, eighths: e, up, diag, cliff, down: 0, down2: 0, beside, across, terrain: TerrainId(0), block: None, water: crate::NO_FLUID, wet: 0 }
         };
         let layers = ShapeSet::of(&[Shape::Layers]);
         // Three eighths under the top block's top: three eighths in its place.
@@ -984,6 +1038,39 @@ mod tests {
         for name in ["minecraft:grass_block", "minecraft:gravel", "minecraft:red_sand", "minecraft:mycelium", "minecraft:dirt", "minecraft:terracotta", "minecraft:orange_terracotta", "minecraft:dripstone_block", "conquest:orange_mudstone"] {
             assert_eq!(default_shapes(name), all, "{name}");
         }
+    }
+
+    /// The user's caldera, its floor of the game's moss: neither the game
+    /// nor Conquest Reforged has a piece of it, so it stayed whole blocks
+    /// in a map smoothed all around. It takes the pieces of the mod's
+    /// nearest moss, rooted dirt those of dirt; without the mod, none.
+    #[test]
+    fn a_block_without_pieces_takes_those_of_its_stand_in() {
+        let mods: HashMap<String, Vec<String>> = [
+            ("conquest:light_green_sphagnum_moss_block", ""),
+            ("conquest:light_green_sphagnum_moss_block_layer", "layers"),
+            ("conquest:light_green_sphagnum_moss_block_stairs", "facing"),
+            ("conquest:loamy_dirt_slab", "layers"),
+            ("conquest:gravel_layer", "layers"),
+        ]
+        .into_iter()
+        .map(|(k, p)| (k.to_owned(), if p.is_empty() { Vec::new() } else { vec![p.to_owned()] }))
+        .collect();
+        let name_of = |id: &str| (id == "minecraft:dirt").then(|| "Loamy Dirt".to_owned());
+        let families = crate::block_families::BlockFamilies::from_recipes([("minecraft:dirt", "conquest:loamy_dirt_slab")], &name_of);
+        let vanilla = |id: &str| ["minecraft:moss_block", "minecraft:dirt", "minecraft:rooted_dirt", "minecraft:gravel"].contains(&id);
+        let known = Known { vanilla: &vanilla, mods: &mods, families: &families };
+        let moss = family("minecraft:moss_block", &known);
+        assert_eq!(moss.layers.as_deref(), Some("conquest:light_green_sphagnum_moss_block_layer"));
+        assert_eq!(moss.stairs.as_deref(), Some("conquest:light_green_sphagnum_moss_block_stairs"));
+        assert_eq!(moss.stand_in.as_deref(), Some("conquest:light_green_sphagnum_moss_block"));
+        let rooted = family("minecraft:rooted_dirt", &known);
+        assert_eq!((rooted.slab.as_deref(), rooted.slab_layers), (Some("conquest:loamy_dirt_slab"), true));
+        // A block with pieces keeps its own.
+        let gravel = family("minecraft:gravel", &known);
+        assert_eq!((gravel.layers.as_deref(), gravel.stand_in), (Some("conquest:gravel_layer"), None));
+        let alone = Known { vanilla: &vanilla, mods: &HashMap::new(), families: crate::block_families::none() };
+        assert_eq!(family("minecraft:moss_block", &alone), Family::default(), "the game alone has nothing for it");
     }
 
     #[test]

@@ -139,6 +139,26 @@ pub const POPUP_RADIUS: u8 = 12;
 pub const GROUP_RADIUS: u8 = 10;
 pub const TILE_RADIUS: u8 = 8;
 pub const PILL: u8 = 255;
+/// The lane a scroll bar has beside what it scrolls, and the bar in it:
+/// thin at rest, wide under the pointer. 6 points clear of the content,
+/// then 2.
+pub const SCROLL_LANE: f32 = 9.0;
+pub const SCROLL_BAR_THIN: f32 = 3.0;
+pub const SCROLL_BAR_WIDE: f32 = 7.0;
+
+/// The scroll bars of `ui`, in the padding its content already has on the
+/// right ([`PAD`] or so) rather than in a lane taken from its width: a
+/// panel's. [`scroll_lane`] in it gives the lane back to what scrolls
+/// inside.
+pub fn scroll_in_padding(ui: &mut egui::Ui) {
+    let s = &mut ui.spacing_mut().scroll;
+    (s.floating_allocated_width, s.bar_outer_margin) = (0.0, 2.0);
+}
+
+pub fn scroll_lane(ui: &mut egui::Ui) {
+    let s = &mut ui.spacing_mut().scroll;
+    (s.floating_allocated_width, s.bar_outer_margin) = (SCROLL_LANE, 0.0);
+}
 /// The smallest radius a nested corner takes: below it, corners read as
 /// square ones drawn badly.
 pub const MIN_RADIUS: u8 = 4;
@@ -600,7 +620,8 @@ pub fn primary_button(ui: &egui::Ui, text: impl Into<String>) -> egui::Button<'s
 }
 
 /// The system's interface typeface and its monospaced one, when they can be
-/// read: SF Pro and SF Mono on macOS, Segoe UI and Consolas on Windows.
+/// read: SF Pro and SF Mono on macOS, Segoe UI and Consolas on Windows;
+/// Inter, built into Massif, elsewhere.
 fn system_fonts() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let read = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
     if cfg!(target_os = "macos") {
@@ -611,10 +632,10 @@ fn system_fonts() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     } else if cfg!(target_os = "windows") {
         (read(&["C:\\Windows\\Fonts\\segoeui.ttf"]), read(&["C:\\Windows\\Fonts\\consola.ttf"]))
     } else {
-        (
-            read(&["/usr/share/fonts/truetype/inter/Inter-Regular.ttf", "/usr/share/fonts/opentype/inter/Inter-Regular.otf"]),
-            None,
-        )
+        // Massif's own Inter. The one Linux distributions package has glyphs
+        // of its own where Lucide's are (U+E000 on): with it installed, most
+        // icons were digits and accented letters.
+        (None, None)
     }
 }
 
@@ -736,7 +757,7 @@ pub fn typeface() -> Typeface {
 }
 
 /// Set the interface in `face`: it comes first, the system's typeface and
-/// egui's after it for what it lacks, Lucide's icons last; numbers and code
+/// egui's after it for what it lacks, Lucide's icons, then Inter; numbers and code
 /// stay in the system's monospaced font. Every typeface also has a family
 /// of its own, for the settings to show each in itself.
 pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
@@ -758,7 +779,11 @@ pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
     // before egui's own fonts, whose few icons sit where some of its are.
     let mut lucide = FontData::from_static(lucide_icons::LUCIDE_FONT_BYTES);
     lucide.tweak.scale = 1.08;
-    lucide.tweak.y_offset_factor = 0.07;
+    // An icon's middle on the middle of the capitals beside it, which is
+    // the row's within 0.03 of the size in every typeface here: an icon
+    // alone in a button or a field is then centred too (at 0.07 it stood
+    // 1 point low).
+    lucide.tweak.y_offset_factor = 0.02;
     fonts.font_data.insert("lucide".to_owned(), Arc::new(lucide));
     // After Lucide: Segoe UI Symbol has glyphs of its own where Lucide's are.
     if let Some(symbols) = system_symbols() {
@@ -775,6 +800,11 @@ pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
             names.push("system symbols".to_owned());
         }
         names.extend(fallback.iter().cloned());
+        // Inter last, for the signs the others lack: the Enter key's (⏎) was
+        // an empty box on Windows, Segoe UI having none.
+        if !names.iter().any(|n| n == Typeface::Inter.key()) {
+            names.push(Typeface::Inter.key().to_owned());
+        }
         names
     };
     fonts.families.insert(FontFamily::Proportional, family(face));
@@ -787,6 +817,60 @@ pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
     }
     mono.insert(1.min(mono.len()), "lucide".to_owned());
     ctx.set_fonts(fonts);
+    ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("massif::theme::triangles", |r| triangle_glyph(r.cluster, r.font_size_px)));
+}
+
+/// The small triangles the interface writes in its text ("Help ▸ Record
+/// Performance…", a "▾" menu), drawn where no font has them: on Linux, where
+/// the interface is set in the bundled Inter, which lacks them as the other
+/// bundled typefaces and egui's own fonts do. They were empty boxes there,
+/// and the interface's tests, which allow no missing glyph, failed on their
+/// first frame. SF Pro and Segoe UI have them and still draw them: egui asks
+/// this only for what no font has. `None` for any other character.
+fn triangle_glyph(cluster: &str, em: f32) -> Option<egui::RasterizedGlyph> {
+    let right = match cluster {
+        "▸" => true,
+        "▾" => false,
+        _ => return None,
+    };
+    // As SF Pro draws them: about four tenths of the size high, centred on
+    // the middle of the lower-case letters, a little space on each side.
+    let (w, h) = if right { (0.34 * em, 0.40 * em) } else { (0.40 * em, 0.34 * em) };
+    let middle = 0.30 * em;
+    let bearing = (0.08 * em).round();
+    // The image starts on the pixel row over the triangle's top; its rows
+    // and columns cover it with one to spare for the anti-aliased edge.
+    let top = (middle + h / 2.0).ceil();
+    let y0 = top - (middle + h / 2.0);
+    let (iw, ih) = ((w.ceil() as usize + 1).max(2), ((y0 + h).ceil() as usize + 1).max(2));
+    let corners = if right {
+        [egui::pos2(0.0, y0), egui::pos2(w, y0 + h / 2.0), egui::pos2(0.0, y0 + h)]
+    } else {
+        [egui::pos2(0.0, y0), egui::pos2(w, y0), egui::pos2(w / 2.0, y0 + h)]
+    };
+    let inside = |x: f32, y: f32| {
+        let side = |a: egui::Pos2, b: egui::Pos2| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        let s = [side(corners[0], corners[1]), side(corners[1], corners[2]), side(corners[2], corners[0])];
+        s.iter().all(|&v| v >= 0.0) || s.iter().all(|&v| v <= 0.0)
+    };
+    // Each pixel's coverage from 4 × 4 points spread over it.
+    const N: usize = 4;
+    let mut image = egui::ColorImage::filled([iw, ih], Color32::TRANSPARENT);
+    for py in 0..ih {
+        for px in 0..iw {
+            let mut hits = 0;
+            for k in 0..N * N {
+                let (sx, sy) = ((k % N) as f32 + 0.5, (k / N) as f32 + 0.5);
+                hits += usize::from(inside(px as f32 + sx / N as f32, py as f32 + sy / N as f32));
+            }
+            image[(px, py)] = Color32::from_white_alpha((hits * 255 / (N * N)) as u8);
+        }
+    }
+    Some(egui::RasterizedGlyph {
+        // The pen is on the baseline: the image hangs `top` pixels over it.
+        bitmap: egui::GlyphBitmap { image, offset_px: vec2(bearing, -top), is_color: false },
+        advance_px: w + 2.0 * bearing,
+    })
 }
 
 /// Install fonts, text sizes, spacing and both colour themes.
@@ -816,6 +900,11 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.icon_width = 15.0;
         style.spacing.icon_width_inner = 9.0;
         style.spacing.icon_spacing = 6.0;
+        // Scroll bars float, and stand in a lane of their own: nothing
+        // scrolled ends under them (see `scroll_in_padding` too).
+        style.spacing.scroll.floating_width = SCROLL_BAR_THIN;
+        style.spacing.scroll.bar_width = SCROLL_BAR_WIDE;
+        style.spacing.scroll.floating_allocated_width = SCROLL_LANE;
         style.interaction.selectable_labels = false;
     });
     ctx.set_visuals_of(Theme::Light, Palette::light().visuals());
@@ -851,6 +940,22 @@ pub fn rgb(c: [u8; 3]) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every typeface falls back on Inter, which has the signs the interface
+    /// writes: Segoe UI has no Enter key (⏎), an empty box on Windows then.
+    #[test]
+    fn no_typeface_lacks_the_enter_key() {
+        let ctx = egui::Context::default();
+        for face in Typeface::ALL {
+            set_typeface(&ctx, face);
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            ctx.fonts(|f| {
+                for (family, names) in &f.definitions().families {
+                    assert!(*family == FontFamily::Monospace || names.iter().any(|n| n == Typeface::Inter.key()), "{family:?}: {names:?}");
+                }
+            });
+        }
+    }
 
     /// High contrast is what it says, in both themes and with every accent:
     /// text past 15 to 1 on the cards, muted text past 7 (WCAG AAA), lines
@@ -973,5 +1078,46 @@ mod geometry_tests {
         assert_eq!(inner_radius(TILE_RADIUS, vec2(4.0, 20.0), GROUP_RADIUS), TILE_RADIUS);
         // Far from the corner: its own.
         assert_eq!(inner_radius(WINDOW_RADIUS, vec2(22.0, 22.0), GROUP_RADIUS), GROUP_RADIUS);
+    }
+
+    /// An icon laid out alone stands in the middle of its line, within
+    /// half a point, in every typeface: the magnifier of a search field,
+    /// the cross of a dialog.
+    #[test]
+    fn an_icon_alone_is_centred() {
+        for face in Typeface::ALL {
+            for size in [11.0, 14.0, 17.0] {
+                let off = std::rc::Rc::new(std::cell::Cell::new(f32::NAN));
+                let seen = off.clone();
+                let mut h = egui_kittest::Harness::builder().with_pixels_per_point(2.0).build_ui(move |ui| {
+                    if ui.ctx().cumulative_frame_nr() == 0 {
+                        install(ui.ctx());
+                        set_typeface(ui.ctx(), face);
+                    } else if ui.ctx().fonts(|f| f.definitions().font_data.contains_key("lucide")) {
+                        let g = ui.painter().layout_no_wrap(glyph(Icon::Circle).to_string(), FontId::proportional(size), Color32::WHITE);
+                        seen.set(g.mesh_bounds.center().y - g.rect.center().y);
+                    }
+                });
+                h.run_steps(3);
+                // A pixel and a half at 2x, each edge being on a whole one.
+                assert!(off.get().abs() <= 0.75, "{face:?} at {size}: {:+.2} off", off.get());
+            }
+        }
+        set_typeface(&egui::Context::default(), Typeface::System);
+    }
+
+    #[test]
+    fn triangles_are_drawn_where_no_font_has_them() {
+        for (c, wide) in [("▸", false), ("▾", true)] {
+            let g = super::triangle_glyph(c, 26.0).expect(c);
+            let [w, h] = g.bitmap.image.size;
+            assert_eq!(w > h, wide, "{c}: {w} × {h}");
+            let ink: u32 = g.bitmap.image.pixels.iter().map(|p| u32::from(p.a())).sum();
+            // About half of a 0.34 × 0.40 em box is covered.
+            let area = ink as f32 / 255.0;
+            assert!((area - 0.5 * 0.34 * 0.40 * 26.0 * 26.0).abs() < 8.0, "{c}: {area}");
+            assert!(g.bitmap.offset_px.y < 0.0 && g.advance_px > w as f32 - 2.0);
+        }
+        assert!(super::triangle_glyph("a", 26.0).is_none());
     }
 }

@@ -87,7 +87,9 @@ impl Class {
 /// * 7: the box around its faces, in pixels: x0, y0, z0, x1, y1, z1, 5
 ///   bits each from the lowest
 /// * 8, 9: its roughness and how metallic it is, 0 to 1, as float bits
-/// * 10: a grass block under blades of grass (1)
+/// * 10: a grass block under blades of grass (1) | the turns it takes by
+///   position << 16 (4 | four codes of 3 bits from bit 4, each a turn about
+///   y in quarters | mirrored << 2; see [`massif_assets::turn_codes`])
 /// * 11: the neighbours whose models reach into this block, one bit each
 ///   (see [`reach_bit`]): their faces are looked at here too
 pub type GpuMaterial = [u32; 12];
@@ -132,25 +134,56 @@ struct Material {
     metal: f32,
     /// A grass block under blades of grass (see [`Materials::grow_blades`]).
     under: bool,
+    /// The turns it takes by position (see [`GpuMaterial`]).
+    turns: u16,
+    /// Natural ground, its top shaded in wide patches (`ground.wgsl`).
+    natural: bool,
+    /// For the drawn looks (`look.wgsl`), with or without the game's
+    /// textures: ground whose contours they draw, and leaves.
+    land: bool,
+    leaf: bool,
+    plant: bool,
+    glass: bool,
     /// The blocks around a shaped block its model reaches into (see
     /// [`reach_bit`]), and those around one whose models reach into it.
     reach: u32,
     ghosts: u32,
 }
 
+/// Whether the block is a low plant: grass, a flower, a crop.
+fn grows_low(short: &str) -> bool {
+    matches!(short, "short_grass" | "grass" | "tall_grass" | "fern" | "large_fern" | "dead_bush" | "bush" | "firefly_bush" | "short_dry_grass" | "tall_dry_grass" | "wheat" | "carrots" | "potatoes" | "beetroots" | "sugar_cane" | "sweet_berry_bush" | "dandelion" | "poppy" | "allium" | "azure_bluet" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "blue_orchid" | "sunflower" | "lilac" | "rose_bush" | "peony" | "torchflower" | "wildflowers" | "pink_petals" | "leaf_litter") || short.ends_with("_tulip") || short.ends_with("_sapling")
+}
+
+/// Whether the block is the land's own, not what is built on it.
+fn lies_as_ground(short: &str) -> bool {
+    matches!(
+        short,
+        "grass_block" | "dirt" | "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium" | "sand" | "red_sand" | "gravel" | "moss_block" | "snow_block" | "snow" | "powder_snow" | "mud" | "clay" | "dirt_path" | "farmland"
+            | "stone" | "andesite" | "diorite" | "granite" | "tuff" | "deepslate" | "calcite" | "dripstone_block" | "packed_ice" | "blue_ice" | "netherrack" | "crimson_nylium" | "warped_nylium" | "soul_sand" | "soul_soil" | "basalt" | "end_stone"
+    )
+}
+
 impl Material {
     fn gpu(&self) -> GpuMaterial {
         let flags = self.class as u32 | (self.axis as u32) << 3 | ((self.light > 0) as u32) << 5;
         let rgb = |c: [u8; 3]| c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16;
-        [self.top as u32 | (self.side as u32) << 16, self.bottom as u32 | flags << 16, rgb(self.top_tint), rgb(self.side_tint), rgb(self.glow) | (self.light as u32) << 24, self.first_quad, self.quads as u32, self.bounds, self.roughness.to_bits(), self.metal.to_bits(), self.under as u32, self.ghosts]
+        [self.top as u32 | (self.side as u32) << 16, self.bottom as u32 | flags << 16, rgb(self.top_tint), rgb(self.side_tint), rgb(self.glow) | (self.light as u32) << 24, self.first_quad, self.quads as u32, self.bounds, self.roughness.to_bits(), self.metal.to_bits(), self.under as u32 | (self.natural as u32) << 1 | (self.land as u32) << 2 | (self.leaf as u32) << 3 | (self.plant as u32) << 4 | (self.glass as u32) << 5 | (self.turns as u32) << 16, self.ghosts]
     }
 
-    const AIR: Material = Material { top: 0, side: 0, bottom: 0, class: Class::Air, axis: 0, light: 0, glow: [0; 3], top_tint: [255; 3], side_tint: [255; 3], first_quad: 0, quads: 0, bounds: 0, roughness: 0.9, metal: 0.0, under: false, reach: 0, ghosts: 0 };
+    const AIR: Material = Material { top: 0, side: 0, bottom: 0, class: Class::Air, axis: 0, light: 0, glow: [0; 3], top_tint: [255; 3], side_tint: [255; 3], first_quad: 0, quads: 0, bounds: 0, roughness: 0.9, metal: 0.0, under: false, turns: 0, natural: false, land: false, leaf: false, plant: false, glass: false, reach: 0, ghosts: 0 };
 
     /// A light without a block to draw yet (a torch, a lantern: their
     /// models come with milestone 3).
     fn glow_only(light: u8, glow: [u8; 3]) -> Material {
         Material { light, glow, ..Material::AIR }
+    }
+}
+
+impl Inner {
+    /// Whether layer `k` has a pack's LabPBR maps.
+    fn pbr_of(&self, k: u16) -> bool {
+        self.pbr && (self.normals[k as usize] != FLAT || self.speculars[k as usize] != [0; LAYER_BYTES])
     }
 }
 
@@ -171,6 +204,9 @@ struct Inner {
     fine: Vec<Vec<u8>>,
     fine_of: HashMap<String, u16>,
     fine_small: Vec<u16>,
+    /// The fine layer of each layer, `u16::MAX` where it has none: a
+    /// resource pack's textures larger than the game's on whole blocks.
+    fine_by_layer: Vec<u16>,
     /// Changes whenever a material or a layer is added.
     revision: u64,
 }
@@ -219,7 +255,7 @@ impl Materials {
 
     /// Materials whose models and packs come from `library`.
     pub fn with_library(cat: Option<Arc<Catalogue>>, library: Option<crate::models::Library>, most_layers: usize) -> Self {
-        let inner = Inner { by_state: HashMap::new(), list: vec![Material::AIR], quads: Vec::new(), layers: vec![[255; LAYER_BYTES]], normals: vec![FLAT], speculars: vec![[0; LAYER_BYTES]], pbr: false, layer_of: HashMap::new(), fine: Vec::new(), fine_of: HashMap::new(), fine_small: Vec::new(), revision: 1 };
+        let inner = Inner { by_state: HashMap::new(), list: vec![Material::AIR], quads: Vec::new(), layers: vec![[255; LAYER_BYTES]], normals: vec![FLAT], speculars: vec![[0; LAYER_BYTES]], pbr: false, layer_of: HashMap::new(), fine: Vec::new(), fine_of: HashMap::new(), fine_small: Vec::new(), fine_by_layer: vec![u16::MAX], revision: 1 };
         Self { blades: RwLock::new(Blades::default()), cat, library, inner: Mutex::new(inner), classes: RwLock::new(vec![Class::Air]), lights: RwLock::new(vec![0]), most_layers: most_layers.clamp(1, u16::MAX as usize) }
     }
 
@@ -430,6 +466,16 @@ impl Materials {
         (inner.revision, inner.list.iter().map(Material::gpu).collect(), inner.quads.clone(), inner.layers.clone())
     }
 
+    /// The fine layer of each layer, one more (0: none), four to a group:
+    /// empty when no layer has one (the game's own textures).
+    pub fn fine_table(&self) -> Vec<[u32; 4]> {
+        let inner = self.inner.lock().unwrap();
+        if inner.fine_by_layer.iter().all(|&f| f == u16::MAX) {
+            return Vec::new();
+        }
+        inner.fine_by_layer.chunks(4).map(|c| std::array::from_fn(|k| c.get(k).map_or(0, |&f| if f == u16::MAX { 0 } else { f as u32 + 1 }))).collect()
+    }
+
     /// The LabPBR maps of every layer (normals, speculars), if a pack has
     /// any.
     pub fn pbr(&self) -> Option<(Vec<Layer>, Vec<Layer>)> {
@@ -464,6 +510,10 @@ impl Materials {
         if !matches!(m.class, Class::Water | Class::Lava) {
             let short = name.rsplit(':').next().unwrap_or(name);
             (m.roughness, m.metal) = surface(short);
+            m.land = lies_as_ground(short);
+            m.leaf = short.contains("leaves");
+            m.plant = grows_low(short);
+            m.glass = short.contains("glass");
         }
         m
     }
@@ -506,12 +556,11 @@ impl Materials {
         };
         // A block that is not a whole cube: its model's faces.
         if !block.full_cube
-            && let Some(shaped) = self.shaped(inner, name, properties, block, light)
+            && let Some(shaped) = self.shaped(inner, name, properties, light)
         {
             return shaped;
         }
-        let cube = block.full_cube || nearly_whole(short);
-        if !cube || thin(short) {
+        if !block.full_cube && !nearly_whole(short) {
             // Plants and the blocks not drawn as cubes yet (their models
             // come with milestone 3): air, the water they stand in, or the
             // light they give (a torch, a lantern).
@@ -555,13 +604,18 @@ impl Materials {
             glow,
             top_tint: tint(top, block.top_tint, block.color),
             side_tint: tint(side, block.side_tint, block.side_color),
+            natural: massif_assets::natural_ground(&full),
+            // Low bits of the packed flags below the four variant codes:
+            // bit 1 marks leaves, which let some light through.
+            turns: (u16::from(short.ends_with("_leaves")) << 1)
+                | self.cat.as_ref().and_then(|c| c.turns.get(&full)).and_then(|t| massif_assets::turn_codes(t)).map_or(0, |c| 4 | c.iter().enumerate().fold(0u16, |acc, (k, &v)| acc | (v as u16 & 7) << (4 + 3 * k))),
             ..Material::AIR
         }
     }
 
     /// A block drawn by its model, if its model has faces (an entity's
     /// block, a chest or a sign, has none).
-    fn shaped(&self, inner: &mut Inner, name: &str, properties: &[(&str, &str)], block: &massif_assets::Block, light: u8) -> Option<Material> {
+    fn shaped(&self, inner: &mut Inner, name: &str, properties: &[(&str, &str)], light: u8) -> Option<Material> {
         let quads = self.library.as_ref()?.quads(name, properties);
         if quads.is_empty() || inner.quads.len() + quads.len() > u32::MAX as usize {
             return None;
@@ -629,10 +683,10 @@ impl Materials {
             }
         }
         // The biome's tint of its tinted faces: the block's own.
-        let tint = if block.top_tint != Tint::None { block.top_tint } else if block.side_tint != Tint::None { block.side_tint } else { Tint::Grass };
         let short = name.rsplit(':').next().unwrap_or(name);
         let glow = if light == 0 { [0; 3] } else { glow_color(short) };
         let full = if name.contains(':') { name.to_owned() } else { format!("minecraft:{name}") };
+        let tint = self.cat.as_ref().map_or(Tint::Grass, |c| c.model_tint(&full));
         let tinted = self.cat.as_ref().map_or(tint.color(), |c| c.tint_rgb(&full, tint, None, 64));
         Some(Material { class: Class::Shaped, light, glow, top_tint: tinted, side_tint: tinted, first_quad: first, quads: count as u16, bounds, reach, ..Material::AIR })
     }
@@ -702,12 +756,20 @@ impl Materials {
                 inner.pbr |= n.is_some() || sp.is_some();
                 inner.normals.push(n.unwrap_or(FLAT));
                 inner.speculars.push(sp.unwrap_or([0; LAYER_BYTES]));
+                inner.fine_by_layer.push(u16::MAX);
                 inner.revision += 1;
                 (inner.layers.len() - 1) as u16
             }
             _ => 0,
         };
         inner.layer_of.insert(key.to_owned(), k);
+        // A pack's texture larger than the game's: its fine layer too, for
+        // whole blocks' faces (none with its own maps, made for the
+        // game's size).
+        if k != 0 && tex.is_some_and(|t| t.width as usize > SIDE) && !inner.pbr_of(k) {
+            let fine = self.fine_layer(inner, key);
+            inner.fine_by_layer[k as usize] = fine.unwrap_or(u16::MAX);
+        }
         k
     }
 }
@@ -981,7 +1043,56 @@ fn guess_color(short: &str) -> [u8; 3] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn natural_ground_and_turns_reach_the_shader() {
+        let Some(jar) = massif_assets::find_jars().into_iter().next() else { return };
+        let cat = Arc::new(massif_assets::load(&jar.path, &jar.version).unwrap());
+        let m = Materials::new(Some(cat), 64);
+        let grass = m.id("minecraft:grass_block", &[("snowy", "false")]);
+        let stone = m.id("minecraft:oak_planks", &[]);
+        let (_, list, _, _) = m.snapshot();
+        let w = list[grass as usize][10];
+        assert_ne!(w & 2, 0, "grass is natural ground: {w:#x}");
+        assert_ne!((w >> 16) & 4, 0, "grass turns by position: {w:#x}");
+        assert_eq!(list[stone as usize][10] & 2, 0, "planks are not");
+    }
+
+    /// Whole blocks named like thin ones (azalea leaves, a bookshelf, the
+    /// Nether's stems) are drawn; the plants they are named after wait for
+    /// their models.
+    #[test]
+    fn whole_blocks_are_drawn_whatever_their_name() {
+        let Some(jar) = massif_assets::find_jars().into_iter().next() else { return };
+        let cat = Arc::new(massif_assets::load(&jar.path, &jar.version).unwrap());
+        let m = Materials::new(Some(cat.clone()), 64);
+        const NOTHING: [&str; 6] = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air", "minecraft:barrier", "minecraft:light", "minecraft:structure_void"];
+        for b in cat.blocks.iter().filter(|b| b.full_cube && !NOTHING.contains(&b.id.as_str())) {
+            let id = m.id(&b.id, &[]);
+            assert_ne!(m.classes()[id as usize], Class::Air, "{}", b.id);
+        }
+        for leaves in ["minecraft:azalea_leaves", "minecraft:flowering_azalea_leaves"] {
+            assert_eq!(m.classes()[m.id(leaves, &[]) as usize], Class::Cutout, "{leaves}");
+        }
+    }
     use super::*;
+
+    /// What the drawn looks tell apart (bits 2 to 5): the land, leaves,
+    /// low plants and glass. Plants are nothing without the game's models:
+    /// their names are asked, and their bit where the game is installed.
+    #[test]
+    fn what_a_block_is_to_a_drawn_look() {
+        let kinds = |m: &Materials, names: &[&str]| -> Vec<u32> {
+            let ids: Vec<_> = names.iter().map(|n| m.id(&format!("minecraft:{n}"), &[])).collect();
+            let (_, list, _, _) = m.snapshot();
+            ids.iter().map(|&id| list[id as usize][10] >> 2 & 15).collect()
+        };
+        assert_eq!(kinds(&Materials::new(None, 64), &["grass_block", "oak_leaves", "yellow_stained_glass", "oak_planks"]), [1, 2, 8, 0]);
+        assert!(["short_grass", "wheat", "red_tulip"].into_iter().all(grows_low));
+        assert!(!["grass_block", "oak_leaves", "glass", "oak_planks"].into_iter().any(grows_low));
+        let Some(jar) = massif_assets::find_jars().into_iter().next() else { return };
+        let game = Materials::new(Some(Arc::new(massif_assets::load(&jar.path, &jar.version).unwrap())), 64);
+        assert_eq!(kinds(&game, &["wheat", "red_tulip", "glass_pane"]), [4, 4, 8]);
+    }
 
     #[test]
     fn states_resolve_once_and_air_is_nothing() {

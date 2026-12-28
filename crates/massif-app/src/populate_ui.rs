@@ -41,7 +41,7 @@ const GROUPS: [&str; 12] = [
 
 /// Where the user's own vegetation groups are kept (none in tests).
 fn presets_path() -> Option<std::path::PathBuf> {
-    if cfg!(test) { None } else { eframe::storage_dir("massif").map(|d| d.join("vegetation-groups.json")) }
+    if cfg!(test) { None } else { crate::preview::storage_dir().map(|d| d.join("vegetation-groups.json")) }
 }
 
 /// The user's own vegetation groups.
@@ -74,6 +74,8 @@ pub struct PopulateForm {
     registry: Arc<Registry>,
     rules: Arc<AutoRules>,
     sea: i32,
+    /// The world's seed (see [`PopulateForm::of_world`]).
+    seed: u64,
     selection: Option<Arc<Selection>>,
     made_for: Option<String>,
     changed: Option<(f64, String)>,
@@ -113,7 +115,13 @@ impl PopulateForm {
         }
         let mut settings = last.unwrap_or_default();
         settings.selection_only = selection.is_some();
-        Self { settings, map: Arc::new(map), registry: Arc::new(registry), rules: Arc::new(rules), sea, selection, made_for: None, changed: None, rx: None, found: None, group: Group::Plains, groups }
+        Self { settings, map: Arc::new(map), registry: Arc::new(registry), rules: Arc::new(rules), sea, seed: 0, selection, made_for: None, changed: None, rx: None, found: None, group: Group::Plains, groups }
+    }
+
+    /// The same, for the world of seed `seed`: its preview reads the blocks
+    /// the terrains' mixes have there.
+    pub fn of_world(self, seed: u64) -> Self {
+        Self { seed, ..self }
     }
 
     /// What the preview found (for tests).
@@ -122,7 +130,7 @@ impl PopulateForm {
         self.found.as_ref()
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, villages: &Villages) -> Choice {
+    pub fn ui(&mut self, ui: &mut Ui, villages: &Villages, mods_read: bool) -> Choice {
         let pal = Palette::of(ui);
         let mut choice = Choice::Keep;
         ui.set_width(700.0);
@@ -156,13 +164,16 @@ impl PopulateForm {
         let s = &self.settings;
         let any = s.trees.on || s.plants.on || s.water.on || s.ores.on || (s.villages.on && *villages == Villages::Ready);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(any, theme::primary_button(ui, tr!("Populate"))).clicked() {
+            if ui.add_enabled(any && mods_read, theme::primary_button(ui, tr!("Populate"))).clicked() {
                 let mut s = self.settings.clone();
                 s.villages.on &= *villages == Villages::Ready;
                 choice = Choice::Apply(s);
             }
             if ui.button(tr!("Cancel")).clicked() {
                 choice = Choice::Close;
+            }
+            if !mods_read {
+                ui.add(egui::Label::new(RichText::new(tr!("Reading your mods' blocks, to grow theirs…")).size(11.5).color(theme::Palette::of(ui).weak)).truncate());
             }
         });
         choice
@@ -360,13 +371,14 @@ impl PopulateForm {
             }
             let since = self.changed.as_ref().map_or(0.0, |(t, _)| now - t);
             if since > 0.25 || self.made_for.is_none() {
+                let seed = self.seed;
                 self.made_for = Some(key);
                 let (tx, rx) = channel();
                 self.rx = Some(rx);
                 let (map, reg, rules, sea, settings, ctx) = (self.map.clone(), self.registry.clone(), self.rules.clone(), self.sea, self.settings.clone(), ctx.clone());
                 let area = self.selection.clone().filter(|_| settings.selection_only);
                 let work = move || {
-                    let preview = massif_core::populate::preview(&map, &reg, &rules, sea, &settings, area.as_ref(), PREVIEW_TILES);
+                    let preview = massif_core::populate::preview(&map, seed, &reg, &rules, sea, &settings, area.as_ref(), PREVIEW_TILES);
                     let sites = massif_core::populate::village_sites(&map, &reg, &rules, sea, &settings, area.as_ref());
                     let _ = tx.send((preview, sites));
                     ctx.request_repaint();
@@ -464,7 +476,20 @@ pub fn populate(world: &mut massif_core::world::World, dim: usize, settings: &Se
     use std::sync::atomic::Ordering;
     let sea = world.meta.sea_level;
     let area = world.dims[dim].selection.clone().filter(|_| settings.selection_only);
-    let reg = world.registry.clone();
+    let mut reg = world.registry.clone();
+    // (On a map of Conquest Reforged, its species grown in the mod's blocks,
+    // as Grow trees grows them: never the game's.)
+    if crate::grow_trees::conquest_loaded(catalogue) {
+        conquest_species(&mut reg);
+        // The layers it lays, made before in the game's blocks: theirs too.
+        let bushes = massif_core::treepack::TreeKind::Bush.name();
+        for k in 0..reg.object_layers.len() {
+            let name = reg.object_layers[k].name.as_str();
+            if (name == bushes || massif_core::populate::TREE_SETS.iter().any(|s| s.name == name)) && in_game_blocks(&reg, k) {
+                massif_core::species::regrow_layer(&mut reg, k);
+            }
+        }
+    }
     let mut history = massif_core::history::History::new(1);
     history.begin(tr!("Populate"), dim);
     // Villages: where the game would put them, built as the village brush
@@ -486,13 +511,13 @@ pub fn populate(world: &mut massif_core::world::World, dim: usize, settings: &Se
         let inside = move |x: i32, z: i32| sel.as_ref().is_none_or(|s| massif_core::selection::lets(s.get(x, z), x, z));
         let built = {
             let map = massif_structures::ground::MapGround::new(world, dim);
-            let id = massif_core::structures::next_id(&world.dims[dim].structures);
+            let id = world.dims[dim].next_structure_id();
             let req = massif_structures::village::Request { theme, rect, inside: &inside, seed, params, id };
             massif_structures::village::build(lib, &map, &req)
         };
         let Ok(mut built) = built else { continue };
         crate::structure_tool::colors_of(&mut built.structure, catalogue);
-        built.structure.id = massif_core::structures::next_id(&world.dims[dim].structures);
+        built.structure.id = world.dims[dim].next_structure_id();
         built.structure.recipe = Some(recipe.to_json());
         crate::structure_tool::apply_placed(&mut history.edit(world, 0), &mut built, None);
         let c = crate::structure_tool::footprint(&built.structure);
@@ -521,4 +546,72 @@ pub fn populate(world: &mut massif_core::world::World, dim: usize, settings: &Se
     let tiles = changed.iter().filter_map(|&pos| level.blob(pos).map(|b| (pos, b))).collect();
     let structures = (villages > 0).then(|| world.dims[dim].structures.clone());
     Some(Populated { tiles, structures, registry: laid.registry.clone(), meta, laid, villages })
+}
+
+/// Whether object layer `k` of `reg` has trees of a species with none of
+/// Conquest Reforged's blocks: trees of the game's.
+pub fn in_game_blocks(reg: &massif_core::registry::Registry, k: usize) -> bool {
+    reg.object_layers.get(k).is_some_and(|l| {
+        !l.removed && l.objects.iter().filter_map(|o| reg.objects.get(o.0 as usize)).any(|o| o.origin.is_some() && !o.palette.iter().any(|b| b.starts_with("conquest:")))
+    })
+}
+
+/// The trees of object layer `k` of the map grown again in Conquest
+/// Reforged's blocks, where they stand, as one step to undo. Gives how many.
+pub fn conquest_layer(doc: &mut crate::doc::Document, k: usize) -> usize {
+    let mut reg = doc.world.registry.clone();
+    conquest_species(&mut reg);
+    let n = massif_core::species::regrow_layer(&mut reg, k);
+    doc.history.begin(tr!("Conquest Reforged's trees"), 0);
+    doc.history.set_settings(&mut doc.world, None, Some(reg));
+    doc.history.commit();
+    doc.mark_changed();
+    n
+}
+
+/// Every grown species of `reg` (the built-in ones made its own) laid in
+/// Conquest Reforged's blocks.
+pub fn conquest_species(reg: &mut massif_core::registry::Registry) {
+    let set = crate::grow_trees::conquest_set();
+    use massif_core::treegen::{TreePreset as P, TreeScale};
+    use massif_core::treepack::TreeKind as K;
+    reg.species = massif_core::species::all(&reg.species);
+    for s in &mut reg.species {
+        // (The tree pack's kinds are the game's blocks, block for block:
+        // grown instead from the generator's nearest species, under their
+        // own names.)
+        if let massif_core::species::Recipe::Pack(k) = s.recipe {
+            let preset = match k {
+                K::TallSpruce | K::SlenderSpruce | K::Larch => P::Spruce,
+                K::Fir => P::Fir,
+                K::Redwood => P::GiantSequoia,
+                K::BigOak | K::Rainforest | K::Azalea | K::Bush | K::PaleOak => P::Oak,
+                K::Birch => P::Birch,
+                K::Cherry => P::Cherry,
+                K::Dead => P::Dead,
+                K::Palm => P::Palm,
+                K::Acacia => P::Acacia,
+                K::Willow => P::Willow,
+            };
+            s.recipe = massif_core::species::Recipe::Grown(preset.params_at(TreeScale::Game));
+        }
+        if let massif_core::species::Recipe::Grown(p) = &mut s.recipe {
+            p.block_set = Some(Box::new(set.clone()));
+            // (Woods and leaves of the mod's own trees for the game's, which
+            // the mod keeps; the palm's and the cherry's have none.)
+            let (wood, leaves) = match p.wood.as_str() {
+                "oak" => ("beech", "conquest:beech_tree_leaves"),
+                "dark_oak" => ("horse_chestnut", "conquest:horse_chestnut_leaves"),
+                "spruce" => ("norway_spruce", "conquest:dark_spruce_needles"),
+                "birch" => ("aspen", "conquest:aspen_leaves"),
+                "acacia" => ("olive", "conquest:cypress_leaves"),
+                "mangrove" => ("willow", "conquest:weeping_willow_leaves"),
+                _ => continue,
+            };
+            p.wood = wood.into();
+            if !matches!(p.leaves.as_str(), "azalea" | "flowering_azalea") {
+                p.leaves = leaves.into();
+            }
+        }
+    }
 }

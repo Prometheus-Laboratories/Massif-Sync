@@ -58,7 +58,25 @@ directory           32 bytes per section: kind, id, offset, length, CRC32C, flag
 
 Every tile and section has its own checksum. Unknown section kinds and tile
 planes are skipped, so the format can grow without breaking older files or
-older readers. Saving is atomic (a temporary file renamed over the target).
+older readers.
+
+A small map is written whole, to a temporary file renamed over the target.
+Over a file of 32 MB or more, only what changed is written: the new tiles and
+sections and a new directory go to parts of the file that nothing uses, and
+the header, written last, points at them. Where the disk clones files (APFS,
+Btrfs, XFS), this is done to a clone, renamed over the file. Elsewhere (NTFS,
+ext4), on a disk that stays in the machine, it is done in place, the new parts
+synced before the header (64 bytes, one sector) is replaced: the file's length
+never changes, and stopped anywhere it is the map as it was or as it is now.
+On a stick, a card or a disk on USB that does not clone (exFAT), the whole
+file is written, as before: there is no second header to fall back on. A file
+with too little room is written whole, with a sixteenth of its size to spare.
+Save points already in the file are kept as they lie. A tile is taken as in
+the file already only when its bytes, read back, are the same; those not
+touched since the file was last written or opened are not read, their length
+and CRC32C are enough. One save in ten, and every backup, reads all that is
+kept and checks it, and writes the file whole where the disk damaged it. See
+`crates/massif-format/src/partial.rs`.
 
 ## WorldPainter import
 
@@ -102,7 +120,20 @@ keeps the shape of 1.18.2 for every later version, which bring it up to
 date when they open the world; 1.13 is left out (it lights chunks in a way
 of its own). Regions are built in parallel (4,096 chunks in 0.15 s).
 Around the map, Minecraft generates either vanilla terrain from the world
-seed or nothing. A map taller (or deeper) than the game's −64 to 320 gets
+seed or nothing. That terrain ignores the map and can meet it at a cliff.
+With `blend_surroundings` (`massif-cli export --blend`, 1.18 and later, off by
+default), every chunk is marked as one of an older world (`blending_data`),
+and the game bends the terrain it generates to the map's edge, over about
+seven chunks, as it does round the old chunks of a world it upgrades. The
+map's own ground stays as it is, but for the ores, trees and springs the
+game's neighbouring chunks spill over the edge in any export. In the land
+around, the heights, the biomes (the map's carry on outward) and the caves
+near the edge change; chunks generated already do not. The heights of the edge
+are written with it: the game would look for them itself, and misses a ground
+it does not know, such as moss or calcite, where it digs a trench down to the
+bottom of the world. It drops the heights written when it upgrades the world
+(1.21.11 to 26.4, say) and looks for them itself: over such a ground, export
+for the version played. A map taller (or deeper) than the game's −64 to 320 gets
 its sections up to its top and a data pack, `massif_build_limits`, enabled
 in `level.dat`, that gives the overworld that height (Minecraft allows −2032
 to 2032; the data pack's format follows the version). The tests read every era's regions back with an

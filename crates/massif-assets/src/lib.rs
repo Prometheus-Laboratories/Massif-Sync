@@ -427,6 +427,9 @@ pub struct Block {
     pub color: [u8; 3],
     pub side_color: [u8; 3],
     pub category: Category,
+    /// Drawn as two crossed planes (its model the game's `block/cross` or
+    /// `block/tinted_cross`, or made from one): a flower, a sapling.
+    pub cross: bool,
     /// Its properties and their values, as its states file names them
     /// (`facing`: north, east…), in the order they first come.
     pub properties: Vec<materials::Property>,
@@ -470,6 +473,11 @@ pub struct Catalogue {
     /// files name them (`layers`, `type`, `waterlogged`): what a mod's
     /// blocks have when no list of them says it.
     pub state_properties: HashMap<String, Vec<String>>,
+    /// The turns the game picks among by position for a block whose first
+    /// state has several models (grass, sand, stone…), by id: each a code,
+    /// its turn about y in quarters | mirrored << 2, repeated as often as
+    /// its weight (see [`turn_codes`]).
+    pub turns: HashMap<String, Vec<u8>>,
 }
 
 /// A biome as the game or a mod defines it.
@@ -820,10 +828,33 @@ pub fn namespace(id: &str) -> &str {
     id.split_once(':').map_or("minecraft", |(ns, _)| ns)
 }
 
+/// The name block `id` had before the game renamed it, or has since: short
+/// grass was `grass` until 1.20.3.
+pub fn other_name(id: &str) -> Option<&'static str> {
+    match id.split('[').next()? {
+        "minecraft:short_grass" => Some("minecraft:grass"),
+        "minecraft:grass" => Some("minecraft:short_grass"),
+        _ => None,
+    }
+}
+
 impl Catalogue {
     pub fn block(&self, id: &str) -> Option<&Block> {
         let id = id.split('[').next().unwrap_or(id);
         self.blocks.binary_search_by(|b| b.id.as_str().cmp(id)).ok().map(|i| &self.blocks[i])
+    }
+
+    /// Block `id` to be drawn: as [`Self::block`], or by its name in the
+    /// game read when that is another (see [`other_name`]).
+    pub fn drawn(&self, id: &str) -> Option<&Block> {
+        self.block(id).or_else(|| self.block(other_name(id)?))
+    }
+
+    /// The tint of the tinted faces of block `id`'s model, whichever way
+    /// they look.
+    pub fn model_tint(&self, id: &str) -> Tint {
+        let own = self.drawn(id).and_then(|b| [b.top_tint, b.side_tint].into_iter().find(|&t| t != Tint::None));
+        own.unwrap_or_else(|| if true_color::conquest_kind(id).is_some() { tint_of(id) } else { Tint::Grass })
     }
 
     pub fn texture(&self, key: &str) -> Option<&Arc<Texture>> {
@@ -843,7 +874,7 @@ impl Catalogue {
         let kind = match tint {
             Tint::None => None,
             Tint::Fixed(c) => true_color::kind_of(id, true).filter(|k| matches!(k, true_color::Kind::Spruce | true_color::Kind::Birch)).or(Some(true_color::Kind::Fixed(c))),
-            _ => true_color::kind_of(id, true),
+            _ => true_color::kind_of(id, true).or_else(|| self.colors.blocks.contains_key(id).then_some(true_color::Kind::Grass)),
         };
         Some((mean, kind))
     }
@@ -1134,6 +1165,8 @@ struct Resolved {
     full_cube: bool,
     /// The model and its parents, by key, the model first.
     chain: Vec<String>,
+    /// Its top face's texture runs right to left (`cube_mirrored`).
+    mirrored: bool,
 }
 
 impl Models {
@@ -1183,6 +1216,12 @@ impl Models {
                         if let Some(t) = face.get("texture").and_then(Value::as_str) {
                             r.faces.entry(dir.clone()).or_insert((t.to_owned(), face.get("tintindex").is_some()));
                         }
+                        if dir == "up"
+                            && let Some(uv) = face.get("uv").and_then(Value::as_array)
+                            && let (Some(u0), Some(u1)) = (uv.first().and_then(Value::as_f64), uv.get(2).and_then(Value::as_f64))
+                        {
+                            r.mirrored = u0 > u1;
+                        }
                     }
                 }
             }
@@ -1209,6 +1248,49 @@ impl Resolved {
             .find_map(|d| self.faces.get(*d))
             .and_then(|(v, tint)| Some((self.texture(v)?, *tint)))
     }
+}
+
+/// The models a block state file's first state picks among by position,
+/// with their turn about y (in quarters) and weight: none when it has one.
+fn first_variants(state: &Value) -> Vec<(String, u8, u32)> {
+    let Some(Value::Array(list)) = state.get("variants").and_then(Value::as_object).and_then(|v| v.values().next()) else {
+        return Vec::new();
+    };
+    if list.len() < 2 {
+        return Vec::new();
+    }
+    list.iter()
+        .filter_map(|v| {
+            let model = v.get("model").and_then(Value::as_str)?.to_owned();
+            let y = v.get("y").and_then(Value::as_i64).unwrap_or(0);
+            let w = v.get("weight").and_then(Value::as_u64).unwrap_or(1).clamp(1, 64) as u32;
+            Some((model, (y.rem_euclid(360) / 90) as u8, w))
+        })
+        .collect()
+}
+
+/// A block's turns as four codes (turn | mirrored << 2), chosen by a hash
+/// of its position: those of [`Catalogue::turns`] spread over four, a
+/// fifth of the time each of five… taken evenly by weight. None when every
+/// turn is the same (nothing to vary).
+/// Whether the block is ground or paving (grass, dirt, sand, stone,
+/// cobblestone, stone bricks…), whose tops the views shade apart in wide
+/// patches (see `ground.wgsl` in massif-render).
+pub fn natural_ground(name: &str) -> bool {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    let short = short.split('[').next().unwrap_or(short);
+    matches!(
+        short,
+        "grass_block" | "dirt" | "coarse_dirt" | "rooted_dirt" | "podzol" | "mycelium" | "sand" | "red_sand" | "gravel" | "moss_block" | "snow_block" | "mud" | "clay" | "dirt_path" | "farmland"
+            | "stone" | "andesite" | "diorite" | "granite" | "tuff" | "deepslate" | "cobblestone" | "mossy_cobblestone" | "cobbled_deepslate" | "stone_bricks" | "mossy_stone_bricks" | "cracked_stone_bricks" | "smooth_stone" | "polished_andesite" | "packed_mud" | "mud_bricks"
+    )
+}
+
+pub fn turn_codes(turns: &[u8]) -> Option<[u8; 4]> {
+    if turns.is_empty() || turns.iter().all(|&t| t == turns[0]) {
+        return None;
+    }
+    Some(std::array::from_fn(|k| turns[k * turns.len() / 4]))
 }
 
 /// The first model a block state file points to.
@@ -1311,6 +1393,14 @@ fn two_halves(state: &Value) -> bool {
 
 /// How the game tints a block's tinted faces.
 fn tint_of(id: &str) -> Tint {
+    if let Some(kind) = true_color::conquest_kind(id) {
+        return match kind {
+            None => Tint::None,
+            Some(true_color::Kind::Water) => Tint::Water,
+            Some(true_color::Kind::Foliage) => Tint::Foliage,
+            Some(_) => Tint::Grass,
+        };
+    }
     let n = id.rsplit(':').next().unwrap_or(id);
     match n {
         "spruce_leaves" => Tint::Fixed([0x61, 0x99, 0x61]),
@@ -1602,14 +1692,14 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
     // model of its own where its upper one is the game's cross.
     // Its id, first model, whether it is two blocks high, its upper half's
     // model, its properties' names, and its properties with their values.
-    type StateInfo = (String, Option<String>, bool, Option<String>, Vec<String>, Vec<materials::Property>);
+    type StateInfo = (String, Option<String>, bool, Option<String>, Vec<String>, Vec<materials::Property>, Vec<(String, u8, u32)>);
     let mut states: Vec<StateInfo> = state_files
         .into_par_iter()
         .filter_map(|(id, (k, n))| {
             let state = json(&archives[k].0, &n)?;
             let tall = two_halves(&state);
             let props = if namespace(&id) == "minecraft" { Vec::new() } else { state_property_names(&state) };
-            Some((id, first_model(&state), tall, tall.then(|| upper_model(&state)).flatten(), props, state_properties(&state)))
+            Some((id, first_model(&state), tall, tall.then(|| upper_model(&state)).flatten(), props, state_properties(&state), first_variants(&state)))
         })
         .collect();
     states.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1617,10 +1707,10 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
     let state_properties: HashMap<String, Vec<String>> = states.iter_mut().filter(|s| !s.4.is_empty()).map(|s| (s.0.clone(), std::mem::take(&mut s.4))).collect();
     // Those models and their parents, a generation at a time, read in
     // parallel.
-    let firsts: Vec<Option<String>> = states.iter().map(|(_, first, _, _, _, _)| first.clone()).collect();
+    let firsts: Vec<Option<String>> = states.iter().map(|(_, first, _, _, _, _, _)| first.clone()).collect();
     let mut raw: HashMap<String, Value> = HashMap::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut wanted: Vec<String> = firsts.iter().flatten().chain(states.iter().filter_map(|s| s.3.as_ref())).map(|m| key(m)).collect();
+    let mut wanted: Vec<String> = firsts.iter().flatten().chain(states.iter().filter_map(|s| s.3.as_ref())).chain(states.iter().flat_map(|s| s.6.iter().map(|v| &v.0))).map(|m| key(m)).collect();
     while !wanted.is_empty() {
         wanted.sort();
         wanted.dedup();
@@ -1636,14 +1726,36 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
         raw.extend(parsed);
     }
     let models = Models { raw };
+    // The turns of the blocks whose first state varies by position.
+    let turns: HashMap<String, Vec<u8>> = states
+        .iter()
+        .filter(|s| !s.6.is_empty())
+        .filter_map(|s| {
+            let codes: Vec<u8> = s.6.iter().flat_map(|(m, y, w)| std::iter::repeat_n(y | (models.resolve(m).mirrored as u8) << 2, *w as usize)).collect();
+            turn_codes(&codes).map(|_| (s.0.clone(), codes))
+        })
+        .collect();
 
+    // The colour maps: the game's, then each mod's and resource pack's in
+    // the order read above (the packs last), the last word kept; packs left
+    // as folders too.
+    let mut rules = true_color::Rules::default();
+    for (k, (a, _)) in archives.iter().enumerate() {
+        let name = if k == 0 { String::new() } else { mod_infos.get(k - 1).map_or_else(String::new, |m| m.name.clone()) };
+        rules.read_archive(a, &name);
+    }
     let mut blocks: Vec<Block> = states
         .iter()
         .zip(&firsts)
-        .map(|((id, _, tall, upper, _, properties), first)| {
+        .map(|((id, _, tall, upper, _, properties, _), first)| {
             let model = first.as_ref().map(|m| models.resolve(m)).unwrap_or_default();
             let particle = model.textures.get("particle").and_then(|_| model.texture("#particle"));
-            let tint = tint_of(id);
+            // One of Conquest Reforged's that a colour map names is tinted,
+            // whatever the mod does.
+            let tint = match tint_of(id) {
+                Tint::None if rules.blocks.contains_key(id) && true_color::conquest_kind(id).is_some() => Tint::Grass,
+                t => t,
+            };
             let pick = |dirs: &[&str]| -> (Option<String>, Tint) {
                 match model.face(dirs) {
                     Some((t, tinted)) => (Some(t), if tinted { tint } else { Tint::None }),
@@ -1679,6 +1791,7 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
                 translucent,
                 tall: *tall,
                 category,
+                cross: chain.iter().any(|m| m == "block/cross" || m == "block/tinted_cross"),
                 properties: properties.clone(),
             }
         })
@@ -1693,7 +1806,7 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
         .map(|(id, def)| {
             let c = def.map_color.unwrap_or([128, 128, 128]);
             let tall = def.property("half").is_some_and(|p| p.values.iter().any(|v| v == "lower") && p.values.iter().any(|v| v == "upper"));
-            Block { id: id.clone(), name: names_en.get(id).cloned().unwrap_or_else(|| display_name(id)), top: None, side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: def.plain_cube(), translucent: false, tall, color: c, side_color: c, category: Category::of(id), properties: def.properties.clone() }
+            Block { id: id.clone(), name: names_en.get(id).cloned().unwrap_or_else(|| display_name(id)), top: None, side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: def.plain_cube(), translucent: false, tall, color: c, side_color: c, category: Category::of(id), cross: false, properties: def.properties.clone() }
         })
         .collect();
     blocks.extend(listed);
@@ -1703,7 +1816,20 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
     // The textures the blocks show (block textures, and the items a few
     // blocks are drawn with), with water, lava and the sky's, decoded in
     // parallel.
-    let mut needed: Vec<&str> = blocks.iter().flat_map(|b| [&b.top, &b.side, &b.bottom]).flatten().map(String::as_str).collect();
+    // (A crop's later ages, a tall plant's upper half and wet farmland with
+    // them, which the first model does not name.)
+    let later: Vec<String> = blocks
+        .iter()
+        .flat_map(|b| [&b.top, &b.side])
+        .flatten()
+        .flat_map(|k| match (k.strip_suffix("_stage0"), k.strip_suffix("_bottom")) {
+            (Some(stem), _) => (1..8).map(|n| format!("{stem}_stage{n}")).collect(),
+            (_, Some(stem)) => vec![format!("{stem}_top")],
+            _ if k == "block/farmland" => vec!["block/farmland_moist".to_owned()],
+            _ => Vec::new(),
+        })
+        .collect();
+    let mut needed: Vec<&str> = blocks.iter().flat_map(|b| [&b.top, &b.side, &b.bottom]).flatten().chain(&later).map(String::as_str).collect();
     needed.extend(["block/water_still", "block/lava_still", "environment/clouds", "environment/sun"]);
     needed.sort_unstable();
     needed.dedup();
@@ -1817,14 +1943,6 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
 
     // The biomes, the game's first, then each mod's and data pack's, the
     // last file of an id winning.
-    // The colour maps: the game's, then each mod's and resource pack's in
-    // the order read above (the packs last), the last word kept; packs left
-    // as folders too.
-    let mut rules = true_color::Rules::default();
-    for (k, (a, _)) in archives.iter().enumerate() {
-        let name = if k == 0 { String::new() } else { mod_infos.get(k - 1).map_or_else(String::new, |m| m.name.clone()) };
-        rules.read_archive(a, &name);
-    }
     let source_of = |k: usize| if k == 0 { MINECRAFT.to_owned() } else { mod_infos.get(k - 1).map_or_else(String::new, |m| m.name.clone()) };
     let mut biomes: Vec<(usize, BiomeInfo)> = Vec::new();
     let mut add_biome = |order: usize, id: String, source: String, v: Value| {
@@ -1862,6 +1980,7 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
     Ok(Catalogue {
         stonecutting,
         state_properties,
+        turns,
         version: version.to_owned(),
         source: path.to_owned(),
         blocks,
@@ -2210,14 +2329,94 @@ pub fn flat_icon(cat: &Catalogue, block: &Block, size: usize) -> Vec<u8> {
     out
 }
 
+/// What a resource pack says of itself: its name (its file's or folder's),
+/// the description of its `pack.mcmeta`, and the side of its block
+/// textures (its stone's; 16 for the game's size).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackInfo {
+    pub name: String,
+    pub description: String,
+    pub side: u32,
+}
+
+/// The description of a `pack.mcmeta`: a string, or a text component (an
+/// object with `text`, or a list of them) written out.
+fn mcmeta_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().map(mcmeta_text).collect(),
+        Value::Object(o) => {
+            let own = o.get("text").or_else(|| o.get("translate")).and_then(Value::as_str).unwrap_or_default().to_owned();
+            own + &o.get("extra").map(mcmeta_text).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+/// A resource pack, a `.zip` or a folder, read for [`PackInfo`]: none when
+/// it has no block textures.
+pub fn pack_info(path: &Path) -> Option<PackInfo> {
+    let archive = if path.is_dir() { zip::Archive::folder(path, &["assets"]).ok()? } else { zip::Archive::open(path).ok()? };
+    // A folder's own `pack.mcmeta` is beside its `assets`.
+    let meta = if path.is_dir() { std::fs::read(path.join("pack.mcmeta")).ok() } else { archive.read("pack.mcmeta").and_then(Result::ok) };
+    let description = meta.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.get("pack").and_then(|p| p.get("description")).map(mcmeta_text)).unwrap_or_default();
+    // Its formatting codes (`§a`) left out.
+    let mut plain = String::new();
+    let mut chars = description.chars();
+    while let Some(c) = chars.next() {
+        if c == '§' {
+            chars.next();
+        } else {
+            plain.push(c);
+        }
+    }
+    let prefix = "assets/minecraft/textures/block/";
+    if !archive.names().any(|n| n.starts_with(prefix) && n.ends_with(".png")) {
+        return None;
+    }
+    let side = ["stone", "dirt", "oak_planks", "cobblestone"]
+        .iter()
+        .find_map(|b| {
+            let bytes = archive.read(&format!("{prefix}{b}.png"))?.ok()?;
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok().map(|i| i.width())
+        })
+        .unwrap_or(16);
+    let name = path.file_stem().or_else(|| path.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    Some(PackInfo { name, description: plain.trim().to_owned(), side })
+}
+
 #[cfg(test)]
 mod tests {
+    /// A pack's name, description (a text component, its codes left out)
+    /// and its textures' side, from a zip and from a folder.
+    #[test]
+    fn a_resource_pack_says_what_it_is() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([90, 90, 90, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let meta = br#"{"pack":{"pack_format":46,"description":[{"text":"\u00a7aSharp "},{"text":"textures"}]}}"#;
+        let dir = std::env::temp_dir().join(format!("massif-pack-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("Sharp 64x.zip");
+        std::fs::write(&zip, crate::zip::tests_support::tiny_zip(&[("pack.mcmeta", meta, true), ("assets/minecraft/textures/block/stone.png", &png, false)])).unwrap();
+        assert_eq!(super::pack_info(&zip), Some(super::PackInfo { name: "Sharp 64x".into(), description: "Sharp textures".into(), side: 64 }));
+        let folder = dir.join("Folder pack");
+        std::fs::create_dir_all(folder.join("assets/minecraft/textures/block")).unwrap();
+        std::fs::write(folder.join("pack.mcmeta"), br#"{"pack":{"pack_format":46,"description":"Plain"}}"#).unwrap();
+        std::fs::write(folder.join("assets/minecraft/textures/block/dirt.png"), &png).unwrap();
+        assert_eq!(super::pack_info(&folder).map(|p| (p.name, p.description, p.side)), Some(("Folder pack".into(), "Plain".into(), 64)));
+        // No block textures: not a texture pack.
+        let empty = dir.join("empty.zip");
+        std::fs::write(&empty, crate::zip::tests_support::tiny_zip(&[("pack.mcmeta", meta, true)])).unwrap();
+        assert_eq!(super::pack_info(&empty), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// What makes ground: a whole opaque cube of stone, soil, wood or
     /// building, not glass, a lamp, a table, a door, a slab or a plant; the
     /// groups name the source then the category, the game's first.
     #[test]
     fn ground_blocks_are_told_from_the_rest() {
-        let block = |id: &str, full: bool, translucent: bool, category: Category| Block { id: id.into(), name: id.rsplit(':').next().unwrap().into(), top: Some("block/x".into()), side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: full, translucent, tall: false, color: [1, 2, 3], side_color: [1, 2, 3], category, properties: Vec::new() };
+        let block = |id: &str, full: bool, translucent: bool, category: Category| Block { id: id.into(), name: id.rsplit(':').next().unwrap().into(), top: Some("block/x".into()), side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: full, translucent, tall: false, color: [1, 2, 3], side_color: [1, 2, 3], category, cross: false, properties: Vec::new() };
         let ground = ["conquest:limestone_cobble", "conquest:loamy_dirt", "minecraft:andesite", "conquest:oak_planks"];
         let not = [block("conquest:oak_table", true, false, Category::Wood), block("conquest:stained_glass", true, true, Category::Colored), block("conquest:fern", false, false, Category::Plants), block("conquest:limestone_slab", false, false, Category::Stone), block("conquest:iron_lamp", true, false, Category::Building), block("minecraft:oak_leaves", true, false, Category::Plants)];
         for id in ground {
@@ -2386,6 +2585,22 @@ mod tests {
         assert_eq!(tint_of("minecraft:pale_oak_leaves"), Tint::None);
     }
 
+    /// Conquest Reforged's leaves and flowers are coloured in their
+    /// textures, but for its beeches, ashes, grasses and ferns, grey ones the
+    /// biome colours, with the slabs and layers of theirs.
+    #[test]
+    fn conquests_blocks_are_tinted_as_the_mod_has_them() {
+        for own in ["dark_spruce_needles", "light_spruce_needles", "aspen_leaves", "horse_chestnut_leaves", "olive_tree_leaves", "autumnal_beech_tree_leaves", "poppy", "lush_grass", "grassy_dirt_layer"] {
+            assert_eq!(tint_of(&format!("conquest:{own}")), Tint::None, "{own}");
+            assert_eq!(true_color::kind_of(&format!("conquest:{own}"), true), None, "{own}");
+        }
+        assert_eq!(tint_of("conquest:beech_tree_leaves"), Tint::Foliage);
+        assert_eq!(tint_of("conquest:thick_ivy"), Tint::Foliage);
+        for grass in ["grass", "fern_2", "grass_block_layer", "taiga_grass_stairs", "large_fern_3"] {
+            assert_eq!(tint_of(&format!("conquest:{grass}")), Tint::Grass, "{grass}");
+        }
+    }
+
     #[test]
     fn versions_order_like_the_game() {
         let mut v = ["1.20.4", "26.3", "1.21.11", "1.21.5", "26.1.2"].map(|s| release_numbers(s).unwrap());
@@ -2548,6 +2763,38 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The turns the game picks among by position: grass turned a quarter at
+    /// a time, stone also mirrored (`cube_mirrored`, its top's texture right
+    /// to left), weights repeated; one model alone, or the same turn
+    /// everywhere, has none.
+    #[test]
+    fn blocks_turned_by_position_are_read() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([120, 120, 120, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let files: Vec<(&str, &[u8], bool)> = vec![
+            ("assets/minecraft/blockstates/grass_block.json", br#"{"variants":{"snowy=false":[{"model":"minecraft:block/stone"},{"model":"minecraft:block/stone","y":90},{"model":"minecraft:block/stone","y":180},{"model":"minecraft:block/stone","y":270}],"snowy=true":{"model":"minecraft:block/stone"}}}"#, true),
+            ("assets/minecraft/blockstates/stone.json", br#"{"variants":{"":[{"model":"minecraft:block/stone"},{"model":"minecraft:block/stone_mirrored","weight":2},{"model":"minecraft:block/stone","y":180}]}}"#, true),
+            ("assets/minecraft/blockstates/glass.json", br#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#, true),
+            ("assets/minecraft/blockstates/dirt.json", br#"{"variants":{"":[{"model":"minecraft:block/stone"},{"model":"minecraft:block/stone"}]}}"#, true),
+            ("assets/minecraft/models/block/cube.json", br##"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all"},"north":{"texture":"#all"}}}]}"##, true),
+            ("assets/minecraft/models/block/cube_mirrored.json", br##"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"uv":[16,0,0,16],"texture":"#all"},"north":{"uv":[16,0,0,16],"texture":"#all"}}}]}"##, true),
+            ("assets/minecraft/models/block/stone.json", br#"{"parent":"minecraft:block/cube","textures":{"all":"minecraft:block/stone"}}"#, true),
+            ("assets/minecraft/models/block/stone_mirrored.json", br#"{"parent":"minecraft:block/cube_mirrored","textures":{"all":"minecraft:block/stone"}}"#, true),
+            ("assets/minecraft/textures/block/stone.png", &png, false),
+        ];
+        let dir = std::env::temp_dir().join(format!("massif-assets-turns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.jar");
+        std::fs::write(&path, zip::tests_support::tiny_zip(&files)).unwrap();
+        let cat = load(&path, "26.1").unwrap();
+        assert_eq!(cat.turns.get("minecraft:grass_block"), Some(&vec![0, 1, 2, 3]));
+        assert_eq!(cat.turns.get("minecraft:stone"), Some(&vec![0, 4, 4, 2]));
+        assert_eq!(super::turn_codes(&cat.turns["minecraft:stone"]), Some([0, 4, 4, 2]));
+        assert_eq!(super::turn_codes(&[0, 1, 2, 3, 0, 1]), Some([0, 1, 3, 0]));
+        assert!(!cat.turns.contains_key("minecraft:glass") && !cat.turns.contains_key("minecraft:dirt"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A resource pack goes over a mod's own look, as in the game, even
     /// added before the mod's jar (ArdaCraft's over Conquest Reforged): its
     /// texture for one of the mod's blocks and its OptiFine colour map for
@@ -2696,7 +2943,7 @@ mod tests {
     #[test]
     fn profiles_give_mod_terrains_their_biomes() {
         let mut reg = Registry::vanilla();
-        let block = |id: &str| Block { id: id.into(), name: display_name(id), top: None, side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: true, translucent: false, tall: false, color: [80, 60, 50], side_color: [80, 60, 50], category: Category::Natural, properties: Vec::new() };
+        let block = |id: &str| Block { id: id.into(), name: display_name(id), top: None, side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: true, translucent: false, tall: false, color: [80, 60, 50], side_color: [80, 60, 50], category: Category::Natural, cross: false, properties: Vec::new() };
         let t = block_terrain(&mut reg, &block("regions_unexplored:peat_mud"));
         let b = reg.terrain(t).biome_hint.expect("a biome");
         assert_eq!((reg.biome(b).id.as_str(), reg.biome(b).name.as_str()), ("regions_unexplored:bayou", "Bayou"));

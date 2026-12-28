@@ -6,16 +6,18 @@
 use crate::compile::{Compiled, Diagnostic};
 use crate::engine::{Cancel, Engine, EvalError};
 use crate::files::DiskEnv;
-use crate::kernel::{Env, Grid, Image, MapLayer};
+use crate::kernel::{Beyond, Env, Grid, Image, MapLayer, MapPlanes};
 use crate::migrate;
 use crate::model::Graph;
 use crate::space::{Rect, Space};
-use massif_core::graph::{self as v1, BiomeOut, BlockPalette, ColorField, Extent, Field, LayerOut, NO_WATER, Outputs};
+use massif_core::graph::{self as v1, BiomeOut, BlockPalette, ColorField, Extent, Field, LayerOut, Mask, NO_WATER, Outputs};
 use massif_core::world::Dimension;
 use massif_core::{BlockRect, Registry, Span, TILE_SIZE, TerrainId, TileStack, TilePos, World};
+use rayon::prelude::*;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The blocks a map covers: its tiles (a square around the origin while it
 /// is empty).
@@ -24,6 +26,13 @@ pub fn map_rect(dim: &Dimension) -> BlockRect {
         Some((lo, hi)) => BlockRect::new(lo.x * TILE_SIZE, lo.z * TILE_SIZE, (hi.x + 1) * TILE_SIZE, (hi.z + 1) * TILE_SIZE),
         None => BlockRect::new(-512, -512, 512, 512),
     }
+}
+
+/// Whether `graph` reads the map: a Map node of any version, in it or in one
+/// of its composites.
+pub fn reads_map(graph: &Graph) -> bool {
+    let reads = |n: &crate::model::Node| crate::registry::spec(&n.kind).is_some_and(|s| matches!(s.reads, crate::registry::Reads::Map));
+    graph.nodes.values().chain(graph.components.values().flat_map(|c| c.nodes.values())).any(reads)
 }
 
 /// Where `graph`'s terrain lies over `world`'s dimension `dim`: stretched
@@ -51,6 +60,35 @@ pub fn place(space: &mut Space, x0: i32, z0: i32, x1: i32, z1: i32, at_scale: bo
         (space.x0, space.z0) = (x0 - (side - (x1 - x0)) / 2, z0 - (side - (z1 - z0)) / 2);
         space.scale = side as f64 / space.size as f64;
     }
+}
+
+/// The Alpine range sample a new map starts from, for a map `side` blocks
+/// wide: Massif's Alpine Range composite (its spine and spurs cut by rivers
+/// and glacial troughs, scree under its cliffs, snow on its summits),
+/// coloured and laid by a SatMap after pictures of the Alps, on the
+/// terrain of 4,096 blocks the composite is made for, in Keep proportions:
+/// its slopes on the map are those the viewer shows. On a map too small for
+/// its peaks to read once shrunk with it, the range itself is made taller,
+/// up to twice, its snow line with it. Three nodes, at the composite's
+/// latest version.
+pub fn alpine_sample(side: u32) -> Graph {
+    let taller = (crate::model::Terrain::DEFAULT_SIZE as f64 / side.max(1) as f64).clamp(1.0, 2.0);
+    let mut g = Graph::from_json(
+        r#"{ "nodes": {
+            "range": { "type": "massif:alpine-range" },
+            "sat": { "type": "color.satmap", "params": { "palette": "alpine" },
+                "inputs": { "height": "range.height", "flow": "range.flow", "wear": "range.wear", "deposition": "range.deposition", "scree": "range.scree" } },
+            "out": { "type": "output.map", "inputs": { "height": "range.height", "albedo": "sat", "mask.snow": "range.snow", "mask.flow": "range.flow" } } },
+          "ui": { "range": { "pos": [40, 120] }, "sat": { "pos": [320, 220] }, "out": { "pos": [600, 120] } } }"#,
+    )
+    .expect("the Alpine range sample reads");
+    if taller > 1.0 {
+        // Its own heights and snow line, over its base at 70.
+        g.set("range", "height", (220.0 * taller).round());
+        g.set("range", "snowline", (70.0 + 140.0 * taller).round());
+    }
+    crate::update::all(&mut g);
+    g
 }
 
 /// The terrain graph `world` keeps, or its graph of 1.2 migrated, with
@@ -231,8 +269,9 @@ pub fn absorb_classic(world: &mut World) -> Option<Absorbed> {
     Some(Absorbed { nodes, approximated, notes, beside })
 }
 
-/// A terrain's top stratum, and the block of its top under water.
-type GroundTop = (Option<massif_core::registry::Stratum>, Option<u16>);
+/// A terrain's top stratum, the block of its top under water, and the blobs
+/// of the WorldPainter map it comes from.
+type GroundTop = (Option<massif_core::registry::Stratum>, Option<u16>, Option<massif_core::wp_blobs::WpTerrain>);
 
 /// A world's map as the graph reads it: its ground, water and terrains,
 /// and the files beside it.
@@ -261,6 +300,86 @@ pub struct MapEnv {
     /// The blocks at the top of the ground of the tiles asked, by block id
     /// (`u32::MAX`: none).
     ground_tops: std::sync::Mutex<HashMap<TilePos, Option<Arc<Vec<u32>>>>>,
+    /// For each place without a tile, the map's nearest (see [`Beyond::Edge`]).
+    nearest: OnceLock<Option<Nearest>>,
+}
+
+/// The tiles between a map's bounds, each with the nearest one the map has.
+struct Nearest {
+    x0: i32,
+    z0: i32,
+    w: i32,
+    h: i32,
+    tiles: Vec<TilePos>,
+}
+
+impl Nearest {
+    /// Of the ground of `dim`; `None` when it has no tile.
+    fn of(dim: &Dimension) -> Option<Self> {
+        let (lo, hi) = dim.ground().bounds()?;
+        let (w, h) = (hi.x - lo.x + 1, hi.z - lo.z + 1);
+        let mut found: Vec<Option<TilePos>> = vec![None; w as usize * h as usize];
+        for p in dim.ground().positions() {
+            found[((p.z - lo.z) * w + p.x - lo.x) as usize] = Some(p);
+        }
+        // Each place takes the nearest of what the places beside it have
+        // found, swept from the north, then from the south.
+        let mut take = |x: i32, z: i32, beside: &[(i32, i32)]| {
+            let far = |p: Option<TilePos>| p.map_or(i64::MAX, |p| (p.x - lo.x - x).pow(2) as i64 + (p.z - lo.z - z).pow(2) as i64);
+            let at = (z * w + x) as usize;
+            for (dx, dz) in beside {
+                let (nx, nz) = (x + dx, z + dz);
+                if nx >= 0 && nz >= 0 && nx < w && nz < h {
+                    let theirs = found[(nz * w + nx) as usize];
+                    if far(theirs) < far(found[at]) {
+                        found[at] = theirs;
+                    }
+                }
+            }
+        };
+        for z in 0..h {
+            (0..w).for_each(|x| take(x, z, &[(-1, 0), (-1, -1), (0, -1), (1, -1)]));
+            (0..w).rev().for_each(|x| take(x, z, &[(1, 0)]));
+        }
+        for z in (0..h).rev() {
+            (0..w).rev().for_each(|x| take(x, z, &[(1, 0), (1, 1), (0, 1), (-1, 1)]));
+            (0..w).for_each(|x| take(x, z, &[(-1, 0)]));
+        }
+        Some(Self { x0: lo.x, z0: lo.z, w, h, tiles: found.into_iter().map(|p| p.expect("the map has a tile")).collect() })
+    }
+
+    /// The map's tile nearest to `pos`.
+    fn to(&self, pos: TilePos) -> TilePos {
+        let (x, z) = ((pos.x - self.x0).clamp(0, self.w - 1), (pos.z - self.z0).clamp(0, self.h - 1));
+        self.tiles[(z * self.w + x) as usize]
+    }
+}
+
+/// A column of the map as the graph reads it.
+#[derive(Clone, Copy)]
+struct Column {
+    height: f32,
+    water: f32,
+    terrain: u16,
+    biome: u16,
+    painted: f32,
+}
+
+/// Samples of a window lying on one tile of the map: their columns, their
+/// rows.
+type Block = (Range<usize>, Range<usize>);
+
+/// The runs of `at` lying on the same tile: the tile, the samples.
+fn tile_runs(at: &[i32]) -> Vec<(i32, Range<usize>)> {
+    let mut runs: Vec<(i32, Range<usize>)> = Vec::new();
+    for (k, v) in at.iter().enumerate() {
+        let t = v.div_euclid(TILE_SIZE);
+        match runs.last_mut() {
+            Some(r) if r.0 == t => r.1.end = k + 1,
+            _ => runs.push((t, k..k + 1)),
+        }
+    }
+    runs
 }
 
 /// The number [`MapLayer::Painted`] gives cover `n`, and object layer `n`.
@@ -269,7 +388,8 @@ const PAINTED_OBJECTS: u32 = 2 << 16;
 
 impl MapEnv {
     /// The map of `dim` as it is at `revision` (a number that changes with
-    /// it), files read from beside the world, in `folder`. Copies the
+    /// it, from 1: 0 says there is no map), files read from beside the
+    /// world, in `folder`. Copies the
     /// dimension: an app keeping one open passes a snapshot to [`MapEnv::of`].
     pub fn new(world: &World, dim: usize, revision: u64, folder: impl Into<PathBuf>) -> Self {
         Self::of(world.dims[dim].clone(), &world.registry, revision, folder).seeded(world.meta.seed)
@@ -317,9 +437,9 @@ impl MapEnv {
         for (k, o) in registry.object_layers.iter().enumerate().filter(|(_, o)| !o.removed) {
             painted.insert(o.name.to_ascii_lowercase(), PAINTED_OBJECTS | (k as u32 + 1));
         }
-        let tops = registry.terrains.iter().map(|t| (t.strata.first().filter(|s| !s.blocks.is_empty()).cloned(), t.submerged_top.map(|b| b.0))).collect();
+        let tops = registry.terrains.iter().enumerate().map(|(k, t)| (t.strata.first().filter(|s| !s.blocks.is_empty()).cloned(), t.submerged_top.map(|b| b.0), t.strata.first().and_then(|s| registry.wp_blobs(massif_core::TerrainId(k as u16), s)).cloned())).collect();
         let states = registry.blocks.iter().map(|b| b.state.clone()).collect();
-        Self { dim: None, revision: 0, own, terrains, blocks, colors, files: DiskEnv::new(folder), painted, area: None, species: registry.species.clone(), tops: Arc::new((tops, states)), seed: 0, ground_tops: Default::default() }
+        Self { dim: None, revision: 0, own, terrains, blocks, colors, files: DiskEnv::new(folder), painted, area: None, species: registry.species.clone(), tops: Arc::new((tops, states)), seed: 0, ground_tops: Default::default(), nearest: OnceLock::new() }
     }
 
     /// The map as a graph area reads it: under the area, the ground it
@@ -334,7 +454,110 @@ impl MapEnv {
             }
         }
         self.area = Some(weights);
+        self.nearest = OnceLock::new();
         self
+    }
+
+    /// The columns of `dim` under samples `rect` of `lod`, given to `put`
+    /// with their place in it: `None` for those with no ground, `beyond`
+    /// leaving them flat. The samples are gathered by the tile of the map
+    /// they read: each tile is decoded once, on any core, and let go before
+    /// the next, so that a coarse picture of a map of any size holds the
+    /// columns it asks for and a tile a core, never the map.
+    #[allow(clippy::too_many_arguments)]
+    fn columns(&self, dim: &Dimension, space: &Space, lod: i8, rect: Rect, beyond: Beyond, painted: Option<u32>, mut put: impl FnMut(usize, Option<Column>)) {
+        // A block a sample or coarser, every sample on a block; finer, each
+        // sample reads the block it lies in.
+        let step = Space::spacing(lod) * space.scale;
+        let at = |o: i32, i: i32| (o as i64 + (i as f64 * step).floor() as i64) as i32;
+        let w = rect.w as usize;
+        let xs: Vec<i32> = (0..rect.w as i32).map(|i| at(space.x0, rect.x + i)).collect();
+        let zs: Vec<i32> = (0..rect.h as i32).map(|i| at(space.z0, rect.z + i)).collect();
+        let near = match beyond {
+            Beyond::Flat => None,
+            Beyond::Edge => self.nearest.get_or_init(|| Nearest::of(dim)).as_ref(),
+        };
+        let mut jobs: Vec<(TilePos, Vec<Block>)> = Vec::new();
+        let mut job_of: HashMap<TilePos, usize> = HashMap::new();
+        let across = tile_runs(&xs);
+        for (tz, rows) in tile_runs(&zs) {
+            for (tx, cols) in &across {
+                let pos = TilePos::new(*tx, tz);
+                let from = if dim.ground().contains(pos) { Some(pos) } else { near.map(|n| n.to(pos)) };
+                match from {
+                    Some(from) => {
+                        let k = *job_of.entry(from).or_insert_with(|| {
+                            jobs.push((from, Vec::new()));
+                            jobs.len() - 1
+                        });
+                        jobs[k].1.push((cols.clone(), rows.clone()));
+                    }
+                    None => rows.clone().for_each(|j| cols.clone().for_each(|i| put(j * w + i, None))),
+                }
+            }
+        }
+        let read: Vec<Vec<Option<Column>>> = jobs
+            .par_iter()
+            .map(|(pos, parts)| {
+                let Some(stack) = TileStack::new_with(dim, *pos, |_, level| v1::reads_level(level, &self.own)) else { return Vec::new() };
+                let ground = stack.ground();
+                let (mut spans, mut fluids): (Vec<Span>, Vec<(i32, i32)>) = (Vec::new(), Vec::new());
+                let (ox, oz) = pos.origin();
+                let mut column = |cell: usize| {
+                    let (height, water, terrain) = match v1::surface_of(&stack, cell, &mut spans, &mut fluids) {
+                        Some((h, level, t)) => (h, if level > h { level } else { h }, t),
+                        None => (space.sea_level, space.sea_level, 0),
+                    };
+                    Column { height, water, terrain, biome: ground.biome.get(cell), painted: painted.map_or(0.0, |id| painted_at(ground, cell, id)) }
+                };
+                let mut out = Vec::with_capacity(parts.iter().map(|(c, r)| c.len() * r.len()).sum());
+                let mut last: Option<(usize, Column)> = None;
+                for (cols, rows) in parts {
+                    for j in rows.clone() {
+                        // Past the map, the column of the tile nearest.
+                        let lz = (zs[j] - oz).clamp(0, TILE_SIZE - 1) as usize;
+                        for i in cols.clone() {
+                            let lx = (xs[i] - ox).clamp(0, TILE_SIZE - 1) as usize;
+                            let cell = massif_core::coords::cell_index(lx, lz);
+                            let c = match last {
+                                Some((k, c)) if k == cell => c,
+                                _ => column(cell),
+                            };
+                            last = Some((cell, c));
+                            out.push(Some(c));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        for ((pos, parts), read) in jobs.iter().zip(read) {
+            let mut read = read.into_iter();
+            for (cols, rows) in parts {
+                for j in rows.clone() {
+                    for i in cols.clone() {
+                        // Nothing is painted past the map.
+                        let own = xs[i].div_euclid(TILE_SIZE) == pos.x && zs[j].div_euclid(TILE_SIZE) == pos.z;
+                        put(j * w + i, read.next().flatten().map(|c| if own { c } else { Column { painted: 0.0, ..c } }));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How strongly the layer numbered `id` (see [`PAINTED_COVER`]) is painted
+/// on column `cell` of a ground tile, 0 to 1.
+fn painted_at(t: &massif_core::tile::Tile, cell: usize, id: u32) -> f32 {
+    use massif_core::layer_stack::Kind;
+    let n = (id & 0xffff) as u16;
+    let stacked = |kind: Kind| t.stacked.strength(cell, kind, n).map_or(0.0, |s| s as f32 / 255.0);
+    match id & !0xffff {
+        PAINTED_COVER if t.cover.get(cell) == n => 1.0,
+        PAINTED_COVER => stacked(Kind::Cover),
+        PAINTED_OBJECTS if t.objects.get(cell) == n || t.understory.get(cell) == n => 1.0,
+        PAINTED_OBJECTS => stacked(Kind::Objects),
+        _ => 0.0,
     }
 }
 
@@ -349,52 +572,40 @@ impl Env for MapEnv {
 
     fn read_map(&self, layer: MapLayer, space: &Space, lod: i8, rect: Rect, out: &mut [f32]) -> bool {
         let Some(dim) = &self.dim else { return false };
-        // A block a sample or coarser, every sample on a block; finer, each
-        // sample reads the block it lies in.
-        let step = Space::spacing(lod) * space.scale;
-        let at = |o: i32, i: i32| (o as i64 + (i as f64 * step).floor() as i64) as i32;
-        let w = rect.w as usize;
         if layer == MapLayer::Area {
+            let step = Space::spacing(lod) * space.scale;
+            let at = |o: i32, i: i32| (o as i64 + (i as f64 * step).floor() as i64) as i32;
+            let w = rect.w as usize;
             for (k, o) in out.iter_mut().enumerate().take(rect.area()) {
-                let (x, z) = (at(space.x0, rect.x + (k % w) as i32), at(space.z0, rect.z + (k / w) as i32));
-                *o = self.area.as_ref().map_or(1.0, |a| a.get(x, z));
+                *o = self.area.as_ref().map_or(1.0, |a| a.get(at(space.x0, rect.x + (k % w) as i32), at(space.z0, rect.z + (k / w) as i32)));
             }
             return true;
         }
-        let mut stacks: HashMap<TilePos, Option<TileStack>> = HashMap::new();
-        let mut grounds: HashMap<TilePos, Option<massif_core::level::TileRef>> = HashMap::new();
-        let (mut spans, mut fluids): (Vec<Span>, Vec<(i32, i32)>) = (Vec::new(), Vec::new());
-        let ground = space.sea_level;
-        for (k, o) in out.iter_mut().enumerate().take(rect.area()) {
-            let (x, z) = (at(space.x0, rect.x + (k % w) as i32), at(space.z0, rect.z + (k / w) as i32));
-            let pos = TilePos::new(x.div_euclid(TILE_SIZE), z.div_euclid(TILE_SIZE));
-            let stack = stacks.entry(pos).or_insert_with(|| TileStack::new_with(dim, pos, |_, level| v1::reads_level(level, &self.own)));
-            let cell = massif_core::coords::cell_index(x.rem_euclid(TILE_SIZE) as usize, z.rem_euclid(TILE_SIZE) as usize);
-            let surface = stack.as_ref().and_then(|s| v1::surface_of(s, cell, &mut spans, &mut fluids));
-            *o = match (layer, surface) {
-                (MapLayer::Area, _) => self.area.as_ref().map_or(1.0, |w| w.get(x, z)),
-                (MapLayer::Painted(id), _) => {
-                    let n = (id & 0xffff) as u16;
-                    match grounds.entry(pos).or_insert_with(|| dim.ground().view(pos)) {
-                        Some(t) if id & !0xffff == PAINTED_COVER => {
-                            let v = t.cover.get(cell);
-                            if v == n { 1.0 } else { t.stacked.strength(cell, massif_core::layer_stack::Kind::Cover, n).map_or(0.0, |s| s as f32 / 255.0) }
-                        }
-                        Some(t) if id & !0xffff == PAINTED_OBJECTS => {
-                            let v = t.objects.get(cell);
-                            if v == n || t.understory.get(cell) == n { 1.0 } else { t.stacked.strength(cell, massif_core::layer_stack::Kind::Objects, n).map_or(0.0, |s| s as f32 / 255.0) }
-                        }
-                        _ => 0.0,
-                    }
-                }
-                (MapLayer::Biome, _) => grounds.entry(pos).or_insert_with(|| dim.ground().view(pos)).as_ref().map_or(0.0, |t| t.biome.get(cell) as f32),
-                (MapLayer::Height, Some((h, _, _))) => h,
-                (MapLayer::Water, Some((h, level, _))) => if level > h { level } else { h },
-                (MapLayer::Terrain, Some((_, _, t))) => t as f32,
-                (MapLayer::Height | MapLayer::Water, None) => ground,
-                (MapLayer::Terrain, None) => 0.0,
-            };
-        }
+        let painted = if let MapLayer::Painted(id) = layer { Some(id) } else { None };
+        let sea = space.sea_level;
+        self.columns(dim, space, lod, rect, Beyond::Flat, painted, |k, c| {
+            out[k] = match layer {
+                MapLayer::Height => c.map_or(sea, |c| c.height),
+                MapLayer::Water => c.map_or(sea, |c| c.water),
+                MapLayer::Terrain => c.map_or(0.0, |c| c.terrain as f32),
+                MapLayer::Biome => c.map_or(0.0, |c| c.biome as f32),
+                MapLayer::Painted(_) => c.map_or(0.0, |c| c.painted),
+                MapLayer::Area => unreachable!("read above"),
+            }
+        });
+        true
+    }
+
+    fn read_map_planes(&self, space: &Space, lod: i8, rect: Rect, beyond: Beyond, mut out: MapPlanes) -> bool {
+        let Some(dim) = &self.dim else { return false };
+        let none = Column { height: space.sea_level, water: space.sea_level, terrain: 0, biome: 0, painted: 0.0 };
+        self.columns(dim, space, lod, rect, beyond, out.painted.as_ref().map(|p| p.0), |k, c| {
+            let c = c.unwrap_or(none);
+            (out.height[k], out.water[k], out.terrain[k], out.biome[k]) = (c.height, c.water, c.terrain as f32, c.biome as f32);
+            if let Some((_, plane)) = &mut out.painted {
+                plane[k] = c.painted;
+            }
+        });
         true
     }
 
@@ -443,9 +654,10 @@ impl Env for MapEnv {
                                 stack.spans(massif_core::coords::local_index(x, z), &mut spans);
                                 let Some(top) = spans.last().copied() else { return u32::MAX };
                                 stack.fluids(massif_core::coords::local_index(x, z), &spans, &mut fluids);
-                                let Some((stratum, wet)) = tops.get(top.terrain.index()) else { return u32::MAX };
+                                let Some((stratum, wet, blobs)) = tops.get(top.terrain.index()) else { return u32::MAX };
                                 match wet.filter(|_| fluids.iter().any(|f| f.0 == top.y1)) {
                                     Some(b) => b as u32,
+                                    None if blobs.is_some() => blobs.as_ref().map_or(u32::MAX, |b| b.at(x, top.y1 - 1, z, Some(top.top)).0 as u32),
                                     None => stratum.as_ref().map_or(u32::MAX, |s| massif_core::compose::stratum_block(s, x, top.y1 - 1, z, self.seed).0 as u32),
                                 }
                             })
@@ -458,8 +670,11 @@ impl Env for MapEnv {
     }
 }
 
-fn field(g: &Grid) -> Field {
-    Field { n: g.rect.w as usize, data: g.data[..g.rect.area()].to_vec() }
+/// The first plane of `g`, its samples taken rather than copied.
+fn field(mut g: Grid) -> Field {
+    g.data.truncate(g.rect.area());
+    g.data.shrink_to_fit();
+    Field { n: g.rect.w as usize, data: g.data }
 }
 
 fn colors(g: &Grid) -> ColorField {
@@ -555,6 +770,39 @@ fn written_ground(h: &[f32], n: usize) -> Vec<f32> {
     g
 }
 
+/// The ground and the water Apply lays, in the world's heights, of the
+/// graph's `heights` and `water` (`n` samples a side at `lod`): the water as
+/// that ground holds it ([`NO_WATER`] where none stands), its bed as
+/// [`Space::bed`] says. What the viewer draws of the map as well.
+///
+/// Whatever made the water (a simulation coarser than the blocks, a blend of
+/// two waters under a soft mask), none is written standing over a lower dry
+/// column. Held against the ground the map is given under each sample's
+/// water: at full detail, the block that takes sample (i, j)'s water (the
+/// nearest) takes its ground between samples i − 1 and i, j − 1 and j (see
+/// `Extent::grid`); on a steep bank that is blocks lower than the sample's
+/// own.
+pub fn laid_water(space: &Space, lod: i8, heights: &[f32], water: &[f32], n: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut held: Vec<f32> = water.iter().map(|&w| space.world_y(w)).collect();
+    let ground: Vec<f32> = heights.iter().zip(water).zip(&held).map(|((&h, &w), &level)| space.bed(space.world_y(h), level, w - h)).collect();
+    let under = if lod == 0 && space.scale == 1.0 { written_ground(&ground, n) } else { ground.clone() };
+    // Water too thin for Apply to write ([`crate::space::WET`] over the
+    // ground or less) is none: running water steps down a block at most over
+    // the columns left dry.
+    for (w, g) in held.iter_mut().zip(&under) {
+        if *w <= g + crate::space::WET {
+            *w = g - 64.0;
+        }
+    }
+    crate::nodes::hold_water(&mut held, &under, n);
+    for (w, g) in held.iter_mut().zip(&under) {
+        if *w <= g + 0.01 {
+            *w = NO_WATER;
+        }
+    }
+    (ground, held)
+}
+
 /// [`outputs`] over a square window of the terrain only (`window`: samples
 /// at `lod`, its side `w`): what a map too large to hold whole is written
 /// with, window after window, each holding only its own samples (and the
@@ -592,6 +840,7 @@ pub fn outputs_in_metered(engine: &Engine, c: &Compiled, lod: i8, window: Rect, 
     let mut made: std::collections::HashMap<&str, Grid> = names.iter().map(String::as_str).zip(engine.regions_metered(c, &srcs, lod, whole, cancel, meter)?).collect();
     // The graph's heights where the Map Output's ground range puts them in
     // the world.
+    let laid = made.get("height").zip(made.get("water")).map(|(h, w)| laid_water(&c.space, lod, &h.data, &w.data, n));
     let (y0, gain) = c.space.ground;
     if (y0, gain) != (0.0, 1.0) {
         for (name, g) in made.iter_mut() {
@@ -600,43 +849,26 @@ pub fn outputs_in_metered(engine: &Engine, c: &Compiled, lod: i8, window: Rect, 
             }
         }
     }
-    let grid = |name: &str| -> Result<Option<Grid>, EvalError> { Ok(made.get(name).cloned()) };
+    let held = laid.map(|(ground, held)| {
+        made.get_mut("height").expect("read above").data = ground;
+        held
+    });
+    // Each taken once, not copied: at a sample a block, one is 100 MB of a
+    // map of 5,120 blocks.
+    let mut grid = |name: &str| made.remove(name);
     let mut out = Outputs::default();
-    let heights = grid("height")?;
-    if let Some(water) = grid("water")? {
-        // The water as the map's own ground holds it: whatever made it (a
-        // simulation coarser than the blocks, a blend of two waters under a
-        // soft mask), none is written standing over a lower dry column.
-        // Held against the ground the map is given under each sample's
-        // water: at full detail, the block that takes sample (i, j)'s water
-        // (the nearest) takes its ground between samples i − 1 and i, j − 1
-        // and j (see `Extent::grid`); on a steep bank that is blocks lower
-        // than the sample's own.
-        let ground = heights.as_ref().map(|h| if lod == 0 && c.space.scale == 1.0 { written_ground(&h.data, n) } else { h.data.clone() });
-        let mut held = water.data.clone();
-        if let Some(g) = &ground {
-            // Water too thin for Apply to write (0.3 of a block over the
-            // ground or less) is none: running water steps down a block at
-            // most over the columns left dry.
-            for (w, g) in held.iter_mut().zip(g) {
-                if *w <= g + 0.3 {
-                    *w = g - 64.0;
-                }
-            }
-            crate::nodes::hold_water(&mut held, g, n);
-        }
-        let data = held.iter().enumerate().map(|(k, &w)| if ground.as_ref().is_none_or(|g| w > g[k] + 0.01) { w } else { NO_WATER }).collect();
-        out.water = Some(Arc::new(Field { n, data }));
+    if let Some(water) = grid("water") {
+        // On the map's own ground when the graph makes none.
+        out.water = Some(Arc::new(Field { n, data: held.unwrap_or(water.data) }));
     }
-    out.heights = heights.as_ref().map(|h| Arc::new(field(h)));
-    if let Some(t) = grid("terrain")? {
-        let mut ids: Vec<u16> = t.data.iter().map(|v| *v as u16).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        out.terrains = ids.into_iter().map(|id| (TerrainId(id), Arc::new(Field { n, data: t.data.iter().map(|v| (*v as u16 == id) as u8 as f32).collect() }))).collect();
+    out.heights = grid("height").map(|h| Arc::new(field(h)));
+    if let Some(t) = grid("terrain") {
+        let mut there = vec![false; 1 << 16];
+        t.data.iter().for_each(|v| there[*v as u16 as usize] = true);
+        out.terrains = (0..=u16::MAX).filter(|id| there[*id as usize]).map(|id| (TerrainId(id), Mask::of_id(&t.data[..n * n], n, id))).collect();
     }
     let palette = palette_of(c);
-    if let Some(a) = grid("albedo")? {
+    if let Some(a) = grid("albedo") {
         let cf = Arc::new(colors(&a));
         out.shown = Some(cf.clone());
         // The palette's blocks rather than the nearest to its colours.
@@ -645,15 +877,17 @@ pub fn outputs_in_metered(engine: &Engine, c: &Compiled, lod: i8, window: Rect, 
         }
     }
     for k in 1..=4u32 {
-        let (top, bottom) = (grid(&format!("level.{k}.top"))?, grid(&format!("level.{k}.bottom"))?);
+        let (top, bottom) = (grid(&format!("level.{k}.top")), grid(&format!("level.{k}.bottom")));
         if let (Some(top), Some(bottom)) = (top, bottom) {
-            let color = grid(&format!("level.{k}.color"))?.map(|g| (Arc::new(smoothed(&g)), palette));
-            out.layers.push(LayerOut { slot: k, name: LayerOut::level_name("Terrain graph", k), top: Arc::new(field(&top)), bottom: Arc::new(field(&bottom)), colors: color });
+            let color = grid(&format!("level.{k}.color")).map(|g| (Arc::new(smoothed(&g)), palette));
+            out.layers.push(LayerOut { slot: k, name: LayerOut::level_name("Terrain graph", k), top: Arc::new(field(top)), bottom: Arc::new(field(bottom)), colors: color });
         }
     }
-    if let (Some(h), Some(t), Some(m)) = (&out.heights, grid("temperature")?, grid("humidity")?) {
+    if let (Some(h), Some(t), Some(m)) = (&out.heights, grid("temperature"), grid("humidity")) {
         let paint = c.map_output().and_then(|o| c.nodes.get(o.node)).is_some_and(|n| n.params.flag("paint_biomes"));
-        out.biomes = Some(BiomeOut { height: h.clone(), temperature: Arc::new(field(&t)), humidity: Arc::new(field(&m)), sea: c.space.sea_level, paint });
+        // In the world, as the heights beside it.
+        let sea = if c.space.as_before || !c.space.has_sea() { c.space.sea_level } else { c.space.world_y(c.space.sea_level) };
+        out.biomes = Some(BiomeOut { height: h.clone(), temperature: Arc::new(field(t)), humidity: Arc::new(field(m)), sea, paint });
     }
     Ok((extent, out))
 }

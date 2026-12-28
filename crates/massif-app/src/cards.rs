@@ -201,14 +201,15 @@ pub fn tool_card(tool: Tool) -> Card<'static> {
             Some(Demo::Roughen),
         ),
         Tool::Road => card(
-            tr!("Lays out a road: graded into the land, its sides eased, its surface painted, bridged over water."),
+            tr!("Lays out a path in a style: its blocks, edges, lamps and bridges, graded into the land, shown before it is built."),
             vec![
                 (tr!("Click"), tr!("Add a point")),
-                (tr!("Drag"), tr!("Move a point, or the road to add one")),
+                (tr!("Drag"), tr!("Move a point, or pull the path to curve it")),
+                (tr!("Wheel"), tr!("Over a point: rounder or sharper")),
                 (tr!("Right-click"), tr!("Take a point off")),
                 (tr!("Enter"), tr!("Build it")),
             ],
-            Some(tr!("Its width, banks, steepest slope and surface are in its settings.")),
+            Some(tr!("On the map and in the 3D views. Its style, width, curves and lights are in its settings.")),
             Some(Demo::Road),
         ),
         Tool::PaintTerrain => card(
@@ -292,7 +293,7 @@ pub fn tool_card(tool: Tool) -> Card<'static> {
         Tool::VillagePlan => card(
             tr!("Draws a village on the map — a rectangle or a free outline — then its districts inside it. Tool Settings lists the village's districts and buildings, and fills it with buildings."),
             vec![(tr!("Drag"), tr!("Draw a village or a district")), (tr!("Click"), tr!("Select a village")), (tr!("Delete"), tr!("Delete it"))],
-            Some(tr!("A preview of 1.6: the buildings' blocks are placeholders until Architecture Packs come.")),
+            Some(tr!("A preview of 1.6: villages are built from their pack; the blocks of buildings placed one at a time are placeholders until Architecture Packs come.")),
             Some(Demo::Village),
         ),
         Tool::BuildingPlace => card(

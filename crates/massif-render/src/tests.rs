@@ -67,7 +67,17 @@ pub(crate) fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).ok()
 }
 
-fn load(path: &Path) -> World {
+/// Where the checks count on a graphics card (`MASSIF_NEEDS_GPU`, set on
+/// GitHub's machines), there is one: without it, the tests that draw return
+/// at once and would pass for nothing.
+#[test]
+fn a_graphics_card_is_there_when_counted_on() {
+    if std::env::var_os("MASSIF_NEEDS_GPU").is_some() {
+        assert!(device().is_some(), "no graphics card: the tests that draw did not run");
+    }
+}
+
+pub(crate) fn load(path: &Path) -> World {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("world")) {
         massif_legacy::import_world(path, None).unwrap().0
     } else {
@@ -75,6 +85,7 @@ fn load(path: &Path) -> World {
     }
 }
 
+/// The processor time of this process so far (none told on Windows).
 #[cfg(not(unix))]
 fn cpu_time() -> Duration {
     Duration::ZERO
@@ -226,6 +237,71 @@ fn a_map_path_traced() {
     eprintln!("  on the graphics card: scene {:.1} MB, textures {:.1} MB, image {:.1} MB", mb(m.scene), mb(m.textures), mb(m.image));
 }
 
+/// Each of Render ▸ Look's ready-made skies over generated hills, seen
+/// across the land toward the horizon (MASSIF_SNAPSHOT_DIR: the images,
+/// `sky-<k>.png`; MASSIF_PERF: the time of a sample a pixel of each;
+/// MASSIF_SKY_SPP: the samples, 128 by default).
+#[test]
+fn the_sky_presets() {
+    let dir = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(PathBuf::from);
+    let perf = std::env::var_os("MASSIF_PERF").is_some();
+    if dir.is_none() && !perf {
+        return;
+    }
+    let Some((device, queue)) = device() else { return };
+    let cat = massif_assets::load_newest().and_then(Result::ok).map(Arc::new);
+    let world = generate(&GenParams { tiles_x: 8, tiles_z: 8, landform: Landform::Hills, seed: 11, ..GenParams::default() });
+    let sea = world.meta.sea_level as f32;
+    let target = map_source::target_for(cat.as_ref().map(|c| c.version.as_str()));
+    let extent = Extent::of_map(&world, 0, &target).unwrap();
+    let materials = Arc::new(Materials::new(cat.clone(), device.limits().max_texture_array_layers as usize));
+    let center = extent.center();
+    let tiles = map_source::tiles_by_distance(&world, 0, center[0], center[2]);
+    let mut builder = MapBuilder::start(world, 0, target, materials.clone(), tiles);
+    let built = builder.wait_all();
+    let mut r = Renderer::new(&device, &queue, extent);
+    r.sea_level = sea as f64;
+    r.sync_materials(&materials);
+    for b in built {
+        assert!(r.put(b.chunks));
+    }
+    r.flush();
+    let ground = r.surface(center[0], center[2]).unwrap_or(sea as f64);
+    let camera = Camera::orbit([center[0], ground + 20.0, center[2]], 2.2, -0.16, 320.0, 55f32.to_radians());
+    let spp: u32 = std::env::var("MASSIF_SKY_SPP").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+    let (w, h) = (960, 540);
+    r.resize(w, h);
+    for k in 0..crate::camera::SKY_PRESETS {
+        let (hour, mut light) = crate::camera::sky_preset(k, &Light::default(), sea, sea);
+        light.set_time(hour, 172.0, 45.0, 0.0);
+        r.restart();
+        let mut frames = Vec::new();
+        while r.samples < spp {
+            let t = Instant::now();
+            let cmd = r.render(&camera, &light, false).unwrap();
+            queue.submit([cmd]);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            frames.push(t.elapsed());
+        }
+        frames.sort();
+        eprintln!("  sky {k}: a sample a pixel at {w}×{h}: {:.1} ms best, {:.1} ms middle", frames[0].as_secs_f64() * 1000.0, frames[frames.len() / 2].as_secs_f64() * 1000.0);
+        if let Some(dir) = &dir {
+            let (iw, ih, rgba) = r.read_image().unwrap();
+            image::save_buffer(dir.join(format!("sky-{k}.png")), &rgba, iw, ih, image::ColorType::Rgba8).unwrap();
+            // And toward the sun, a little to its side.
+            let facing = Camera::orbit([center[0], ground + 20.0, center[2]], light.sun_azimuth + 0.45, -0.1, 320.0, 55f32.to_radians());
+            r.restart();
+            while r.samples < spp {
+                let cmd = r.render(&facing, &light, false).unwrap();
+                queue.submit([cmd]);
+            }
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let (iw, ih, rgba) = r.read_image().unwrap();
+            image::save_buffer(dir.join(format!("sky-{k}-sun.png")), &rgba, iw, ih, image::ColorType::Rgba8).unwrap();
+        }
+    }
+}
+
 /// A sea 16 blocks deep over sand, seen at a slant with realistic water:
 /// the sand is never seen bare through it (no pixel redder than blue). A ray
 /// under the surface stopped at the next block of the surface layer (kept,
@@ -343,7 +419,7 @@ fn a_night_lit_by_its_blocks() {
     assert!(r.put(built));
     r.flush();
     assert_eq!(r.light_count(), 5, "the glowstone, the lantern, two torches, the redstone torch");
-    let mut night = Light { exposure: 1.6, ..Light::default() };
+    let mut night = Light { exposure: 32.0, ..Light::default() };
     night.set_time(23.0, 172.0, 45.0, 0.0);
     let camera = Camera::orbit([32.0, 16.5, 31.0], 3.4, -0.55, 30.0, 55f32.to_radians());
     r.resize(960, 600);
@@ -1072,4 +1148,111 @@ fn an_exr_keeps_the_light_brighter_than_white() {
     eprintln!("  toward the sun: brightest {brightest:.1}, {over} of {} pixels above 1", back.data.len());
     assert!(brightest > 1.0 && over > 0, "the light above 1 where the sun is: {brightest}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A day's light judged by numbers (MASSIF_SNAPSHOT_DIR, MASSIF_DAY_TAG):
+/// the village at 14:30 (Fair weather) and at 18:15 (Golden hour), a wood
+/// at noon (Clear noon), AgX Punchy, each saved and measured: the shade's
+/// brightness against the sunlit ground's (by a render without the sun),
+/// the clipped pixels, and the glowing blocks' brightness and saturation
+/// (by a render with neither sun nor sky).
+#[test]
+fn a_day_s_light_by_numbers() {
+    let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(PathBuf::from) else { return };
+    let tag = std::env::var("MASSIF_DAY_TAG").unwrap_or_default();
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let cat = massif_assets::load_newest().and_then(Result::ok).map(Arc::new);
+    let world = diorama::sample::village();
+    let sea = world.meta.sea_level as f64;
+    let target = map_source::target_for(cat.as_ref().map(|c| c.version.as_str()));
+    let extent = Extent::of_map(&world, 0, &target).unwrap();
+    let (vx, vz) = diorama::sample::VILLAGE;
+    let materials = Arc::new(Materials::new(cat.clone(), device.limits().max_texture_array_layers as usize));
+    let tiles = map_source::tiles_by_distance(&world, 0, vx as f64, vz as f64);
+    let mut builder = MapBuilder::start(world, 0, target, materials.clone(), tiles);
+    let built = builder.wait_all();
+    let mut r = Renderer::new(&device, &queue, extent);
+    r.sea_level = sea;
+    r.sync_materials(&materials);
+    for b in built {
+        assert!(r.put(b.chunks));
+    }
+    r.resize(1280, 720);
+    let lum = |c: &[f32]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let pass = |r: &mut Renderer, camera: &Camera, light: &Light, n: u32| {
+        r.restart();
+        while r.samples < n {
+            let cmd = r.render(camera, light, false).unwrap();
+            queue.submit([cmd]);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        r.read_samples().unwrap()
+    };
+    let village = {
+        let g = r.surface(vx as f64, vz as f64).unwrap_or(sea);
+        Camera::orbit([vx as f64, g + 3.0, vz as f64], 0.8, -0.22, 75.0, 50f32.to_radians())
+    };
+    let wood = {
+        let (mx, mz) = (vx as f64 + 80.0, vz as f64 + 60.0);
+        let g = r.surface(mx, mz).unwrap_or(sea);
+        Camera::orbit([mx, g + 4.0, mz], 0.8, -0.02, 30.0, 55f32.to_radians())
+    };
+    for (name, preset, camera) in [("village-1430", 1usize, village), ("village-1815", 2, village), ("village-2006", 3, village), ("wood-noon", 0, wood)] {
+        let (hour, mut light) = crate::camera::sky_preset(preset, &Light::default(), sea as f32, sea as f32);
+        light.set_time(hour, 172.0, 45.0, 0.0);
+        light.look = 1;
+        let full = pass(&mut r, &camera, &light, 128);
+        let glow = pass(&mut r, &camera, &Light { sun_strength: 0.0, sky_strength: 0.0, moon: 0.0, cloud_cover: 0.0, ..light }, 16);
+        let tone = light.tone();
+        let shown = tone.map(&full.color);
+        image::save_buffer(dir.join(format!("day-{name}{tag}.png")), &shown, full.width, full.height, image::ColorType::Rgba8).unwrap();
+        let n = (full.width * full.height) as usize;
+        // The light falling on each pixel's surface (its brightness over its
+        // albedo's): the shade the lower of its two humps.
+        let mut glows = Vec::new();
+        let mut lit = Vec::new();
+        let mut clipped = 0;
+        for i in 0..n {
+            let c = &full.color[i * 3..i * 3 + 3];
+            let px = &shown[i * 4..i * 4 + 4];
+            if px[..3].iter().any(|&v| v >= 254) {
+                clipped += 1;
+            }
+            if full.depth[i] > 5000.0 {
+                continue;
+            }
+            let l = lum(c);
+            if lum(&glow.color[i * 3..i * 3 + 3]) > 0.6 * l && lum(&glow.color[i * 3..i * 3 + 3]) > 0.004 {
+                let (mx, mn) = (px[..3].iter().copied().max().unwrap() as f32, px[..3].iter().copied().min().unwrap() as f32);
+                glows.push((lum(&[px[0] as f32, px[1] as f32, px[2] as f32]) / 255.0, if mx > 0.0 { (mx - mn) / mx } else { 0.0 }));
+                continue;
+            }
+            let a = lum(&full.albedo[i * 3..i * 3 + 3]);
+            if a > 0.05 {
+                lit.push((l / a, lum(&[px[0] as f32, px[1] as f32, px[2] as f32]) / 255.0, c[2] / c[0].max(1e-6)));
+            }
+        }
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+        let mut es: Vec<f32> = lit.iter().map(|x| x.0).collect();
+        es.sort_by(f32::total_cmp);
+        let top = es.get(es.len() * 9 / 10).copied().unwrap_or(1.0);
+        let sun: Vec<f32> = lit.iter().filter(|x| x.0 > 0.6 * top).map(|x| x.0).collect();
+        let shadow: Vec<_> = lit.iter().filter(|x| x.0 < 0.35 * top).collect();
+        eprintln!(
+            "{name}{tag}: shade gets {:.1} % of the sunlit light ({:.0} % of the pixels), shown at {:.3}, blue/red {:.2}; sunlit shown at {:.3}; clipped {:.2} %; glowing {} px shown at {:.3}, saturation {:.2}",
+            100.0 * mean(&shadow.iter().map(|s| s.0).collect::<Vec<_>>()) / mean(&sun).max(1e-6),
+            100.0 * shadow.len() as f32 / lit.len().max(1) as f32,
+            mean(&shadow.iter().map(|s| s.1).collect::<Vec<_>>()),
+            mean(&shadow.iter().map(|s| s.2).collect::<Vec<_>>()),
+            mean(&lit.iter().filter(|x| x.0 > 0.6 * top).map(|x| x.1).collect::<Vec<_>>()),
+            100.0 * clipped as f32 / n as f32,
+            glows.len(),
+            mean(&glows.iter().map(|g| g.0).collect::<Vec<_>>()),
+            mean(&glows.iter().map(|g| g.1).collect::<Vec<_>>()),
+        );
+    }
 }

@@ -80,7 +80,7 @@ impl Copier {
     fn make(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("massif plain image"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(massif_core::shader_texts::made("massif plain image", SHADER))),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("massif plain image"),
@@ -127,6 +127,32 @@ impl Copier {
         });
         Self { layout, pipeline }
     }
+}
+
+/// Clear colour images just made, all of each, before anything is drawn in
+/// them or reads them: a view shown before its first frame is drawn shows
+/// transparent black. wgpu would clear them when first used, but on
+/// Direct3D 12 a fresh image sits in memory no one cleared, and some
+/// drivers (Intel's) are said to show it as it was: cleared here at once,
+/// on the card, whatever comes after.
+pub fn clear_new(device: &wgpu::Device, queue: &wgpu::Queue, views: &[&wgpu::TextureView]) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("massif new image") });
+    for view in views {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("massif new image"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    queue.submit([encoder.finish()]);
 }
 
 /// The image egui shows of an sRGB texture.

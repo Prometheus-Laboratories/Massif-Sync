@@ -40,6 +40,10 @@ pub struct SelectBy {
     pub slope: f32,
     /// Steeper than `slope` (else gentler).
     pub steeper: bool,
+    /// Blocks around a column its slope is measured over (see
+    /// [`Filter::slope_reach`]).
+    #[serde(default)]
+    pub slope_reach: i32,
 }
 
 impl Default for SelectBy {
@@ -50,11 +54,20 @@ impl Default for SelectBy {
             to: 90,
             slope: 30.0,
             steeper: true,
+            slope_reach: 1,
         }
     }
 }
 
 impl SelectBy {
+    /// Settings saved before the slope had a reach: those in use on slopes
+    /// select what they did.
+    pub fn settle(&mut self) {
+        if self.slope_reach <= 0 {
+            self.slope_reach = if self.what == ByWhat::Slope { massif_core::filter::SLOPE_REACH } else { 1 };
+        }
+    }
+
     /// The brush filter that picks the columns.
     pub fn filter(&self, terrain: u16) -> Filter {
         let mut f = Filter::default();
@@ -66,6 +79,7 @@ impl SelectBy {
             }
             ByWhat::Slope => {
                 f.slope = self.slope;
+                f.slope_reach = self.slope_reach;
                 f.slope_above = self.steeper;
                 f.slope_below = !self.steeper;
             }
@@ -110,6 +124,14 @@ pub fn invert(doc: &mut Document) -> bool {
 /// Select nothing: the tools act everywhere again.
 pub fn deselect(doc: &mut Document) -> bool {
     doc.select(tr!("Deselect"), None)
+}
+
+/// How many columns of the map are selected, those of a feathered edge by
+/// their weight: a shape drawn past the map's edge covers void there, which
+/// is none.
+pub fn selected_area(doc: &Document) -> f64 {
+    let dim = doc.dimension();
+    doc.selection().map_or(0.0, |s| s.area_of(|t| dim.levels.iter().any(|l| l.contains(t))))
 }
 
 /// `shape` worked into the selection there is, as `op` says.
@@ -253,7 +275,7 @@ impl SelectView {
         };
         apply(doc, label, shape, drag.op);
         Some(match doc.selection() {
-            Some(s) => tr!("{thousands} blocks selected", thousands = thousands(s.area().round() as u64)),
+            Some(_) => tr!("{thousands} blocks selected", thousands = thousands(selected_area(doc).round() as u64)),
             None => tr!("Nothing selected").into(),
         })
     }
@@ -334,7 +356,6 @@ impl SelectView {
     }
 }
 
-/// One dab of the selection brush, added to what it painted.
 /// What the selection brush painted, kept to where `filter` lets the
 /// brushes act and weighed as it weighs the columns (Only on dry land, a
 /// terrain, heights…): the selection a graph's area or a tool then keeps
@@ -350,6 +371,7 @@ fn filtered(painted: Selection, dim: &massif_core::Dimension, filter: &Filter) -
     painted.combine(&keep, Combine::Intersect)
 }
 
+/// One dab of the selection brush, added to what it painted.
 fn dab(drag: &mut Drag, brush: &Brush, at: (f32, f32)) {
     let rect = BlockRect::around(at.0, at.1, brush.reach());
     let w = brush.weigher();
@@ -488,8 +510,8 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: 
 
     section(ui, Icon::SquareDashed, tr!("Selection"));
     match doc.selection() {
-        Some(s) => {
-            let area = s.area();
+        Some(_) => {
+            let area = selected_area(doc);
             hint(ui, &tr!("{thousands} blocks selected. The tools act only inside, fading along a feathered edge.", thousands = thousands(area.round() as u64)));
         }
         None => hint(ui, tr!("Nothing selected: the tools act on the whole map.")),
@@ -506,6 +528,10 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: 
     }
     if any && crate::widgets::button(ui, theme::with_icon(Icon::Box, tr!("Export as Schematic…"))).on_hover_text(tr!("The selected part of the map as a WorldEdit or Litematica schematic, with the materials it holds")).clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(EXPORT_SCHEMATIC), true));
+    }
+
+    if !doc.dimension().voxels.is_empty() {
+        sculpted_blocks(ui, tools, doc);
     }
 
     section(ui, Icon::ScanLine, tr!("Select by"));
@@ -543,6 +569,10 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: 
             row(ui, tr!("Than"), |ui| {
                 ui.add(Field::new(&mut by.slope, 0.0..=89.0).suffix("°").max_decimals(0).width(120.0));
             });
+            row(ui, tr!("Slope detail"), |ui| {
+                let unit = if by.slope_reach == 1 { tr!(" block") } else { tr!(" blocks") };
+                ui.add(Field::new(&mut by.slope_reach, 1..=massif_core::filter::MAX_SLOPE_REACH).suffix(unit).width(120.0)).on_hover_text(crate::panels::slope_detail_help());
+            });
         }
     });
     if by.what == ByWhat::Terrain {
@@ -561,10 +591,10 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: 
     let near = tools.select_near.clone().filter(|k| k.is_active());
     ui.add_space(4.0);
     let grow = ui
-        .add_enabled(near.is_some(), egui::Button::new(theme::with_icon(Icon::Plus, tr!("Grow around"))))
+        .add_enabled(near.is_some(), egui::Button::new(theme::with_icon(Icon::Plus, tr!("Grow around"))).truncate())
         .on_hover_text(tr!("Add the columns within the distance of these to the selection"));
     let exclude = ui
-        .add_enabled(near.is_some() && any, egui::Button::new(theme::with_icon(Icon::Minus, tr!("Exclude around"))))
+        .add_enabled(near.is_some() && any, egui::Button::new(theme::with_icon(Icon::Minus, tr!("Exclude around"))).truncate())
         .on_hover_text(tr!("Take the columns within the distance of these out of the selection"));
     if let Some(keep) = &near {
         if grow.clicked() {
@@ -575,6 +605,50 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: 
             apply(doc, tr!("Exclude around blocks"), shape, Combine::Subtract);
         }
     }
+}
+
+/// Taking away what was sculpted in 3D, or came with a Minecraft world, in
+/// the selection.
+fn sculpted_blocks(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document) {
+    use crate::panels::{hint, section};
+    use massif_core::voxel::SculptedPart;
+    section(ui, Icon::Boxes, tr!("Sculpted blocks"));
+    let parts = [SculptedPart::AboveGround, SculptedPart::All];
+    if let Some(k) = crate::widgets::button_group(ui, "sculpted part", &[tr!("Above the ground"), tr!("All")], &parts.map(|p| tools.sculpted_part == p)) {
+        tools.sculpted_part = parts[k];
+    }
+    hint(
+        ui,
+        match tools.sculpted_part {
+            SculptedPart::AboveGround => tr!("The buildings, overhangs and bumps built in 3D or read from a Minecraft world go; the caves and pits stay."),
+            SculptedPart::All => tr!("The caves and pits are filled again too: the land is left as the map's heights make it."),
+        },
+    );
+    ui.add_space(4.0);
+    let label = if doc.selection().is_some() { tr!("Remove in the selection") } else { tr!("Remove on the whole map") };
+    if crate::widgets::button(ui, theme::with_icon(Icon::Eraser, label)).clicked() {
+        let n = remove_sculpted(doc, tools.sculpted_part);
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(SCULPTED_REMOVED), (n, doc.revision)));
+    }
+    let done: Option<(usize, u64)> = ui.ctx().data(|d| d.get_temp(egui::Id::unique(SCULPTED_REMOVED)));
+    if let Some((0, revision)) = done
+        && revision == doc.revision
+    {
+        hint(ui, tr!("Nothing sculpted to remove there."));
+    }
+}
+
+/// Where the last Remove sculpted blocks says what it changed.
+const SCULPTED_REMOVED: &str = "sculpted blocks removed";
+
+/// Take what was sculpted in the selection away, as one step to undo.
+/// Returns how many chunks changed.
+fn remove_sculpted(doc: &mut Document, part: massif_core::voxel::SculptedPart) -> usize {
+    let dim = doc.dim;
+    doc.history.begin(tr!("Remove sculpted blocks"), dim);
+    let n = massif_core::voxel::remove_sculpted(&mut doc.history.edit(&mut doc.world, 0), part);
+    doc.commit();
+    n
 }
 
 #[cfg(test)]

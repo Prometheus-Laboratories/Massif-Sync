@@ -167,7 +167,7 @@ pub const SELECT_GROUP: &str = tn!("Select");
 pub const WATER_GROUP: &str = tn!("Water");
 
 impl Tool {
-    pub const GROUPS: [(&'static str, Icon, &'static [Tool]); 9] = [
+    pub const GROUPS: [(&'static str, Icon, &'static [Tool]); 8] = [
         (
             SCULPT_GROUP,
             Icon::Mountain,
@@ -183,7 +183,6 @@ impl Tool {
         (WATER_GROUP, Icon::Droplet, &[Tool::Water, Tool::Flood, Tool::River, Tool::Stream]),
         (tn!("Underground"), Icon::Pickaxe, &[Tool::Layer, Tool::Caves, Tool::CaveBiome]),
         (tn!("Levels"), Icon::Layers, &[Tool::StampSlab, Tool::EraseSlab]),
-        (tn!("Villages"), Icon::Castle, &[Tool::VillagePlan, Tool::BuildingPlace]),
         (tn!("Navigate"), Icon::Compass, &[Tool::Pan, Tool::Selection, Tool::Eyedropper, Tool::Measure, Tool::TravelRange, Tool::Spawn]),
     ];
 
@@ -198,7 +197,7 @@ impl Tool {
             Tool::Flatten => tr!("Flatten"),
             Tool::SetHeight => tr!("Set height"),
             Tool::Roughen => tr!("Roughen"),
-            Tool::Road => tr!("Road"),
+            Tool::Road => tr!("Path"),
             Tool::PaintTerrain => tr!("Paint terrain"),
             Tool::Gradient => tr!("Gradient brush"),
             Tool::PaintBiome => tr!("Paint biome"),
@@ -213,7 +212,7 @@ impl Tool {
             Tool::Layer => tr!("Layer"),
             Tool::Combined => tr!("Combined layer"),
             Tool::Structure => tr!("Structures"),
-            Tool::Building => tr!("Pack building"),
+            Tool::Building => tr!("Building"),
             Tool::VillagePlan => tr!("Village"),
             Tool::BuildingPlace => tr!("Building"),
             Tool::Selection => tr!("Selection"),
@@ -325,7 +324,7 @@ impl Tool {
             Tool::Flatten => tr!("Flatten to the height where the stroke starts."),
             Tool::SetHeight => tr!("Set the ground to the target height."),
             Tool::Roughen => tr!("Roughen the ground. Right button: smoother."),
-            Tool::Road => tr!("Click points: a road runs through them. Enter builds it."),
+            Tool::Road => tr!("Click points: a path runs through them. Enter builds it."),
             Tool::PaintTerrain => {
                 tr!("Paint a terrain, or several mixed by a noise. Right button: back to the map's own terrain, or to the one the height calls for (below).")
             }
@@ -341,8 +340,8 @@ impl Tool {
             Tool::CaveBiome => tr!("Paint a biome at some heights only: between two heights, or above the ground, following it (a forest in the tree tops over a desert). Right button: rub it out."),
             Tool::Layer => tr!("Edit the map layer by layer: the map shows the blocks cut at a height (PageUp, PageDown), and the brush digs, fills with a block, pours water or lava, or paints a cave biome on that layer, or on the layers around it. Right button: fill back with the column's rock."),
             Tool::Combined => tr!("Paint several layers at once: a terrain, a biome, a ground cover, trees, pockets, each over its share. Right button: rub out what it paints."),
-            Tool::Structure => tr!("Villages, the game's structures and schematics: pick one in Tool Settings, click on the map to place it or drag a rectangle for a village. Click one placed to select it: drag it to move it, its corners to resize it. Right button: take it away."),
-            Tool::Building => tr!("One building of a village placed from a pack: click it to select it, drag it to move it (a path leads to its door), R turns it, Delete takes it away; Tool Settings swaps it for another of the pack or draws it again. Kept when the village is built again."),
+            Tool::Structure => tr!("The game's structures, its villages among them, and your schematics: pick one and click on the map or in a 3D view to place it, in the blocks shown. R turns it. Right button: take it away. Custom villages are laid out in the Villages panel."),
+            Tool::Building => tr!("Selection for buildings alone: a click picks a house or a building of a village, drag it to move it; R turns it, Delete takes it away; Tool Settings swaps it for another, draws it as it was, rerolls, locks it or opens it in the Building Designer."),
             Tool::Village => tr!("Click in the selection: fill it with a village of a theme — the game's own, or a builder's pack. Its size follows the selection's."),
             Tool::AutoBiome => {
                 tr!("Sets the biome the land calls for: beach, forest, peaks…")
@@ -378,9 +377,9 @@ impl Tool {
             Tool::Measure => tr!("Measure distances, heights and slopes along a line, or the area, volume and cover of a part of the map."),
             Tool::Spawn => tr!("Click where players appear in the world: the spawn point goes there, on the ground. Drag it to move it."),
             Tool::Pan => tr!("Move the map (also: middle button, Space)."),
-            Tool::VillagePlan => tr!("Draw a village on the map, then its districts; its buildings and districts are listed in Tool Settings. A preview: the buildings' blocks are placeholders."),
+            Tool::VillagePlan => tr!("Draw a village's outline on the map, then lay it out by the steps of its pack (roads, zones, walls, a square), checked as you draw, and build it."),
             Tool::BuildingPlace => tr!("Place a building with a click (R turns it), of a type or a random type of a list, or draw a wall along a line."),
-            Tool::Selection => tr!("Select buildings, walls and villages: one, Shift for more, a box. Move, turn and spread them with the box; copy, paste, delete."),
+            Tool::Selection => tr!("Click something on the map to move, turn, copy or delete it: a house, a road, a structure."),
         }
     }
 
@@ -508,6 +507,21 @@ pub struct SavedZones {
 }
 
 impl ToolState {
+    /// The map as the views show it, with the path or the building in hand
+    /// in it; none when it is the map itself.
+    pub fn shown_world(&self, doc: &Document) -> Option<&massif_core::World> {
+        self.path_preview.world(doc).or_else(|| self.structure_ghost.world(doc))
+    }
+
+    /// Put it in the place of the map while a view reads it, or back.
+    pub fn swap_shown(&mut self, doc: &mut Document) {
+        if self.path_preview.world(doc).is_some() {
+            self.path_preview.swap(doc);
+        } else {
+            self.structure_ghost.swap(doc);
+        }
+    }
+
     /// Note a terrain picked, first among the recent ones.
     pub fn picked_terrain(&mut self, name: &str) {
         self.recent_terrains.retain(|n| !n.eq_ignore_ascii_case(name));
@@ -578,6 +592,11 @@ impl WaterHeight {
 pub struct ToolState {
     pub tool: Tool,
     pub brush: Brush,
+    /// In 3D Sculpt, the cursor is on matter the map's brushes do not
+    /// shape (see [`covered_aim`]): under an overhang, on an arch, a slab
+    /// or a shape sculpted in 3D. Set by the view as the cursor moves.
+    #[serde(skip)]
+    pub aim_covered: bool,
     /// Where the brush comes from: its image is found again from this.
     pub brush_source: BrushSource,
     /// Where on the map brushes act (WorldPainter's brush options).
@@ -736,12 +755,23 @@ pub struct ToolState {
     #[serde(skip)]
     pub river_note: Option<String>,
     /// How roads are built, and the road being laid out.
-    pub road: crate::road_draft::RoadSettings,
+    pub road: crate::path_draft::RoadSettings,
     #[serde(skip)]
-    pub road_draft: Option<crate::road_draft::RoadDraft>,
+    pub road_draft: Option<crate::path_draft::RoadDraft>,
     /// What the last road built.
     #[serde(skip)]
     pub road_note: Option<String>,
+    /// The path being laid out, as it will be built.
+    #[serde(skip)]
+    pub path_preview: crate::path_preview::Preview,
+    /// What the Structures tool is about to do, as it will be.
+    #[serde(skip)]
+    pub structure_ghost: crate::structure_ghost::StructureGhost,
+    /// The user's own styles of path, those kept from map to map, and what
+    /// is being done to the one in hand.
+    pub path_library: Vec<massif_core::path::Style>,
+    #[serde(skip)]
+    pub path_work: crate::path_styles::Work,
     /// What the last import of objects read.
     #[serde(skip)]
     pub objects_note: Option<String>,
@@ -754,6 +784,9 @@ pub struct ToolState {
     /// How hard the brush presses drawn over the map, under the pointer (its
     /// lines show either way).
     pub show_strength: bool,
+    /// What the brush's options let through shaded over the map (see
+    /// `filter_preview`).
+    pub show_filter: bool,
     /// The Pencil, as WorldPainter's: the brushes draw a hard line at full
     /// strength, block after block, unbroken however fast the mouse goes.
     pub pencil: bool,
@@ -824,6 +857,8 @@ pub struct ToolState {
     pub travel: crate::travel::Travel,
     /// "Select by": what, and its limits.
     pub select_by: crate::select::SelectBy,
+    /// What "Remove sculpted blocks" takes away.
+    pub sculpted_part: massif_core::voxel::SculptedPart,
     /// "Around blocks": what the selection grows around or leaves out.
     pub select_near: Option<massif_core::keep_away::KeepAway>,
     /// The Structure tool: what it places and how.
@@ -1481,6 +1516,7 @@ impl Default for ToolState {
         Self {
             tool: Tool::Raise,
             brush: Brush::default(),
+            aim_covered: false,
             brush_source: BrushSource::default(),
             filter: massif_core::filter::Filter::default(),
             raise_speed: 24.0,
@@ -1553,10 +1589,15 @@ impl Default for ToolState {
             road: Default::default(),
             road_draft: None,
             road_note: None,
+            path_preview: Default::default(),
+            structure_ghost: Default::default(),
+            path_library: Vec::new(),
+            path_work: Default::default(),
             objects_note: None,
             pattern: PatternSettings::default(),
             gradient: Default::default(),
             show_strength: true,
+            show_filter: false,
             pencil: false,
             pencil_width: 1,
             filter_sort: FilterSort::Used,
@@ -1581,6 +1622,7 @@ impl Default for ToolState {
             measure: Default::default(),
             travel: Default::default(),
             select_by: Default::default(),
+            sculpted_part: Default::default(),
             select_near: None,
             structure: Default::default(),
             village: Default::default(),
@@ -1599,11 +1641,25 @@ impl Default for ToolState {
 
 impl ToolState {
     pub fn select(&mut self, tool: Tool) {
-        // The village brush is the Structures tool's now, with a village.
+        // The village brush is the Structures tool's now, with a village;
+        // the Village tool, the Structures tool laying a pack's village out;
+        // the Building tools, the Selection tool.
         let tool = if tool == Tool::Village {
             self.structure.village = true;
             Tool::Structure
+        } else if tool == Tool::VillagePlan {
+            self.structure.village = false;
+            self.settle.laying = true;
+            Tool::Structure
+        } else if tool == Tool::BuildingPlace {
+            Tool::Selection
         } else {
+            // Picked as such, it opens on its lists: the Village Packs
+            // and the structures.
+            if tool == Tool::Structure {
+                self.structure.village = false;
+                self.settle.laying = false;
+            }
             tool
         };
         if tool == Tool::Eyedropper && self.tool != Tool::Eyedropper {
@@ -1624,9 +1680,15 @@ impl ToolState {
     /// panel, so that one is let go; and the 3D tools that panel does not
     /// show are its Raise / Lower (which sculpts in 3D) and Smooth.
     pub fn settle(&mut self) {
+        self.filter.settle();
+        self.select_by.settle();
         self.tool = match self.tool {
             Tool::Build | Tool::Dig => Tool::Raise,
             Tool::Smooth3d => Tool::Smooth,
+            // The Village tool is gone: villages are laid out with the
+            // Structures tool, and selected with Selection (or Building).
+            Tool::VillagePlan => Tool::Structure,
+            Tool::BuildingPlace => Tool::Selection,
             tool => tool,
         };
         if self.previous.is_sculpt() {
@@ -1663,6 +1725,22 @@ impl ToolState {
         }
     }
 
+    /// What the tool does in 3D Sculpt where the cursor is ([`Tool::in_3d`]):
+    /// Raise / Lower wider than the 3D reach ([`MAX_SCULPT_RADIUS`]) raises
+    /// the columns of open land as on the map, at the brush's full size;
+    /// Smooth on covered matter (under an overhang, on an arch or a shape
+    /// sculpted in 3D) smooths that matter in 3D where it is aimed, which
+    /// the map's Smooth, working on the columns' ground, cannot reach.
+    ///
+    /// [`MAX_SCULPT_RADIUS`]: massif_core::voxel::MAX_SCULPT_RADIUS
+    pub fn in_3d_here(&self) -> Use3d {
+        match self.tool.in_3d() {
+            Use3d::Sculpt if self.tool == Tool::Raise && !self.aim_covered && self.brush.radius > massif_core::voxel::MAX_SCULPT_RADIUS => Use3d::Brush,
+            Use3d::Brush if self.tool == Tool::Smooth && self.aim_covered => Use3d::Smooth,
+            use3d => use3d,
+        }
+    }
+
     /// The brush as the 3D Sculpt editor shows it: the sculpting brush for
     /// the tools that shape matter in 3D, the map's for the others. Paint
     /// takes whole columns and the matter sculpted in them, which costs
@@ -1670,7 +1748,7 @@ impl ToolState {
     /// radius), so it goes as wide as there; shaping grows with the cube
     /// of the brush.
     pub fn brush_3d(&self) -> Brush {
-        match self.tool.in_3d() {
+        match self.in_3d_here() {
             Use3d::Sculpt | Use3d::Smooth => self.sculpt_brush(),
             _ => Brush {
                 filter: None,
@@ -2484,6 +2562,43 @@ pub fn sculpt_strength(brush: &Brush, dt: f32) -> f32 {
     (brush.strength * dt * 6.0).clamp(0.0, 1.0)
 }
 
+/// Whether `hit` is on matter the map's brushes do not shape, which the 3D
+/// tools then shape where it is aimed (see [`ToolState::in_3d_here`]):
+/// under an overhang or a mountain (the floor of a sea cave, an arch's
+/// underside, a wall with matter over the air before it), or on matter
+/// over the surface of `level` (an arch's top, a slab, a shape sculpted in
+/// 3D). The open land the map's brushes shape, a cliff of it too, is not.
+pub fn covered_aim(dim: &massif_core::Dimension, hit: &massif_core::voxel::Hit, level: usize) -> bool {
+    let ((bx, by, bz), (nx, ny, nz)) = (hit.block, hit.normal);
+    let column = |x: i32, z: i32, spans: &mut Vec<massif_core::compose::Span>| -> Option<massif_core::TileStack<'_>> {
+        let stack = massif_core::TileStack::from_above(dim, TilePos::containing(x, z), false)?;
+        stack.spans(massif_core::coords::local_index(x, z), spans);
+        Some(stack)
+    };
+    let mut spans = Vec::new();
+    if column(bx, bz, &mut spans).is_none() {
+        return false;
+    }
+    let Some(top) = spans.last().copied() else { return false };
+    // Under the topmost matter of its column, or facing down.
+    if by < top.y0 || ny < 0 {
+        return true;
+    }
+    // A wall with matter over the air before it.
+    if (nx, nz) != (0, 0) {
+        let mut before = Vec::new();
+        if column(bx + nx, bz + nz, &mut before).is_some() && before.iter().any(|s| s.y0 > by) {
+            return true;
+        }
+    }
+    // The top of the column is that of the level the map's brushes shape.
+    let cell = massif_core::coords::local_index(bx, bz);
+    let tile = TilePos::containing(bx, bz);
+    let levels = &dim.levels;
+    let surface = levels.get(level).and_then(|l| l.view(tile)).filter(|t| t.bottom.as_ref().is_none_or(|b| t.top.get(cell) > b.get(cell))).or_else(|| dim.ground().view(tile));
+    surface.is_some_and(|t| massif_core::compose::block_top(t.top.get(cell)) != top.y1)
+}
+
 /// Elevation of the topmost surface of column `(x, z)`, as composed.
 fn surface_at(dim: &massif_core::Dimension, x: f32, z: f32) -> Option<f32> {
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
@@ -2538,7 +2653,7 @@ pub fn begin_sculpt(doc: &mut Document, tools: &mut ToolState, inverse: bool, at
     let tool = tools.tool;
     let salt = doc.revision.wrapping_mul(0x9e37_79b9) ^ 0x3d5c_ab71;
     let (x, z) = (at.center[0], at.center[2]);
-    let what = match tool.in_3d() {
+    let what = match tools.in_3d_here() {
         Use3d::MapOnly => return (None, None),
         Use3d::Click if tool == Tool::Flood => {
             let (hold, note) = press_water(doc, tools, x.floor() as i32, z.floor() as i32, inverse, false);
@@ -4909,7 +5024,10 @@ mod tests {
         let (s, _) = begin_stroke(&mut map, &tools, at, false, false);
         let mut s = s.unwrap();
         continue_stroke(&mut map, &tools, &mut s, at, 1.0 / 60.0);
+        // (Each dab at once, however slow the machine: one that takes long
+        // is held back and laid with the next, for the time of both.)
         for _ in 0..10 {
+            s.cost = 0.0;
             continue_stroke(&mut map, &tools, &mut s, at, 0.05);
         }
         end_stroke(&mut map, s);
@@ -4919,6 +5037,9 @@ mod tests {
         let (s, _) = begin_sculpt(&mut view, &mut tools, false, &frame);
         let mut s = s.unwrap();
         for _ in 0..10 {
+            if let Stroke3d::Map(map) = &mut s.what {
+                map.cost = 0.0;
+            }
             sculpt_dab(&mut view, &tools, &mut s, &frame, 0.05);
         }
         end_sculpt(&mut view, &tools, s);
@@ -5026,6 +5147,72 @@ mod tests {
         tools.select(Tool::SelectRect);
         assert!(begin_sculpt(&mut d, &mut tools, false, &frame).0.is_none());
         assert!(d.history.undo_label().is_none());
+    }
+
+    /// Under an overhang the 3D tools shape what the cursor is aimed at:
+    /// the floor of a cave under a slab, its underside and its top are
+    /// covered, and Smooth smooths them in 3D rather than the column's
+    /// ground (Deveris could not sculpt under a mountain); open land is
+    /// not. Raise / Lower wider than 3D's reach raises open land as on the
+    /// map, at the brush's whole size (a brush of 969 blocks stayed at 64).
+    #[test]
+    fn under_an_overhang_the_tools_shape_what_is_aimed_at() {
+        use massif_core::level::LevelKind;
+        use massif_core::voxel::{Frame, Hit, SculptMode};
+        let mut d = doc();
+        let g = height(&d, 20, 20).round() as i32;
+        let slab = {
+            let dim = &mut d.world.dims[0];
+            let slab = dim.add_level("Arch", LevelKind::Solid);
+            let t = dim.levels[slab].tile_mut_or_insert(TilePos::new(0, 0), massif_core::tile::Tile::empty_slab);
+            for z in 40..60 {
+                for x in 40..60 {
+                    let c = massif_core::coords::local_index(x, z);
+                    t.top.set(c, (g + 8) as f32);
+                    t.bottom.as_mut().unwrap().set(c, (g + 4) as f32);
+                }
+            }
+            slab
+        };
+        let hit = |block: (i32, i32, i32), normal: (i32, i32, i32)| Hit { block, normal, point: [block.0 as f64 + 0.5, block.1 as f64 + 1.0, block.2 as f64 + 0.5], distance: 10.0 };
+        let dim = d.dimension();
+        assert!(!covered_aim(dim, &hit((20, g - 1, 20), (0, 1, 0)), 0), "open land");
+        assert!(!covered_aim(dim, &hit((20, g - 1, 20), (1, 0, 0)), 0), "the side of open land");
+        assert!(covered_aim(dim, &hit((50, g - 1, 50), (0, 1, 0)), 0), "the floor under the slab");
+        assert!(covered_aim(dim, &hit((50, g + 4, 50), (0, -1, 0)), 0), "the slab's underside");
+        assert!(covered_aim(dim, &hit((50, g + 7, 50), (0, 1, 0)), 0), "the slab's top, the ground's brushes chosen");
+        assert!(!covered_aim(dim, &hit((50, g + 7, 50), (0, 1, 0)), slab), "the slab's top, its own level chosen");
+        // Smooth, aimed under the slab: in 3D; on open land: the columns.
+        let mut tools = ToolState::default();
+        tools.select(Tool::Smooth);
+        tools.brush.radius = 6.0;
+        let under = Frame { center: [50.5, g as f32, 50.5], normal: [0.0, 1.0, 0.0] };
+        tools.aim_covered = true;
+        let (s, _) = begin_sculpt(&mut d, &mut tools, false, &under);
+        assert!(matches!(s.as_ref().map(|s| &s.what), Some(Stroke3d::Sculpt(SculptMode::Smooth, _))), "Smooth in 3D under the slab");
+        end_sculpt(&mut d, &tools, s.unwrap());
+        tools.aim_covered = false;
+        let (s, _) = begin_sculpt(&mut d, &mut tools, false, &under);
+        assert!(matches!(s.as_ref().map(|s| &s.what), Some(Stroke3d::Map(_))), "Smooth on the columns on open land");
+        end_sculpt(&mut d, &tools, s.unwrap());
+        // Raise / Lower of 100 blocks on open land: the map's, 100 wide.
+        let mut d = doc();
+        tools.select(Tool::Raise);
+        tools.brush.radius = 100.0;
+        tools.brush.strength = 1.0;
+        let at = Frame { center: [0.5, g as f32, 0.5], normal: [0.0, 1.0, 0.0] };
+        let (s, _) = begin_sculpt(&mut d, &mut tools, false, &at);
+        let mut s = s.expect("a stroke");
+        assert!(matches!(s.what, Stroke3d::Map(_)));
+        for _ in 0..10 {
+            sculpt_dab(&mut d, &tools, &mut s, &at, 0.05);
+        }
+        end_sculpt(&mut d, &tools, s);
+        assert!(height(&d, 80, 0) > g as f32, "raised 80 blocks away: {}", height(&d, 80, 0));
+        assert!(d.dimension().voxels.is_empty(), "as on the map, no matter sculpted");
+        // Under cover, it sculpts in 3D, 64 blocks around at most.
+        tools.aim_covered = true;
+        assert_eq!((tools.in_3d_here(), tools.brush_3d().radius), (Use3d::Sculpt, massif_core::voxel::MAX_SCULPT_RADIUS));
     }
 
     /// A map with bumps, the same each time, for the brushes that smooth

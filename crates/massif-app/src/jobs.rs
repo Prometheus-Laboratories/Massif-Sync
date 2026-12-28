@@ -27,6 +27,13 @@ pub enum Outcome {
         path: PathBuf,
         revision: u64,
         bytes: u64,
+        /// What the file holds, for the next save over it.
+        held: Option<massif_format::Held>,
+    },
+    /// A tree sheet drawn and written, its size in pixels.
+    TreeSheet {
+        path: PathBuf,
+        size: [u32; 2],
     },
     Exported {
         dir: PathBuf,
@@ -174,17 +181,13 @@ pub enum Outcome {
         tiles: usize,
         bytes: u64,
     },
-    /// One of the game's structures assembled on a copy of the map, to
-    /// place in one undoable step, where it was clicked (in the place of
-    /// structure `replace`, drawn again).
-    Structure {
-        built: Box<massif_structures::vanilla::Built>,
-        at: (i32, i32),
-        replace: Option<u32>,
+    /// What the Structures tool was asked for, worked out on a copy of the
+    /// map, to write in one undoable step.
+    Hand {
+        laid: Box<massif_structures::hand::Laid>,
+        ask: massif_structures::hand::Ask,
         /// The dimension it was worked out on.
         dim: usize,
-        /// How to make it again.
-        recipe: massif_structures::placed::Recipe,
     },
     /// A village built on a copy of the map, to place in one undoable
     /// step, in place of `replace` if given.
@@ -193,6 +196,13 @@ pub enum Outcome {
         dim: usize,
         replace: Option<u32>,
         recipe: massif_structures::placed::Recipe,
+        /// The village of the Village tool that owns it, if any.
+        village: Option<u32>,
+        /// Its districts of a pack of their own: each district, what was
+        /// built in it, its recipe and what it replaces.
+        parts: Vec<(u32, massif_structures::vanilla::Built, massif_structures::placed::Recipe, Option<u32>)>,
+        /// Structures to take away.
+        remove: Vec<u32>,
     },
     /// The land the game received is all in: Massif sees its request.
     Received,
@@ -213,6 +223,7 @@ pub enum JobKind {
     Structure,
     /// The land the linked game receives from its server, followed.
     Receive,
+    TreeSheet,
 }
 
 impl JobKind {
@@ -293,6 +304,16 @@ pub struct Job {
     rx: Receiver<Outcome>,
 }
 
+/// The threads a save works on, two cores short of the computer's: not the
+/// pool the interface's brushes wait for, nor the one scenes are built in.
+fn save_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 16);
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("massif save {i}")).build().expect("the save's threads")
+    })
+}
+
 impl Job {
     fn spawn(kind: JobKind, label: String, progress: Option<Arc<dyn JobProgress>>, ctx: &egui::Context, work: impl FnOnce() -> Outcome + Send + 'static) -> Job {
         let (tx, rx) = channel();
@@ -343,6 +364,24 @@ impl Job {
         if let Some(p) = &self.progress {
             p.cancel();
         }
+    }
+
+    /// Draw the tree sheet of `packs` and write it to `path`.
+    pub fn tree_sheet(ctx: &egui::Context, path: PathBuf, packs: Vec<crate::tree_sheet::Pack>, options: crate::tree_sheet::Options, catalogue: Option<Arc<massif_assets::Catalogue>>) -> Job {
+        let progress = Arc::new(massif_core::auto::Steps::default());
+        let p = progress.clone();
+        Job::spawn(JobKind::TreeSheet, tr!("Tree sheet").to_owned(), Some(progress as Arc<dyn JobProgress>), ctx, move || {
+            let Some(img) = crate::tree_sheet::render(&packs, catalogue.as_deref(), options, &p) else { return Outcome::Cancelled };
+            let mut png = Vec::new();
+            let written = img
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .map_err(|e| e.to_string())
+                .and_then(|()| massif_core::atomic::write(&path, &png, true).map_err(|e| massif_core::atomic::describe(&e, &path)));
+            match written {
+                Ok(()) => Outcome::TreeSheet { size: [img.width(), img.height()], path },
+                Err(e) => Outcome::Failed(tr!("The sheet could not be saved: {e}", e)),
+            }
+        })
     }
 
     pub fn generate(ctx: &egui::Context, params: GenParams) -> Job {
@@ -489,16 +528,30 @@ impl Job {
         })
     }
 
-    /// Save a cold snapshot taken at `revision`.
-    pub fn save(ctx: &egui::Context, snapshot: World, path: PathBuf, revision: u64) -> Job {
+    /// Save a copy of the map taken at `revision` (see
+    /// [`massif_core::World::copy_unfrozen`]: its changed tiles are encoded
+    /// here, away from the frames). `own`: the file the map is saved in
+    /// already, which a Save As starts from where the disk can clone it;
+    /// `held`: what it holds, if known. `spare`: a backup of no use any
+    /// more, removed should the disk be full (see [`crate::autosave`]).
+    pub fn save(ctx: &egui::Context, mut copy: World, path: PathBuf, own: Option<PathBuf>, held: Option<Arc<massif_format::Held>>, spare: Option<PathBuf>, revision: u64) -> Job {
         let label = tr!("Saving {file}", file = display_name(&path));
-        Job::spawn(JobKind::Save, label, None, ctx, move || match massif_format::save(&snapshot, &path) {
-            Ok(stats) => Outcome::Saved {
-                path,
-                revision,
-                bytes: stats.file_len,
-            },
-            Err(e) => Outcome::Failed(tr!("Could not save {file}. {why}", file = display_name(&path), why = massif_format::describe(&e, &path))),
+        Job::spawn(JobKind::Save, label, None, ctx, move || {
+            let started = Instant::now();
+            let known: Vec<&massif_format::Held> = held.as_deref().into_iter().collect();
+            let how = massif_format::How { held: &known, like: own.as_deref(), check: own.as_ref() != Some(&path), ..Default::default() };
+            let saved = save_pool().install(|| {
+                let snapshot = copy.snapshot();
+                drop(copy);
+                crate::autosave::with_room(spare.as_deref(), || massif_format::save_how(&snapshot, &path, how)).map(|stats| (stats, massif_format::Held::of(&path, &snapshot)))
+            });
+            match saved {
+                Ok((stats, held)) => {
+                    log::info!("saved {}: {} of {} bytes written in {:.2} s", display_name(&path), stats.written, stats.file_len, started.elapsed().as_secs_f64());
+                    Outcome::Saved { path, revision, bytes: stats.file_len, held }
+                }
+                Err(e) => Outcome::Failed(tr!("Could not save {file}. {why}", file = display_name(&path), why = massif_format::describe(&e, &path))),
+            }
         })
     }
 
@@ -916,7 +969,7 @@ impl Job {
             let region = massif_core::region_map::RegionOf::around(dim, rect, border);
             let mut part = massif_core::region_map::crop(&snapshot, region);
             part.meta.name = format!("{} ({}, {})", snapshot.meta.name, rect.x0, rect.z0);
-            match massif_format::save(&part, &path) {
+            match massif_format::save_part(&part, &path) {
                 Ok(_) => Outcome::RegionMapWritten { path, tiles: region.size(), point },
                 Err(e) => Outcome::Failed(tr!("Could not save {file}. {why}", file = display_name(&path), why = massif_format::describe(&e, &path))),
             }
@@ -979,41 +1032,27 @@ impl Job {
         })
     }
 
-    /// The structure `req` asks for, assembled on dimension `dim` of a
-    /// snapshot of the document from the game's files `lib`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn structure(ctx: &egui::Context, snapshot: World, dim: usize, lib: Arc<massif_structures::Library>, req: massif_structures::vanilla::Request, replace: Option<u32>, old_ground: Vec<(i32, i32, f32)>, recipe: massif_structures::placed::Recipe) -> Job {
-        let label = tr!("Assembling {name}", name = crate::i18n::tr_name(req.kind.name));
-        Job::spawn(JobKind::Structure, label, None, ctx, move || {
-            let map = massif_structures::ground::MapGround::new(&snapshot, dim);
-            // The land the one replaced levelled, as it was before.
-            let ground = massif_structures::vanilla::Adapted { inner: &map, heights: old_ground.iter().map(|&(x, z, h)| ((x, z), h.round() as i32)).collect() };
-            match massif_structures::vanilla::build(&lib, &ground, &req) {
-                Ok(built) => Outcome::Structure { built: Box::new(built), at: (req.at[0], req.at[2]), replace, dim, recipe },
-                Err(e) => Outcome::Failed(tr!("{name} could not be placed: {e}", name = crate::i18n::tr_name(req.kind.name), e)),
-            }
-        })
-    }
-
-    /// A schematic placed by the Structure tool (`recipe`, numbered `id`)
-    /// on dimension `dim` of a snapshot of the document.
-    #[allow(clippy::too_many_arguments)]
-    pub fn schematic(ctx: &egui::Context, snapshot: World, dim: usize, id: u32, replace: Option<u32>, old_ground: Vec<(i32, i32, f32)>, recipe: massif_structures::placed::Recipe) -> Job {
-        let massif_structures::placed::Recipe::Schematic { file, at, turn, seed, flatten } = recipe.clone() else { unreachable!("schematics only") };
-        let file = std::path::PathBuf::from(file);
-        let name = crate::structure_tool::schematic_name(&file);
-        Job::spawn(JobKind::Structure, tr!("Placing {name}", name = name.as_str()), None, ctx, move || {
-            let def = match crate::structure_tool::schematic_def(&file) {
-                Ok(d) => d,
-                Err(e) => return Outcome::Failed(tr!("{name} could not be placed: {e}", name = name.as_str(), e)),
-            };
-            let map = massif_structures::ground::MapGround::new(&snapshot, dim);
-            let ground = massif_structures::vanilla::Adapted { inner: &map, heights: old_ground.iter().map(|&(x, z, h)| ((x, z), h.round() as i32)).collect() };
-            let turn = crate::structure_tool::schematic_turn(turn, seed);
-            match massif_structures::schematic::build(&def, &ground, [at[0], at[2]], turn, flatten, id, seed, 0) {
-                Ok(built) => Outcome::Structure { built: Box::new(built), at: (at[0], at[2]), replace, dim, recipe },
-                Err(e) => Outcome::Failed(tr!("{name} could not be placed: {e}", name = name.as_str(), e)),
-            }
+    /// What the Structures tool asks for, worked out on dimension `dim` of a
+    /// snapshot of the document (`lib`: the game's files, for its own
+    /// structures).
+    pub fn hand(ctx: &egui::Context, snapshot: World, dim: usize, lib: Option<Arc<massif_structures::Library>>, ask: massif_structures::hand::Ask) -> Job {
+        use massif_structures::placed::Recipe;
+        let name = match ask.recipe() {
+            Some(Recipe::Game { kind, .. }) => massif_structures::vanilla::kind(kind).map(|k| crate::i18n::tr_name(k.name).to_owned()),
+            Some(Recipe::Schematic { file, .. }) => Some(crate::structure_tool::schematic_name(std::path::Path::new(file))),
+            _ => None,
+        };
+        let label = match &name {
+            Some(name) if ask.needs_game() => tr!("Assembling {name}", name),
+            Some(name) => tr!("Placing {name}", name),
+            None => tr!("Placing the buildings").to_owned(),
+        };
+        Job::spawn(JobKind::Structure, label, None, ctx, move || match crate::structure_ghost::lay(lib.as_deref(), &snapshot, dim, &ask) {
+            Ok(laid) => Outcome::Hand { laid: Box::new(laid), ask, dim },
+            Err(e) => Outcome::Failed(match name {
+                Some(name) => tr!("{name} could not be placed: {e}", name, e),
+                None => tr!("The buildings could not be placed: {e}", e),
+            }),
         })
     }
 
@@ -1022,19 +1061,32 @@ impl Job {
     /// themes).
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    pub fn village(ctx: &egui::Context, snapshot: World, dim: usize, lib: Option<Arc<massif_structures::Library>>, theme: massif_structures::village::Theme, job: crate::structure_tool::VillageJob, old_ground: Vec<(i32, i32, f32)>, id: u32) -> Job {
+    pub fn village(ctx: &egui::Context, snapshot: World, dim: usize, lib: Option<Arc<massif_structures::Library>>, themes: Vec<massif_structures::village::Theme>, job: crate::structure_tool::VillageJob, old_ground: Vec<(i32, i32, f32)>, id: u32) -> Job {
         Job::spawn(JobKind::Structure, tr!("Building the village").to_owned(), None, ctx, move || {
-            let massif_structures::placed::Recipe::Village { params, seed, .. } = job.recipe.clone() else { return Outcome::Failed("not a village".into()) };
-            let Some(rect) = job.recipe.area() else { return Outcome::Failed("not a village".into()) };
-            let mask = job.mask.clone();
-            let inside = move |x: i32, z: i32| mask.as_ref().is_none_or(|m| m.get(x, z) >= 128);
             let map = massif_structures::ground::MapGround::new(&snapshot, dim);
             let ground = massif_structures::vanilla::Adapted { inner: &map, heights: old_ground.iter().map(|&(x, z, h)| ((x, z), h.round() as i32)).collect() };
-            let req = massif_structures::village::Request { theme: &theme, rect, inside: &inside, seed, params, id };
-            match massif_structures::village::build(lib.as_deref(), &ground, &req) {
-                Ok(built) => Outcome::Village { built: Box::new(built), dim, replace: job.replace, recipe: job.recipe },
-                Err(e) => Outcome::Failed(tr!("The village could not be built: {e}", e)),
+            // The village, then each district of a pack of its own, on the
+            // same land (their masks apart).
+            let one = |theme: &massif_structures::village::Theme, recipe: &massif_structures::placed::Recipe, mask: &Option<Arc<massif_core::selection::Selection>>, id: u32| {
+                let massif_structures::placed::Recipe::Village { params, seed, .. } = recipe.clone() else { return Err("not a village".to_owned()) };
+                let Some(rect) = recipe.area() else { return Err("not a village".to_owned()) };
+                let mask = mask.clone();
+                let inside = move |x: i32, z: i32| mask.as_ref().is_none_or(|m| m.get(x, z) >= 128);
+                let req = massif_structures::village::Request { theme, rect, inside: &inside, seed, params, id };
+                massif_structures::village::build(lib.as_deref(), &ground, &req)
+            };
+            let built = match one(&themes[0], &job.recipe, &job.mask, id) {
+                Ok(b) => b,
+                Err(e) => return Outcome::Failed(tr!("The village could not be built: {e}", e)),
+            };
+            let mut parts = Vec::new();
+            for (k, p) in job.parts.iter().enumerate() {
+                match one(&themes[k + 1], &p.recipe, &p.mask, id + 1 + k as u32) {
+                    Ok(b) => parts.push((p.district, b, p.recipe.clone(), p.replace)),
+                    Err(e) => return Outcome::Failed(tr!("The village could not be built: {e}", e)),
+                }
             }
+            Outcome::Village { built: Box::new(built), dim, replace: job.replace, recipe: job.recipe, village: job.village, parts, remove: job.remove }
         })
     }
 
@@ -1265,11 +1317,16 @@ impl Job {
         let label = tr!("Exporting to {file}", file = display_name(&dir));
         let p = progress.clone();
         Job::spawn(JobKind::Export, label, Some(progress as Arc<dyn JobProgress>), ctx, move || {
+            use massif_anvil::ExportError;
+            let said = |e: &ExportError| match e {
+                ExportError::Io(e) => tr!("Export failed. {why}.", why = massif_core::atomic::cause(e, &dir)),
+                e => tr!("Export failed: {e}", e),
+            };
             match massif_anvil::export(&snapshot, &dir, &options, &p) {
                 Ok(stats) => Outcome::Exported { dir, stats },
-                Err(massif_anvil::ExportError::Cancelled) => Outcome::Cancelled,
-                Err(massif_anvil::ExportError::Io(e)) => Outcome::Failed(tr!("Export failed. {why}.", why = massif_core::atomic::cause(&e, &dir))),
-                Err(e) => Outcome::Failed(tr!("Export failed: {e}", e)),
+                Err(ExportError::Cancelled) => Outcome::Cancelled,
+                Err(ExportError::Kept(e)) => Outcome::Failed(format!("{}. {}", said(&e).trim_end_matches('.'), tr!("The world already there was not changed."))),
+                Err(e) => Outcome::Failed(said(&e)),
             }
         })
     }
@@ -1487,11 +1544,12 @@ mod tests {
         assert_eq!(world.meta.name, "Jobs");
 
         let path = dir.join("jobs.massif");
-        let job = Job::save(&ctx, world.snapshot(), path.clone(), 7);
+        let job = Job::save(&ctx, world.copy_unfrozen(), path.clone(), None, None, None, 7);
         match wait(&job) {
-            Outcome::Saved { path: p, revision, bytes } => {
+            Outcome::Saved { path: p, revision, bytes, held } => {
                 assert_eq!((p, revision), (path.clone(), 7));
                 assert_eq!(bytes, std::fs::metadata(&path).unwrap().len());
+                assert!(held.is_some());
             }
             _ => panic!("save failed"),
         }

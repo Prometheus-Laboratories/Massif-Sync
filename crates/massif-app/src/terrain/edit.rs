@@ -6,7 +6,7 @@
 use super::panel::{TerrainPanel, base_kind};
 use massif_terrain::format::Op;
 use massif_terrain::lower::component;
-use massif_terrain::model::{Component, Frame, Node, NodeUi, Source, is_component_type};
+use massif_terrain::model::{Component, Frame, Graph, Node, NodeUi, Source, is_component_type};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -748,14 +748,75 @@ impl TerrainPanel {
         // A long wire runs through the gaps between layers; the reroute
         // points a wire had are dropped with the places they were for.
         let layout = self.edit_layout();
-        for (key, via) in keys.into_iter().zip(out.routes) {
+        for (key, via) in keys.iter().zip(out.routes) {
+            if via.is_empty() {
+                layout.reroutes.remove(key);
+            } else {
+                layout.reroutes.insert(key.clone(), via.iter().map(|p| [origin[0] + p[0], origin[1] + p[1]]).collect());
+            }
+        }
+        self.straighten(&keys.into_iter().collect());
+        self.end_edit();
+    }
+
+    /// Gives the wires `keys` the fewest reroute points that keep them off
+    /// the nodes ([`super::canvas::fewest_bends`]).
+    fn straighten(&mut self, keys: &BTreeSet<String>) {
+        let routes = super::canvas::fewest_bends(self, keys);
+        let layout = self.edit_layout();
+        for (key, via) in routes {
             if via.is_empty() {
                 layout.reroutes.remove(&key);
             } else {
-                layout.reroutes.insert(key, via.iter().map(|p| [origin[0] + p[0], origin[1] + p[1]]).collect());
+                layout.reroutes.insert(key, via);
             }
         }
-        self.end_edit();
+    }
+
+    /// After a script made this graph of `old`: the graph arranged when most
+    /// of its nodes are new (or one still stands on another), and the wires
+    /// that are new, or whose ends moved, routed again.
+    pub(super) fn settle(&mut self, old: &Graph) {
+        let new = self.graph.nodes.keys().filter(|id| !old.nodes.contains_key(*id)).count();
+        // The routes inside a composite that changed go with it.
+        let same: BTreeSet<&String> = self.graph.components.iter().filter(|(k, c)| old.components.get(*k).is_some_and(|o| o.nodes == c.nodes && o.ui == c.ui)).map(|(k, _)| k).collect();
+        let stays = |to: &str, input: &str| {
+            let (Some(a), Some(b)) = (self.graph.nodes.get(to), old.nodes.get(to)) else { return false };
+            let (Some(src), true) = (a.inputs.get(input), a.inputs.get(input) == b.inputs.get(input)) else { return false };
+            [to, Source::parse(src).node].iter().all(|id| self.graph.ui.get(*id).map(|u| u.pos) == old.ui.get(*id).map(|u| u.pos))
+        };
+        let gone: Vec<String> = self
+            .layout
+            .reroutes
+            .keys()
+            .filter(|k| match k.split_once('/') {
+                Some((kind, _)) if kind.starts_with("project:") => !same.iter().any(|s| base_kind(kind) == s.as_str()),
+                Some(_) => false,
+                None => !k.rsplit_once('.').is_some_and(|(to, input)| stays(to, input)),
+            })
+            .cloned()
+            .collect();
+        let moved: BTreeSet<String> = self.graph.nodes.iter().flat_map(|(to, n)| n.inputs.keys().filter(|i| !stays(to, i)).map(|i| format!("{to}.{i}")).collect::<Vec<_>>()).collect();
+        if !gone.is_empty() {
+            let layout = self.edit_layout();
+            for k in &gone {
+                layout.reroutes.remove(k);
+            }
+        }
+        if 2 * new > self.graph.nodes.len() || (new > 0 && self.overlapping()) {
+            let selected = std::mem::take(&mut self.selected);
+            self.arrange();
+            self.selected = selected;
+            self.frame_all_pending = true;
+        } else if !moved.is_empty() {
+            self.straighten(&moved);
+        }
+    }
+
+    /// Whether a node stands on another.
+    pub(super) fn overlapping(&self) -> bool {
+        let rects: Vec<egui::Rect> = self.graph.nodes.keys().filter(|id| self.hidden_in(id).is_none()).map(|id| egui::Rect::from_min_size(self.pos(id).into(), super::canvas::node_size(self, id))).collect();
+        rects.iter().enumerate().any(|(k, a)| rects[k + 1..].iter().any(|b| a.shrink(0.5).intersects(b.shrink(0.5))))
     }
 }
 
@@ -832,6 +893,74 @@ impl TerrainPanel {
         for (node, port, to, input) in links {
             self.connect(&node, port, &to, &input);
         }
+    }
+
+    /// Whether `from` feeds `to`, through any number of nodes.
+    fn feeds(&self, from: &str, to: &str) -> bool {
+        let mut todo = vec![to.to_owned()];
+        let mut seen = BTreeSet::new();
+        while let Some(at) = todo.pop() {
+            let Some(n) = self.graph.nodes.get(&at) else { continue };
+            for src in n.inputs.values() {
+                let s = Source::parse(src).node.to_owned();
+                if s == from {
+                    return true;
+                }
+                if seen.insert(s.clone()) {
+                    todo.push(s);
+                }
+            }
+        }
+        false
+    }
+
+    /// The wires [`Self::connect_matching`] would lay from `up` to `down`:
+    /// each output of `up` to the input of `down` of the same name (or
+    /// label) and type that has no wire yet, as (port, input).
+    fn matching_wires(&self, up: &str, down: &str) -> Vec<(u8, String)> {
+        let (Some(a), Some(b)) = (self.shape(up), self.shape(down)) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (port, o) in a.outputs.iter().enumerate() {
+            let same = |i: &&super::shape::Port| i.kind == o.kind && (i.name == o.name || i.label.eq_ignore_ascii_case(&o.label));
+            let Some(i) = b.inputs.iter().filter(|i| !i.name.starts_with('@')).find(|i| same(i) && i.name == o.name).or_else(|| b.inputs.iter().filter(|i| !i.name.starts_with('@')).find(same)) else { continue };
+            if self.source_of(down, &i.name).is_none() && !out.iter().any(|(_, n)| n == &i.name) {
+                out.push((port as u8, i.name.clone()));
+            }
+        }
+        out
+    }
+
+    /// Connects two nodes in one go: every output of the one upstream to
+    /// the input of the other of the same name and type, as one undo step.
+    /// Upstream is the one that already feeds the other, else the one whose
+    /// outputs match more of the other's inputs, else the one on the left.
+    /// Inputs already wired keep their wire. Returns the wires laid, or why
+    /// none was.
+    pub fn connect_matching(&mut self, a: &str, b: &str) -> Result<usize, String> {
+        if a == b || !self.graph.nodes.contains_key(a) || !self.graph.nodes.contains_key(b) {
+            return Err(t!("Select two nodes to connect.").to_owned());
+        }
+        let (ab, ba) = (self.matching_wires(a, b), self.matching_wires(b, a));
+        let a_first = if self.feeds(a, b) {
+            true
+        } else if self.feeds(b, a) {
+            false
+        } else if ab.len() != ba.len() {
+            ab.len() > ba.len()
+        } else {
+            self.pos(a)[0] <= self.pos(b)[0]
+        };
+        let (up, down, wires) = if a_first { (a, b, ab) } else { (b, a, ba) };
+        if wires.is_empty() {
+            return Err(t!("Nothing to connect: no output matches a free input of the other node.").to_owned());
+        }
+        self.end_edit();
+        let n = wires.len();
+        for (port, input) in wires {
+            self.connect(up, port, down, &input);
+        }
+        self.end_edit();
+        Ok(n)
     }
 
     /// Whether `id` has no wire in or out: a node free to be dropped onto a

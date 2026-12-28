@@ -374,6 +374,109 @@
       "title": "Fold",
       "type": "object"
     },
+    "adjust.height_scale": {
+      "additionalProperties": false,
+      "description": "Makes a relief taller or flatter around a height that stays where it is. Every height is moved away from Base, or towards it, by Scale: at 2 a summit 100 blocks over the base stands 200 over it, at 0.5 only 50, and what lies at the base does not move. Base is the sea level to begin with, so the coast stays in its place; Side keeps the sea floor, or the land, as it was. A Scale under 0 turns the relief upside down around the base.",
+      "properties": {
+        "bypass": {
+          "description": "Left out of the graph: what it feeds takes its first input instead.",
+          "type": "boolean"
+        },
+        "inputs": {
+          "additionalProperties": false,
+          "properties": {
+            "in": {
+              "$ref": "#/$defs/source",
+              "description": "The relief (or mask) to adjust. (height)",
+              "title": "In"
+            }
+          },
+          "required": [
+            "in"
+          ],
+          "type": "object"
+        },
+        "name": {
+          "description": "What the editor calls the node (its type's label when left out); its id never changes.",
+          "type": "string"
+        },
+        "note": {
+          "description": "A note for whoever reads the graph.",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": false,
+          "properties": {
+            "base": {
+              "default": 62.0,
+              "description": "The height that stays where it is, in blocks (0 for a mask). Usually -64 to 320.",
+              "maximum": 4096.0,
+              "minimum": -4096.0,
+              "title": "Base",
+              "type": "number",
+              "x-section": "main",
+              "x-soft": [
+                -64.0,
+                320.0
+              ],
+              "x-unit": "blocks"
+            },
+            "scale": {
+              "default": 1.5,
+              "description": "How many times as far from the base each height lies: 1 leaves the relief as it is. Usually 0 to 4.",
+              "maximum": 16.0,
+              "minimum": -16.0,
+              "title": "Scale",
+              "type": "number",
+              "x-section": "main",
+              "x-soft": [
+                0.0,
+                4.0
+              ],
+              "x-unit": "ratio"
+            },
+            "side": {
+              "default": "both",
+              "description": "What is scaled: all of the relief, or only what lies over or under the base.",
+              "enum": [
+                "both",
+                "above",
+                "below"
+              ],
+              "title": "Side",
+              "x-options": [
+                {
+                  "help": "The land over the base and the land under it.",
+                  "label": "Both",
+                  "value": "both"
+                },
+                {
+                  "help": "The land over the base only: the sea floor stays as it is.",
+                  "label": "Above",
+                  "value": "above"
+                },
+                {
+                  "help": "The land under the base only: the land over it stays as it is.",
+                  "label": "Below",
+                  "value": "below"
+                }
+              ],
+              "x-section": "main"
+            }
+          },
+          "type": "object"
+        },
+        "type": {
+          "const": "adjust.height_scale"
+        }
+      },
+      "required": [
+        "type",
+        "inputs"
+      ],
+      "title": "Height scale",
+      "type": "object"
+    },
     "adjust.invert": {
       "additionalProperties": false,
       "description": "Turns a relief upside down within its own range: its highest point where its lowest was. Valleys become ridges and peaks become pits, between the same lowest and highest heights, measured over the whole terrain. For a mask, Invert in Masks is 1 − the mask.",
@@ -5275,6 +5378,34 @@
               ],
               "x-unit": "blocks"
             },
+            "look": {
+              "default": "output",
+              "description": "How the colours are previewed: as the Map Output says, as satellite pictures show the ground, or as the blocks Apply lays.",
+              "enum": [
+                "output",
+                "realistic",
+                "minecraft"
+              ],
+              "title": "Preview",
+              "x-options": [
+                {
+                  "help": "As the Map Output's Preview says.",
+                  "label": "Map output",
+                  "value": "output"
+                },
+                {
+                  "help": "The colours as satellite pictures show the ground.",
+                  "label": "Realistic",
+                  "value": "realistic"
+                },
+                {
+                  "help": "The colours of the blocks Apply lays: what the map will look like.",
+                  "label": "Minecraft",
+                  "value": "minecraft"
+                }
+              ],
+              "x-section": "main"
+            },
             "low": {
               "default": 62.0,
               "description": "The height that takes the palette's first colours, when Auto is off. In blocks. Usually -64 to 320.",
@@ -6062,6 +6193,34 @@
               ],
               "x-unit": "blocks"
             },
+            "look": {
+              "default": "output",
+              "description": "How the colours are previewed: as the Map Output says, as satellite pictures show the ground, or as the blocks Apply lays.",
+              "enum": [
+                "output",
+                "realistic",
+                "minecraft"
+              ],
+              "title": "Preview",
+              "x-options": [
+                {
+                  "help": "As the Map Output's Preview says.",
+                  "label": "Map output",
+                  "value": "output"
+                },
+                {
+                  "help": "The colours as satellite pictures show the ground.",
+                  "label": "Realistic",
+                  "value": "realistic"
+                },
+                {
+                  "help": "The colours of the blocks Apply lays: what the map will look like.",
+                  "label": "Minecraft",
+                  "value": "minecraft"
+                }
+              ],
+              "x-section": "main"
+            },
             "low": {
               "default": 62.0,
               "description": "The height that takes the palette's first colours, when Auto is off. In blocks. Usually -64 to 320.",
@@ -6848,6 +7007,34 @@
                 320.0
               ],
               "x-unit": "blocks"
+            },
+            "look": {
+              "default": "output",
+              "description": "How the colours are previewed: as the Map Output says, as satellite pictures show the ground, or as the blocks Apply lays.",
+              "enum": [
+                "output",
+                "realistic",
+                "minecraft"
+              ],
+              "title": "Preview",
+              "x-options": [
+                {
+                  "help": "As the Map Output's Preview says.",
+                  "label": "Map output",
+                  "value": "output"
+                },
+                {
+                  "help": "The colours as satellite pictures show the ground.",
+                  "label": "Realistic",
+                  "value": "realistic"
+                },
+                {
+                  "help": "The colours of the blocks Apply lays: what the map will look like.",
+                  "label": "Minecraft",
+                  "value": "minecraft"
+                }
+              ],
+              "x-section": "main"
             },
             "low": {
               "default": 62.0,
@@ -7803,6 +7990,7 @@
                   "splines",
                   "footprints",
                   "instances",
+                  "mesh",
                   "density"
                 ]
               }
@@ -11629,6 +11817,72 @@
       "title": "Map",
       "type": "object"
     },
+    "input.map@2": {
+      "additionalProperties": false,
+      "description": "The map as it is: its ground, its water, its terrains, biomes and painted layers, read again whenever the map changes. Start from the map you painted or imported: run erosion over it, put rivers in its valleys, colour it from its relief, keep its terrains where a mask says. Water is 1 where water lies over the ground, Level the water's surface. The levels the graph writes itself are left out. Applied to a graph area, it reads the map under the area as it was before the area's first Apply, and Area is the area's own mask: 1 inside, fading to 0 across its border. Layer is the layer named in its setting (a ground cover or an object layer) as a mask. Border is 1 across the area's border, 0 at its outline and where the area is whole: where to carve or roughen the land the area meets. A terrain is a square: past the edges of a map longer than wide, and where the map has no land, Beyond the map says what is read. A column of the map is read for each sample, one a block at most: a preview finer than that shows the map's blocks larger, not more of them.",
+      "properties": {
+        "bypass": {
+          "description": "Left out of the graph: what it feeds takes its first input instead.",
+          "type": "boolean"
+        },
+        "inputs": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "What the editor calls the node (its type's label when left out); its id never changes.",
+          "type": "string"
+        },
+        "note": {
+          "description": "A note for whoever reads the graph.",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": false,
+          "properties": {
+            "beyond": {
+              "default": "edge",
+              "description": "What is read past the map's edges and where it has no land.",
+              "enum": [
+                "edge",
+                "flat"
+              ],
+              "title": "Beyond the map",
+              "x-options": [
+                {
+                  "help": "The land and the water of the map's edge go on: no step where the map ends.",
+                  "label": "Goes on",
+                  "value": "edge"
+                },
+                {
+                  "help": "Flat, dry ground at the sea level, as the first Map node gave it.",
+                  "label": "Flat",
+                  "value": "flat"
+                }
+              ],
+              "x-section": "main"
+            },
+            "layer": {
+              "default": "",
+              "description": "The layer the Layer output reads, by its name: a ground cover or an object layer of the map.",
+              "title": "Layer",
+              "type": "string",
+              "x-section": "main"
+            }
+          },
+          "type": "object"
+        },
+        "type": {
+          "const": "input.map@2"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "Map",
+      "type": "object"
+    },
     "land.dunes": {
       "additionalProperties": false,
       "description": "Sand shaped by the wind: transverse crests, linear ridges, crescent barchans or star dunes, with ripples over them. Direction is where the wind blows to (0 east, 90 south); Wavelength how far apart the crests are; Height how tall they stand. Irregularity breaks and bends the crests. Connect a mask to Sand to say where there is sand (the dunes fade where there is less). Ripples add the wind's small waves where the samples are fine enough to hold them.",
@@ -14629,6 +14883,291 @@
         "inputs"
       ],
       "title": "Wetness",
+      "type": "object"
+    },
+    "mesh.from_height": {
+      "additionalProperties": false,
+      "description": "The relief as a mesh: a sheet of vertices over it, to sculpt by hand. Turns a height into a mesh a Mesh Sculpt can shape: grab a cliff's top and pull it out into an overhang, smooth a ridge. The sheet has a vertex every few blocks (at most 1024 a side), whatever the map's size; Mesh to Height brings the change back onto the full relief.",
+      "properties": {
+        "bypass": {
+          "description": "Left out of the graph: what it feeds takes its first input instead.",
+          "type": "boolean"
+        },
+        "inputs": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "$ref": "#/$defs/source",
+              "description": "The relief the sheet rests on. (height)",
+              "title": "Height"
+            }
+          },
+          "required": [
+            "height"
+          ],
+          "type": "object"
+        },
+        "name": {
+          "description": "What the editor calls the node (its type's label when left out); its id never changes.",
+          "type": "string"
+        },
+        "note": {
+          "description": "A note for whoever reads the graph.",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "type": {
+          "const": "mesh.from_height"
+        }
+      },
+      "required": [
+        "type",
+        "inputs"
+      ],
+      "title": "Mesh from Height",
+      "type": "object"
+    },
+    "mesh.sculpt": {
+      "additionalProperties": false,
+      "description": "A mesh shaped by hand in the Graph Viewport: grab, smooth, inflate. Select it and sculpt on the Graph Viewport: Grab pulls the surface under the pointer where you drag it (sideways off a cliff, an overhang), Smooth evens it out. Each stroke is kept in the node and played again over the mesh coming in, so changing the nodes before it keeps your strokes where you made them.",
+      "properties": {
+        "bypass": {
+          "description": "Left out of the graph: what it feeds takes its first input instead.",
+          "type": "boolean"
+        },
+        "inputs": {
+          "additionalProperties": false,
+          "properties": {
+            "mesh": {
+              "$ref": "#/$defs/source",
+              "description": "The mesh to shape. (mesh)",
+              "title": "Mesh"
+            }
+          },
+          "required": [
+            "mesh"
+          ],
+          "type": "object"
+        },
+        "name": {
+          "description": "What the editor calls the node (its type's label when left out); its id never changes.",
+          "type": "string"
+        },
+        "note": {
+          "description": "A note for whoever reads the graph.",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": false,
+          "properties": {
+            "strokes": {
+              "default": [],
+              "description": "The strokes made on the viewer, played in order.",
+              "items": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "dx": {
+                        "default": 0.0,
+                        "description": "Grab: how far the anchor moved east, in blocks. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": -16384.0,
+                        "title": "Move east",
+                        "type": "number"
+                      },
+                      "dy": {
+                        "default": 0.0,
+                        "description": "Grab: how far the anchor moved up. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": -16384.0,
+                        "title": "Move up",
+                        "type": "number"
+                      },
+                      "dz": {
+                        "default": 0.0,
+                        "description": "Grab: how far the anchor moved south, in blocks. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": -16384.0,
+                        "title": "Move south",
+                        "type": "number"
+                      },
+                      "radius": {
+                        "default": 64.0,
+                        "description": "How far round its anchor the stroke reaches, in blocks. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": 1.0,
+                        "title": "Radius",
+                        "type": "number"
+                      },
+                      "strength": {
+                        "default": 0.5,
+                        "description": "Smooth: how much, 0 to 1; inflate: how far, in blocks.",
+                        "maximum": 64.0,
+                        "minimum": -64.0,
+                        "title": "Strength",
+                        "type": "number"
+                      },
+                      "tool": {
+                        "default": 0.0,
+                        "description": "0 grab, 1 smooth, 2 inflate.",
+                        "maximum": 2.0,
+                        "minimum": 0.0,
+                        "title": "Tool",
+                        "type": "number"
+                      },
+                      "x": {
+                        "description": "West to east, as a fraction of the terrain's side (0 to 1).",
+                        "type": "number"
+                      },
+                      "z": {
+                        "description": "North to south, as a fraction of the terrain's side (0 to 1).",
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "z"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "maxItems": 8,
+                    "minItems": 2,
+                    "prefixItems": [
+                      {
+                        "description": "West to east, as a fraction of the terrain's side (0 to 1).",
+                        "type": "number"
+                      },
+                      {
+                        "description": "North to south, as a fraction of the terrain's side (0 to 1).",
+                        "type": "number"
+                      },
+                      {
+                        "default": 0.0,
+                        "description": "0 grab, 1 smooth, 2 inflate.",
+                        "maximum": 2.0,
+                        "minimum": 0.0,
+                        "title": "Tool",
+                        "type": "number"
+                      },
+                      {
+                        "default": 64.0,
+                        "description": "How far round its anchor the stroke reaches, in blocks. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": 1.0,
+                        "title": "Radius",
+                        "type": "number"
+                      },
+                      {
+                        "default": 0.0,
+                        "description": "Grab: how far the anchor moved east, in blocks. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": -16384.0,
+                        "title": "Move east",
+                        "type": "number"
+                      },
+                      {
+                        "default": 0.0,
+                        "description": "Grab: how far the anchor moved up. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": -16384.0,
+                        "title": "Move up",
+                        "type": "number"
+                      },
+                      {
+                        "default": 0.0,
+                        "description": "Grab: how far the anchor moved south, in blocks. In blocks.",
+                        "maximum": 16384.0,
+                        "minimum": -16384.0,
+                        "title": "Move south",
+                        "type": "number"
+                      },
+                      {
+                        "default": 0.5,
+                        "description": "Smooth: how much, 0 to 1; inflate: how far, in blocks.",
+                        "maximum": 64.0,
+                        "minimum": -64.0,
+                        "title": "Strength",
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  }
+                ]
+              },
+              "maxItems": 20000,
+              "title": "Strokes",
+              "type": "array",
+              "x-section": "main"
+            }
+          },
+          "type": "object"
+        },
+        "type": {
+          "const": "mesh.sculpt"
+        }
+      },
+      "required": [
+        "type",
+        "inputs"
+      ],
+      "title": "Mesh Sculpt",
+      "type": "object"
+    },
+    "mesh.to_height": {
+      "additionalProperties": false,
+      "description": "A mesh back as heights: the ground, and the rock it holds over the ground. The ground is the mesh's lowest surface; where the mesh folds over itself (an overhang, an arch) the rock above the void comes out as Level top and Level bottom, for the Map Output's levels. Give it Detail, the full relief the mesh came from, to keep every block of its detail: the mesh's change is added to it.",
+      "properties": {
+        "bypass": {
+          "description": "Left out of the graph: what it feeds takes its first input instead.",
+          "type": "boolean"
+        },
+        "inputs": {
+          "additionalProperties": false,
+          "properties": {
+            "detail": {
+              "$ref": "#/$defs/source",
+              "description": "The full relief the mesh came from: the mesh's change is added to it. (height) Left empty: the mesh's own heights.",
+              "title": "Detail"
+            },
+            "mesh": {
+              "$ref": "#/$defs/source",
+              "description": "The mesh. (mesh)",
+              "title": "Mesh"
+            }
+          },
+          "required": [
+            "mesh"
+          ],
+          "type": "object"
+        },
+        "name": {
+          "description": "What the editor calls the node (its type's label when left out); its id never changes.",
+          "type": "string"
+        },
+        "note": {
+          "description": "A note for whoever reads the graph.",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": false,
+          "properties": {},
+          "type": "object"
+        },
+        "type": {
+          "const": "mesh.to_height"
+        }
+      },
+      "required": [
+        "type",
+        "inputs"
+      ],
+      "title": "Mesh to Height",
       "type": "object"
     },
     "mountain.alpine": {
@@ -18004,6 +18543,21 @@
           "if": {
             "properties": {
               "type": {
+                "const": "input.map@2"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/input.map@2"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
                 "const": "input.heightmap"
               }
             },
@@ -18643,6 +19197,21 @@
           },
           "then": {
             "$ref": "#/$defs/adjust.stratify"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "adjust.height_scale"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/adjust.height_scale"
           }
         },
         {
@@ -19729,6 +20298,51 @@
           "if": {
             "properties": {
               "type": {
+                "const": "mesh.from_height"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/mesh.from_height"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "mesh.sculpt"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/mesh.sculpt"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "mesh.to_height"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "$ref": "#/$defs/mesh.to_height"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
                 "const": "points.forest"
               }
             },
@@ -20243,6 +20857,7 @@
             {
               "enum": [
                 "input.map",
+                "input.map@2",
                 "input.heightmap",
                 "input.image",
                 "input.baked",
@@ -20286,6 +20901,7 @@
                 "adjust.curve",
                 "adjust.terrace",
                 "adjust.stratify",
+                "adjust.height_scale",
                 "adjust.clamp",
                 "adjust.fold",
                 "adjust.invert",
@@ -20358,6 +20974,9 @@
                 "combine.blend@2",
                 "points.scatter",
                 "points.mask",
+                "mesh.from_height",
+                "mesh.sculpt",
+                "mesh.to_height",
                 "points.forest",
                 "village.site",
                 "village.roads",
@@ -21140,6 +21759,28 @@
                   "help": "The terrain's height range from Ground from to Ground to, whatever the map's size (graphs made before 1.5.2: 0 to 320, a unit a block).",
                   "label": "World range",
                   "value": "range"
+                }
+              ],
+              "x-section": "main"
+            },
+            "look": {
+              "default": "realistic",
+              "description": "How the colours are previewed: as satellite pictures show the ground, or as the blocks Apply lays. SatMaps follow it.",
+              "enum": [
+                "realistic",
+                "minecraft"
+              ],
+              "title": "Preview",
+              "x-options": [
+                {
+                  "help": "The colours as satellite pictures show the ground.",
+                  "label": "Realistic",
+                  "value": "realistic"
+                },
+                {
+                  "help": "The colours of the blocks Apply lays: what the map will look like.",
+                  "label": "Minecraft",
+                  "value": "minecraft"
                 }
               ],
               "x-section": "main"
@@ -27131,8 +27772,8 @@
       "type": "object"
     },
     "version": {
-      "description": "The version of the format: 5 (2 to 4 are read and upgraded).",
-      "maximum": 6,
+      "description": "The version of the format: 7 (6 is read and laid on the map as Massif 1.5 laid it; 2 to 5 are read and upgraded).",
+      "maximum": 7,
       "minimum": 2,
       "type": "integer"
     }

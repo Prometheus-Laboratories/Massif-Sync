@@ -220,6 +220,7 @@ pub enum Geo {
     Splines(massif_core::geometry::Splines),
     Footprints(massif_core::geometry::Footprints),
     Instances(massif_core::geometry::Instances),
+    Mesh(Arc<crate::mesh::Mesh>),
 }
 
 impl Geo {
@@ -231,6 +232,7 @@ impl Geo {
             Geo::Splines(_) => PortKind::Splines,
             Geo::Footprints(_) => PortKind::Footprints,
             Geo::Instances(_) => PortKind::Instances,
+            Geo::Mesh(_) => PortKind::Mesh,
         }
     }
 
@@ -242,6 +244,7 @@ impl Geo {
             PortKind::Splines => Geo::Splines(Default::default()),
             PortKind::Footprints => Geo::Footprints(Default::default()),
             PortKind::Instances => Geo::Instances(Default::default()),
+            PortKind::Mesh => Geo::Mesh(Default::default()),
             _ => return None,
         })
     }
@@ -256,6 +259,10 @@ impl Geo {
 
     pub fn footprints(&self) -> Option<&massif_core::geometry::Footprints> {
         if let Geo::Footprints(p) = self { Some(p) } else { None }
+    }
+
+    pub fn mesh(&self) -> Option<&crate::mesh::Mesh> {
+        if let Geo::Mesh(p) = self { Some(p) } else { None }
     }
 
     pub fn instances(&self) -> Option<&massif_core::geometry::Instances> {
@@ -367,6 +374,27 @@ pub enum MapLayer {
     Painted(u32),
 }
 
+/// What a Map node gives past the map's own ground: where a map longer than
+/// wide leaves the square of its terrain, and where it has no tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beyond {
+    /// Flat ground at the graph's sea level, dry.
+    Flat,
+    /// The column of the map nearest to it: its ground, water, terrain and
+    /// biome go on, with no step at the map's edge.
+    Edge,
+}
+
+/// What [`Env::read_map_planes`] fills, a sample each of `rect`, row by row.
+pub struct MapPlanes<'a> {
+    pub height: &'a mut [f32],
+    pub water: &'a mut [f32],
+    pub terrain: &'a mut [f32],
+    pub biome: &'a mut [f32],
+    /// A layer painted, by the number [`Env::painted_id`] gives its name.
+    pub painted: Option<(u32, &'a mut [f32])>,
+}
+
 /// A decoded image, as file inputs read it: rows from the north,
 /// `channels` values per pixel, each from 0 to 1 (or as stored, for
 /// floating-point images).
@@ -382,7 +410,9 @@ pub struct Image {
 /// Every method has a default: a graph evaluated with [`NoEnv`] has no map
 /// and no files.
 pub trait Env: Send + Sync {
-    /// Changes whenever the map changes.
+    /// Changes whenever the map changes; 0 when there is none to read, and
+    /// for no map: what a graph made without a map is kept apart from what
+    /// it makes of one.
     fn map_revision(&self) -> u64 {
         0
     }
@@ -392,6 +422,25 @@ pub trait Env: Send + Sync {
     fn read_map(&self, layer: MapLayer, space: &Space, lod: i8, rect: Rect, out: &mut [f32]) -> bool {
         let _ = (layer, space, lod, rect, out);
         false
+    }
+
+    /// The map's ground, water, terrains, biomes and one painted layer over
+    /// `rect` at `lod`, read together (each as [`Env::read_map`] gives it),
+    /// `beyond` where the map has no ground; `false` when there is no map.
+    fn read_map_planes(&self, space: &Space, lod: i8, rect: Rect, beyond: Beyond, out: MapPlanes) -> bool {
+        let _ = beyond;
+        if !self.read_map(MapLayer::Height, space, lod, rect, out.height) {
+            return false;
+        }
+        if !self.read_map(MapLayer::Water, space, lod, rect, out.water) {
+            out.water.copy_from_slice(out.height);
+        }
+        for (layer, plane) in [(MapLayer::Terrain, out.terrain), (MapLayer::Biome, out.biome)].into_iter().chain(out.painted.map(|(id, plane)| (MapLayer::Painted(id), plane))) {
+            if !self.read_map(layer, space, lod, rect, plane) {
+                plane.fill(0.0);
+            }
+        }
+        true
     }
 
     /// Changes whenever the file at `path` changes.

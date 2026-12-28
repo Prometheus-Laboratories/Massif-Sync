@@ -300,11 +300,18 @@ pub fn guess_color(state: &str) -> [u8; 3] {
     if has("log") || has("wood") || has("stem") || has("hyphae") {
         return wood(n);
     }
-    if has("planks") || has("fence") || has("stairs") && wood(n) != [104, 82, 50] || has("slab") && wood(n) != [104, 82, 50] {
+    // Stairs and slabs of a wood (oak's the default colour, so named).
+    let wooden = wood(n) != [104, 82, 50] || has("oak");
+    if has("planks") || has("fence") || (has("stairs") || has("slab") || has("door") || has("trapdoor") || has("sign") || has("button") || has("pressure_plate")) && wooden && !has("iron") {
         let w = wood(n);
         return [w[0].saturating_add(50), w[1].saturating_add(40), w[2].saturating_add(30)];
     }
-    let table: [(&str, [u8; 3]); 25] = [
+    let table: &[(&str, [u8; 3])] = &[
+        // Stone bricks and mossy stones, before the clay bricks and moss.
+        ("mossy_stone_brick", [112, 120, 104]),
+        ("stone_brick", [122, 121, 122]),
+        ("deepslate_brick", [70, 70, 72]),
+        ("mossy_cobblestone", [112, 120, 100]),
         ("snow", [244, 250, 252]),
         ("ice", [146, 182, 250]),
         ("water", [62, 118, 228]),
@@ -792,6 +799,12 @@ pub struct ObjectLayerDef {
     /// intensity itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intensity: Option<[u8; 16]>,
+    /// The density the layer had in WorldPainter, for one that comes from
+    /// there (0: not): its objects then stand only where their solid blocks
+    /// meet no smooth ground cover (see [`Room`]), and one that does not is
+    /// tried elsewhere in its square as often as WorldPainter tries.
+    #[serde(default, skip_serializing_if = "crate::registry::is_zero")]
+    pub wp_density: u32,
 }
 
 /// How an object layer spaces its objects.
@@ -865,6 +878,7 @@ impl ObjectLayerDef {
             min_gap: default_gap(),
             size_density: Vec::new(),
             intensity: None,
+            wp_density: 0,
         }
     }
 
@@ -1200,6 +1214,96 @@ pub fn transform_state(state: &str, turn: u8, mirror: bool) -> String {
     format!("{name}[{}]", out.join(","))
 }
 
+/// Where the smooth ground covers of a WorldPainter map leave no room for an
+/// object: its exporter stands none that would put a solid block over the
+/// ground in the place of a block that is there already, which every block
+/// of a mod is to it (the layers and the plants of Conquest Reforged).
+struct Room<'a> {
+    reg: &'a Registry,
+    mat: &'a Materializer<'a>,
+    seed: u64,
+    dim: &'a crate::world::Dimension,
+    covers: Vec<bool>,
+    tiles: std::cell::RefCell<std::collections::HashMap<TilePos, Option<crate::level::TileRef<'a>>>>,
+}
+
+impl<'a> Room<'a> {
+    fn new(reg: &'a Registry, mat: &'a Materializer<'a>, seed: u64, dim: &'a crate::world::Dimension) -> Self {
+        let covers = reg.covers.iter().map(|d| d.smooth && !d.removed && !d.plants.is_empty()).collect();
+        Self { reg, mat, seed, dim, covers, tiles: Default::default() }
+    }
+
+    /// The heights the covers' blocks take on a column, from and to.
+    fn taken(&self, x: i32, z: i32) -> Option<(i32, i32)> {
+        let pos = TilePos::containing(x, z);
+        let mut tiles = self.tiles.borrow_mut();
+        let tile = tiles.entry(pos).or_insert_with(|| self.dim.ground().view(pos)).as_ref()?;
+        let i = local_index(x, z);
+        let smooth = |c: u16| c != 0 && self.covers.get(c as usize - 1).copied().unwrap_or(false);
+        let under = if tile.stacked.has(i) { tile.stacked.covers_under(i) } else { Vec::new() };
+        let covers: Vec<&crate::registry::CoverDef> = under.into_iter().chain([tile.cover.get(i)]).filter(|&c| smooth(c)).filter_map(|c| self.reg.cover(c)).collect();
+        if covers.is_empty() {
+            return None;
+        }
+        let top = tile.top.get(i);
+        let y1 = crate::compose::block_top(top);
+        let over = top - y1 as f32;
+        let mut h = y1;
+        for d in covers.iter().filter(|d| !d.perches() && !d.plants.iter().any(|p| p.0.starts_with("minecraft:snow"))) {
+            let eighths = (((over + d.height[0].max(1) as f32) * 8.0).round() as i32).max(1);
+            h = h.max(y1 + (eighths + 7) / 8);
+        }
+        // Plants with no layer under them: WorldPainter piles them, a block
+        // higher than here. On covers of layers made the ground's own, only
+        // the plants are in the way (objects stand on the land's layers),
+        // a block higher where Smooth terrain raises them.
+        let layered = self.mat.lays_layers(&Span { y0: y1 - 1, y1, terrain: crate::registry::TerrainId(tile.terrain.get(i)), top });
+        let bare = h == y1 && !layered;
+        let from = if h > y1 || bare {
+            y1
+        } else {
+            h += i32::from((over * 8.0).round() >= 1.0);
+            h
+        };
+        let base = h;
+        for d in covers.iter().filter(|d| d.perches()) {
+            let thick = d.height[0].max(1) as i32;
+            let count = if bare { (((over + (thick + 1) as f32) * 8.0).round() as i32 + 7) / 8 } else if d.piled { thick } else { 1 };
+            for k in 0..count {
+                let grown = d.growth_at(x, base + k, z, self.seed).and_then(|g| d.plants.get(g.plant)).is_some_and(|p| !is_nothing(&p.0));
+                if grown {
+                    h = h.max(base + k + 1);
+                }
+            }
+        }
+        (h > from).then_some((from, h))
+    }
+
+    /// Whether `p` has room among them.
+    fn holds(&self, p: &Placement) -> bool {
+        let Some(def) = self.reg.objects.get(p.object as usize) else { return true };
+        if def.rules.as_deref().is_none_or(|r| r.collision == Collision::Nothing) {
+            return true;
+        }
+        let solid: Vec<bool> = def.palette.iter().map(|s| !is_nothing(s) && (!s.starts_with("minecraft:") || crate::registry::plant_color(s).is_none() && !s.starts_with("minecraft:water") && !s.starts_with("minecraft:vine") && !s.split('[').next().unwrap_or(s).ends_with("_leaves"))).collect();
+        let base = p.y - def.anchor[1] as i32;
+        for bz in 0..def.size[2] as i32 {
+            for bx in 0..def.size[0] as i32 {
+                let (x, _, z) = p.world(def, bx, 0, bz);
+                let low = (0..def.size[1] as i32).take(24 + def.anchor[1] as usize).any(|by| solid[def.at(bx as usize, by as usize, bz as usize) as usize]);
+                if !low {
+                    continue;
+                }
+                let Some((from, to)) = self.taken(x, z) else { continue };
+                if (from.max(base)..to.min(base + def.size[1] as i32)).any(|y| solid[def.at(bx as usize, (y - base) as usize, bz as usize) as usize]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// The objects standing with their anchor in tile `pos`, whose stack is
 /// `stack`: those of every layer painted there whose spot has the layer
 /// on its top, on soil or under water as the layer wants (never in lava).
@@ -1230,7 +1334,8 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
         painted.sort_unstable();
         painted.dedup();
     }
-    let (mut spans, mut fluids) = (Vec::new(), Vec::new());
+    let (mut spans, mut fluids, mut room_spans) = (Vec::new(), Vec::new(), Vec::new());
+    let room = stack.dimension().filter(|_| painted.iter().any(|&(_, n)| reg.object_layer(n).is_some_and(|l| l.wp_density > 0))).map(|dim| Room::new(reg, mat, seed, dim));
     // The trees of Forest nodes, where they were stood: on the ground as
     // it is now, never in water or past the top of the world.
     if let Some(dim) = stack.dimension() {
@@ -1250,6 +1355,9 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
         return out;
     }
     let (ox, oz) = pos.origin();
+    // The villages standing: no tree among their houses, their gardens and
+    // their fields, fewer round them.
+    let clearings = stack.dimension().map_or_else(Clearings::default, |d| Clearings::near(d, pos));
     for (under, n) in painted {
         let Some(layer) = reg.object_layer(n) else { continue };
         let classes = layer.size_classes(reg);
@@ -1274,6 +1382,7 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
             // The density of its size.
             (!thin || layer.size_density.is_empty() || (c.keep as f32) < layer.size_share(size) * u32::MAX as f32).then_some((object, size))
         };
+        let mut empty = std::collections::HashSet::new();
         let spots: Vec<(Candidate, u32, u16)> = match layer.spacing_mode {
             Spacing::Grid => {
                 let mut spots = Vec::new();
@@ -1285,13 +1394,20 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
                 let running = layer.running_weights();
                 for j in j0..=j1 {
                     for i in i0..=i1 {
-                        let Some(c) = layer.candidate_with(&running, seed, n, i, j) else { continue };
+                        // A layer of WorldPainter's keeps the squares its
+                        // density leaves empty too, for those with no room
+                        // (see below).
+                        let kept = layer.candidate_with(&running, seed, n, i, j);
+                        let Some(c) = kept.or_else(|| if layer.wp_density > 0 { layer.candidate_in(seed, n, 0, s, 1.0, i, j) } else { None }) else { continue };
                         if TilePos::containing(c.x, c.z) != pos || reg.objects.get(c.object as usize).is_none() {
                             continue;
                         }
                         let Some((_, asked)) = top_of(c.x, c.z, &mut spans) else { continue };
                         if let Some((object, size)) = choose(&c, asked, true) {
                             spots.push((c, object, size));
+                            if kept.is_none() {
+                                empty.insert((c.x, c.z));
+                            }
                         }
                     }
                 }
@@ -1299,35 +1415,41 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
             }
             Spacing::Canopy => canopy_spots(reg, layer, seed, n, under, stack, pos, &choose),
         };
-        for (c, object, _) in spots {
+        // Where a spot's object stands, if it may; `kept` when its share of
+        // the strength painted there was drawn already.
+        let mut stand = |c: &Candidate, object: u32, kept: bool| -> Option<Placement> {
+            if clearings.take(c.x, c.z) {
+                return None;
+            }
             let cell = local_index(c.x, c.z);
             stack.spans(cell, &mut spans);
-            let Some(top) = spans.last().copied() else { continue };
+            let top = spans.last().copied()?;
             // A layer stacked at a strength stands that share of its objects
             // there (WorldPainter's intensity).
             if let Some(strength) = stack.surface_tree_strength(cell, &top, under, n)
                 && strength < 255
+                && !kept
                 && (crate::compose::hash2(c.x, c.z, 0x7374_7265_6e67 ^ n as u64) % 255) as u8 >= layer.share_at(strength)
             {
-                continue;
+                return None;
             }
             stack.fluids(cell, &spans, &mut fluids);
             let liquid = fluids.iter().find(|f| f.0 == top.y1).copied();
             let wet = liquid.is_some();
             let Some(rules) = reg.objects[object as usize].rules.as_deref() else {
                 if wet != layer.underwater || (wet && lava) {
-                    continue;
+                    return None;
                 }
                 if layer.soil_only && !is_soil(&reg.block(mat.block(&top, c.x, top.y1 - 1, c.z, wet)).state) {
-                    continue;
+                    return None;
                 }
                 // Too tall to stand under the top of the world here: left
                 // out rather than cut (a giant tree on a high summit).
                 let def = &reg.objects[object as usize];
                 if top.y1 - layer.sink as i32 - def.anchor[1] as i32 + def.size[1] as i32 > stack.max_y {
-                    continue;
+                    return None;
                 }
-                out.push(Placement {
+                return Some(Placement {
                     layer: n,
                     object,
                     x: c.x,
@@ -1337,17 +1459,16 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
                     mirror: c.mirror,
                     under,
                 });
-                continue;
             };
             // Its own rules: on the floor of the water or lava, or on its
             // top, if it may.
             let kind = liquid.map(|_| lava);
             let floor = !wet || rules.may_stand(kind, true);
             if !rules.may_stand(kind, floor) {
-                continue;
+                return None;
             }
             if floor && layer.soil_only && !is_soil(&reg.block(mat.block(&top, c.x, top.y1 - 1, c.z, wet)).state) {
-                continue;
+                return None;
             }
             let ground = if floor { top.y1 } else { liquid.map_or(top.y1, |f| f.1) };
             let v = rules.variation as i32;
@@ -1359,9 +1480,9 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
             let y = if rules.fixed_height { rules.offset as i32 + lift } else { ground + rules.offset as i32 + lift - layer.sink as i32 - lower };
             // Floating over the ground only when it may stand on air.
             if rules.fixed_height && y > ground && !rules.on_air {
-                continue;
+                return None;
             }
-            out.push(Placement {
+            Some(Placement {
                 layer: n,
                 object,
                 x: c.x,
@@ -1377,7 +1498,46 @@ pub fn tile_placements(reg: &Registry, mat: &Materializer, seed: u64, lava: bool
                     Mirroring::Always => true,
                 },
                 under,
-            });
+            })
+        };
+        let room = room.as_ref().filter(|_| layer.wp_density > 0);
+        for (c, object, size) in spots {
+            let drawn = if empty.contains(&(c.x, c.z)) { None } else { stand(&c, object, false) };
+            let refusing = room.filter(|r| stand(&c, object, true).is_some_and(|p| !r.holds(&p)));
+            let Some(room) = refusing else {
+                out.extend(drawn);
+                continue;
+            };
+            // No room there: tried again in its square, as many times as
+            // WorldPainter draws a column of it at the strength painted
+            // (the layer's density and that strength's share are what the
+            // objects leave each other room for on open land).
+            let s = layer.spacing.max(1) as i32;
+            if layer.spacing_mode != Spacing::Grid {
+                continue;
+            }
+            let (i, j) = (c.x.div_euclid(s), c.z.div_euclid(s));
+            let draw = |k: u32| crate::compose::hash2(i, j, seed ^ 0x7472_7969_6e67 ^ ((n as u64) << 32) ^ ((k as u64) << 40));
+            let strength = |x: i32, z: i32, spans: &mut Vec<Span>| {
+                let cell = local_index(x, z);
+                stack.spans(cell, spans);
+                spans.last().and_then(|top| stack.surface_tree_strength(cell, top, under, n)).map_or(0, |s| (s as u32 * 15 + 127) / 255)
+            };
+            let here = strength(c.x, c.z, &mut room_spans);
+            let tries = ((here * here + 1) as f32 / (64.0 * layer.wp_density as f32) * (s * s) as f32).round() as u32;
+            for k in 1..tries.min(256) {
+                let (x, z) = (i * s + (draw(2 * k) % s as u32) as i32, j * s + (draw(2 * k + 1) % s as u32) as i32);
+                if TilePos::containing(x, z) != pos || strength(x, z, &mut room_spans) == 0 {
+                    continue;
+                }
+                let h = draw(2 * k) >> 8;
+                let c = Candidate { x, z, pick: c.pick.wrapping_add(h.wrapping_mul(0x9e37_79b9)), spin: (h & 3) as u8, flip: h & 4 != 0, lift: h >> 3, ..c };
+                let object = layer.pick(c.pick, size, &classes).unwrap_or(object);
+                if let Some(p) = stand(&c, object, true).filter(|p| room.holds(p)) {
+                    out.push(p);
+                    break;
+                }
+            }
         }
     }
     out
@@ -1494,6 +1654,118 @@ fn canopy_spots(reg: &Registry, layer: &ObjectLayerDef, seed: u64, n: u16, under
         }
     }
     out
+}
+
+/// How far round a village its trees thin out, to the forest's density.
+const CLEARING: i32 = 6;
+
+/// The room round what a village uses, on the ground it leaves wild, where
+/// none of the map's trees stands: round its lanes, its gardens and its
+/// fields, and round its houses.
+const ROOM: f32 = 3.0;
+const HOUSE_ROOM: f32 = 8.0;
+
+/// Whether a tree at `(x, z)`, `d` blocks out of a village's ground, gives
+/// way to it: in the band of [`CLEARING`] blocks round it the fewer the
+/// nearer, so that the forest opens on a ragged edge.
+fn thinned(d: i32, x: i32, z: i32) -> bool {
+    d <= 0 || (d < CLEARING && (hash2(x, z, 0x63_6c65_6172) % CLEARING as u32) as i32 >= d)
+}
+
+/// Where the map's trees give way to the villages near a tile.
+#[derive(Default)]
+struct Clearings {
+    /// The bounds of the villages that use the whole of their ground.
+    whole: Vec<BlockRect>,
+    /// The ground of those that leave some of it wild.
+    open: Option<OpenGround>,
+}
+
+impl Clearings {
+    fn near(dim: &crate::world::Dimension, pos: TilePos) -> Clearings {
+        let whole = dim.structures.iter().filter(|s| s.wild.is_empty() && matches!(s.owner, Some(crate::settlements::Item::Village(_)))).map(|s| s.columns()).collect();
+        Clearings { whole, open: OpenGround::near(dim, pos) }
+    }
+
+    fn take(&self, x: i32, z: i32) -> bool {
+        self.whole.iter().any(|r| thinned((r.x0 - x).max(x - (r.x1 - 1)).max(r.z0 - z).max(z - (r.z1 - 1)), x, z)) || self.open.as_ref().is_some_and(|o| o.take(x, z))
+    }
+}
+
+/// The ground round a tile where villages leave some wild (see
+/// [`crate::structures::Structure::wild`]): the map's trees stand there,
+/// off what the villages use and off their own trees.
+struct OpenGround {
+    rect: BlockRect,
+    /// How far each column of `rect`, row by row, is past the room kept
+    /// round what the villages use.
+    past: Vec<f32>,
+    /// Whether a tree of theirs stands over it.
+    trees: Vec<bool>,
+}
+
+impl OpenGround {
+    fn near(dim: &crate::world::Dimension, pos: TilePos) -> Option<OpenGround> {
+        use crate::settlements::Item;
+        let of = &dim.settlements;
+        let village = |s: &crate::structures::Structure| match s.owner? {
+            Item::Village(id) => Some(id),
+            Item::District(id) => of.district(id).map(|(v, _)| v.id),
+            Item::Building(id) => of.building(id).and_then(|b| b.village),
+            Item::Wall(id) => of.wall(id).and_then(|w| w.village),
+        };
+        let open: Vec<crate::settlements::Id> = dim.structures.iter().filter(|s| !s.wild.is_empty()).filter_map(|s| village(s)).collect();
+        if open.is_empty() {
+            return None;
+        }
+        let rect = pos.rect().expand(HOUSE_ROOM as i32 + CLEARING);
+        let (w, d) = (rect.width() as usize, rect.depth() as usize);
+        let (mut used, mut built, mut trees) = (vec![false; w * d], vec![false; w * d], vec![false; w * d]);
+        let mut some = false;
+        for s in dim.structures.iter().filter(|s| !s.columns().intersect(&rect).is_empty() && village(s).is_some_and(|v| open.contains(&v))) {
+            some = true;
+            let house = matches!(s.owner, Some(Item::Building(_)));
+            let wild = s.wild_in(rect);
+            let air: Vec<bool> = s.palette.iter().map(|b| is_nothing(b)).collect();
+            // (Its plants and its earth are no tree.)
+            let low: Vec<bool> = s.palette.iter().map(|b| crate::registry::plant_color(b).is_some() || is_soil(b)).collect();
+            for sec in &s.sections {
+                let (x0, z0) = (sec.pos[0] * 16, sec.pos[2] * 16);
+                if BlockRect::new(x0, z0, x0 + 16, z0 + 16).intersect(&rect).is_empty() {
+                    continue;
+                }
+                for &(i, k) in &sec.blocks {
+                    let [x, _, z] = sec.block(i);
+                    if !rect.contains(x, z) || air.get(k as usize) != Some(&false) {
+                        continue;
+                    }
+                    let c = (z - rect.z0) as usize * w + (x - rect.x0) as usize;
+                    if wild.get(c) == Some(&true) {
+                        trees[c] |= !low[k as usize];
+                    } else if house {
+                        built[c] = true;
+                    } else {
+                        used[c] = true;
+                    }
+                }
+            }
+        }
+        if !some {
+            return None;
+        }
+        let (near, house) = (crate::keep_away::distance_squared(&used, w, d), crate::keep_away::distance_squared(&built, w, d));
+        let past = near.iter().zip(&house).map(|(a, b)| (a.sqrt() - ROOM).min(b.sqrt() - HOUSE_ROOM)).collect();
+        Some(OpenGround { rect, past, trees })
+    }
+
+    fn take(&self, x: i32, z: i32) -> bool {
+        if !self.rect.expand(-1).contains(x, z) {
+            return false;
+        }
+        let w = self.rect.width() as usize;
+        let c = (z - self.rect.z0) as usize * w + (x - self.rect.x0) as usize;
+        thinned(self.past[c].ceil() as i32, x, z) || (0..3).any(|j| (0..3).any(|i| self.trees[c + j * w + i - w - 1]))
+    }
 }
 
 /// The farthest any object of the registry reaches from its anchor.
@@ -1684,6 +1956,59 @@ mod tests {
         crate::ops::set_height(&mut h.edit(&mut w, 0), &wide, 0.0, 0.0, 80.0, crate::ops::Surface::Top);
         h.commit();
         assert!(count(&w) > 100, "where there is room, they stand");
+    }
+
+    /// The map's trees stand among what a village sows on the ground it
+    /// leaves wild, off its lanes, its houses and its own trees; a village
+    /// that uses the whole of its ground has none in its bounds.
+    #[test]
+    fn trees_stand_on_the_ground_a_village_leaves_wild() {
+        use crate::settlements::{Building, BuildingSource, Item, Settlements, structure_of};
+        let mut w = generate(&GenParams { tiles_x: 2, tiles_z: 2, seed: 5, ..GenParams::default() });
+        w.registry.objects.push(tree());
+        let wide = crate::Brush { radius: 60.0, profile: crate::Profile::Constant, strength: 1.0, ..crate::Brush::default() };
+        let mut layer = ObjectLayerDef::new("Oaks", &[0], &w.registry);
+        layer.soil_only = false;
+        layer.density = 1.0;
+        let n = w.registry.add_object_layer(layer);
+        let mut h = History::default();
+        h.begin("objects", 0);
+        crate::ops::set_height(&mut h.edit(&mut w, 0), &wide, 0.0, 0.0, 80.0, crate::ops::Surface::Top);
+        crate::ops::paint_objects(&mut h.edit(&mut w, 0), &wide, 0.0, 0.0, n, 1);
+        h.commit();
+        let stand = |w: &crate::world::World| -> Vec<(i32, i32)> {
+            let dim = &w.dims[0];
+            let mat = Materializer::new(&w.registry, w.meta.seed, dim.min_y);
+            [TilePos::new(-1, -1), TilePos::new(0, -1), TilePos::new(-1, 0), TilePos::new(0, 0)].iter().flat_map(|&pos| tile_placements(&w.registry, &mat, 1, false, &TileStack::from_above(dim, pos, true).unwrap(), pos)).map(|p| (p.x, p.z)).collect()
+        };
+        let before = stand(&w);
+        // A lane along x among flowers, 81 blocks a side; the crown of a tree
+        // of the village's; a house, a structure of its own.
+        let mut blocks: Vec<([i32; 3], &str)> = (-40..=40).flat_map(|z: i32| (-40..=40).map(move |x| if z.abs() <= 1 { ([x, 79, z], "minecraft:dirt_path") } else { ([x, 80, z], "minecraft:poppy") })).collect();
+        blocks.extend((-22..=-18).flat_map(|z| (-22..=-18).map(move |x| ([x, 84, z], "minecraft:oak_leaves[distance=1,persistent=true]"))));
+        let mut village = structure_of(1, "Village", Item::Village(1), &blocks);
+        village.wild = (-40..=40).filter(|z: &i32| z.abs() > 1).map(|z| [-40, z, 81]).collect();
+        let walls: Vec<([i32; 3], &str)> = (20..=28).flat_map(|z| (20..=28).map(move |x| ([x, 80, z], "minecraft:stone"))).collect();
+        let mut house = Building::new(2, [20, 80, 20], BuildingSource::Structure { asset: "house".into() });
+        house.village = Some(1);
+        let dim = &mut w.dims[0];
+        dim.settlements = std::sync::Arc::new(Settlements { buildings: vec![house], next_id: 3, ..Settlements::default() });
+        dim.structures.push(std::sync::Arc::new(village.clone()));
+        dim.structures.push(std::sync::Arc::new(structure_of(2, "House", Item::Building(2), &walls)));
+        let trees = stand(&w);
+        let off = |v: i32, lo: i32, hi: i32| (lo - v).max(v - hi).max(0);
+        let from = |(x, z): (i32, i32), lo: [i32; 2], hi: [i32; 2]| ((off(x, lo[0], hi[0]).pow(2) + off(z, lo[1], hi[1]).pow(2)) as f32).sqrt();
+        for &t in &trees {
+            assert!(before.contains(&t), "one more at {t:?}");
+            assert!(from(t, [-40, -1], [40, 1]) > ROOM, "on the lane at {t:?}");
+            assert!(from(t, [20, 20], [28, 28]) > HOUSE_ROOM, "against the house at {t:?}");
+            assert!(from(t, [-22, -22], [-18, -18]) > 1.0, "in the village's tree at {t:?}");
+        }
+        let inside = |l: &[(i32, i32)]| l.iter().filter(|t| t.0.abs() <= 40 && t.1.abs() <= 40).count();
+        assert!(inside(&trees) * 2 > inside(&before), "{} of the {} trees left in the village", inside(&trees), inside(&before));
+        village.wild.clear();
+        w.dims[0].structures[0] = std::sync::Arc::new(village);
+        assert_eq!(inside(&stand(&w)), 0, "none where the whole ground is used");
     }
 
     #[test]

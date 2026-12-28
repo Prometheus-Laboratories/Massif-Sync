@@ -8,10 +8,12 @@
 
 use crate::coords::{BlockRect, TilePos};
 use crate::level::{Blob, Level, LevelId, LevelKind, TileRef};
+use crate::registry::Registry;
 use crate::selection::Selection;
+use crate::settlements::{Building, Item, Settlements, Village, Wall};
 use crate::tile::Tile;
 use crate::voxel::{ChunkPos, VoxelChunk};
-use crate::world::{Dimension, World};
+use crate::world::{Dimension, World, WorldMeta};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -48,9 +50,9 @@ struct Step {
     /// Pre-image of the trees of Forest nodes, when the step changed them.
     forest: Option<Arc<crate::forest::Forest>>,
     /// Pre-image of the map's settings alone (its spawn point moved).
-    meta: Option<Box<crate::world::WorldMeta>>,
+    meta: Option<Kept<WorldMeta>>,
     /// Pre-image of the map's registry, when the step added layers to it.
-    registry: Option<Box<crate::registry::Registry>>,
+    registry: Option<Kept<Registry>>,
     /// Pre-image of the whole map, for a save point put back: its settings,
     /// blocks and dimensions (not its save points).
     whole: Option<Box<Whole>>,
@@ -58,28 +60,157 @@ struct Step {
     size: usize,
 }
 
+/// The map's settings or its registry as they were before a step, and
+/// which of their fields the step changed: undone, the step puts those back
+/// alone. The rest changes with no step of its own (the terrain graph, the
+/// camera path, the version the map stands on, a layer made since…), and
+/// stays as it is now.
+#[derive(Debug, Clone)]
+struct Kept<T> {
+    value: Box<T>,
+    /// The fields changed, one bit each, in the order `fields!` names them.
+    changed: u64,
+}
+
+/// What a [`Kept`] is made of.
+trait Fields: Sized {
+    /// The fields that differ between `self` and `other`, one bit each.
+    fn differ(&self, other: &Self) -> u64;
+    /// Exchange the fields `which` of `self` and `other`.
+    fn exchange(&mut self, other: &mut Self, which: u64);
+    /// What a step that takes `self` to `after` has to put back when it is
+    /// undone.
+    fn changed(&self, after: &Self) -> u64 {
+        self.differ(after)
+    }
+    /// Before the fields `which` of `self` take the place of those of
+    /// `now`: what was added to `now` since, that `self` can hold too.
+    fn follow(&mut self, _now: &Self, _which: u64) {}
+}
+
+/// [`Fields::differ`] and [`Fields::exchange`] over every field of `$t`: one
+/// missing here does not compile ("pattern requires `..`"): add it.
+macro_rules! fields {
+    ($t:ident { $($f:ident),+ $(,)? } $($more:tt)*) => {
+        impl Fields for $t {
+            fn differ(&self, other: &Self) -> u64 {
+                let $t { $($f: _),+ } = self;
+                [$(self.$f != other.$f),+].iter().enumerate().fold(0, |bits, (k, &d)| bits | (d as u64) << k)
+            }
+
+            fn exchange(&mut self, other: &mut Self, which: u64) {
+                let mut bits = (0..u64::BITS).map(|k| (which >> k) & 1 == 1);
+                $(
+                    if bits.next() == Some(true) {
+                        std::mem::swap(&mut self.$f, &mut other.$f);
+                    }
+                )+
+            }
+
+            $($more)*
+        }
+    };
+}
+
+fields!(WorldMeta {
+    name, seed, spawn, sea_level, lava, graph, terrain_graph, area_graphs, ores, gradients, path_styles, fill, paint_rules, palette, smooth, cover_steep, animation, render_traced, render_style, fly, cameras, references, map_id, head, region, export_rules, export_choices, import_report,
+});
+
+/// The lists of a registry whose entries are named by their place in them.
+macro_rules! numbered {
+    ($a:expr, $b:expr, $do:ident) => {
+        $do!($a, $b, blocks, terrains, biomes, covers, objects, object_layers, pockets, combined, tree_sizes, streams, vegetation_groups, species, annotations.custom)
+    };
+}
+
+/// Whether each list has as many entries in `$a` as in `$b`.
+macro_rules! as_many {
+    ($a:expr, $b:expr, $($($f:ident).+),+) => { $($a.$($f).+.len() == $b.$($f).+.len())&&+ };
+}
+
+/// Add to each list of `$a` the entries of `$b`'s past its end.
+macro_rules! add_new {
+    ($a:expr, $b:expr, $($($f:ident).+),+) => {
+        $(if let Some(new) = $b.$($f).+.get($a.$($f).+.len()..) {
+            $a.$($f).+.extend_from_slice(new);
+        })+
+    };
+}
+
+fields!(Registry {
+    blocks, terrains, biomes, well_known, covers, objects, object_layers, pockets, combined, palettes, terrain_groups, hidden_terrains, terrain_order, terrain_colors, wp_terrains, solo, tree_sizes, annotations, streams, vegetation_groups, species, species_version,
+}
+    /// A step that made entries (or took some out) goes back whole: what
+    /// was made since may name them by their numbers.
+    fn changed(&self, after: &Self) -> u64 {
+        if numbered!(self, after, as_many) { self.differ(after) } else { u64::MAX }
+    }
+
+    /// The entries made since the step, after those it knew, keep their
+    /// numbers.
+    fn follow(&mut self, now: &Self, which: u64) {
+        if which != u64::MAX {
+            numbered!(self, now, add_new);
+        }
+    }
+);
+
+impl<T: Fields> Kept<T> {
+    /// Put `value` in the place of `now`, as a step: what it was, to undo.
+    fn new(value: T, now: &mut T) -> Self {
+        let before = std::mem::replace(now, value);
+        Kept { changed: before.changed(now), value: Box::new(before) }
+    }
+
+    /// Put the fields the step changed back in `now`, and return what undoes
+    /// that.
+    fn swap(mut self, now: &mut T) -> Self {
+        self.value.follow(now, self.changed);
+        now.exchange(&mut self.value, self.changed);
+        self
+    }
+
+    /// `other`, a later change of the same step, joined to it.
+    fn join(slot: &mut Option<Self>, other: Option<Self>) {
+        let Some(mut other) = other else { return };
+        match slot {
+            None => *slot = Some(other),
+            Some(first) => {
+                first.value.exchange(&mut other.value, other.changed & !first.changed);
+                first.changed |= other.changed;
+            }
+        }
+    }
+}
+
 /// The map but its save points, as a step to undo keeps it.
 #[derive(Debug)]
 struct Whole {
-    meta: crate::world::WorldMeta,
-    registry: crate::registry::Registry,
+    meta: Kept<WorldMeta>,
+    registry: Kept<Registry>,
     dims: Vec<Dimension>,
 }
 
 impl Whole {
-    /// Put `self` in place in `world` and return what was there.
-    fn swap(self, world: &mut World) -> Whole {
-        let mut dims = self.dims;
+    /// Put these settings, registry and dimensions in place in `world`, as a
+    /// step: what was there, to undo.
+    fn new(meta: WorldMeta, registry: Registry, dims: Vec<Dimension>, world: &mut World) -> Whole {
+        Whole { meta: Kept::new(meta, &mut world.meta), registry: Kept::new(registry, &mut world.registry), dims: Self::swap_dims(dims, world) }
+    }
+
+    fn swap_dims(mut dims: Vec<Dimension>, world: &mut World) -> Vec<Dimension> {
         for dim in &mut dims {
             for level in &mut dim.levels {
                 level.mark_all_dirty();
             }
+            dim.voxels.touched.stop();
         }
-        Whole {
-            meta: std::mem::replace(&mut world.meta, self.meta),
-            registry: std::mem::replace(&mut world.registry, self.registry),
-            dims: std::mem::replace(&mut world.dims, dims),
-        }
+        std::mem::replace(&mut world.dims, dims)
+    }
+
+    /// Put `self` in place in `world` and return what was there.
+    fn swap(self, world: &mut World) -> Whole {
+        Whole { meta: self.meta.swap(&mut world.meta), registry: self.registry.swap(&mut world.registry), dims: Self::swap_dims(self.dims, world) }
     }
 }
 
@@ -228,9 +359,10 @@ impl History {
         }
         let step = self.open.as_mut().expect("begun above");
         let sea = world.meta.sea_level.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
+        let seed = world.meta.seed as u64;
         let dim = &mut world.dims[step.dim];
         assert!(level < dim.levels.len(), "no such level");
-        Edit { dim, step, level, locks: &self.locks, sea }
+        Edit { dim, step, level, locks: &self.locks, sea, seed }
     }
 
     /// Undo the open step, as far as it went, and drop it: after an error
@@ -254,16 +386,16 @@ impl History {
             return copy;
         };
         if let Some(whole) = &step.whole {
-            copy.meta = whole.meta.clone();
-            copy.registry = whole.registry.clone();
+            whole.meta.clone().swap(&mut copy.meta);
+            whole.registry.clone().swap(&mut copy.registry);
             copy.dims = whole.dims.clone();
             return copy;
         }
         if let Some(meta) = &step.meta {
-            copy.meta = (**meta).clone();
+            meta.clone().swap(&mut copy.meta);
         }
         if let Some(registry) = &step.registry {
-            copy.registry = (**registry).clone();
+            registry.clone().swap(&mut copy.registry);
         }
         let Some(dim) = copy.dims.get_mut(step.dim) else {
             return copy;
@@ -345,6 +477,54 @@ impl History {
         Some(label)
     }
 
+    /// The number of the last step done, if any.
+    pub fn last_id(&self) -> Option<u64> {
+        self.undo.last().map(|s| s.id)
+    }
+
+    /// Make the last step done part of the one before it, numbered
+    /// `before`, as one step to undo under that one's label: what a
+    /// gesture set off when it was done (a village built again where it
+    /// was moved). Nothing is joined unless the step before is `before`,
+    /// both are of one dimension and neither holds the whole level stack
+    /// or map. Returns whether they were joined.
+    pub fn join_last(&mut self, before: u64) -> bool {
+        self.commit();
+        let n = self.undo.len();
+        if n < 2 || self.undo[n - 2].id != before {
+            return false;
+        }
+        let (a, b) = (&self.undo[n - 2], &self.undo[n - 1]);
+        if a.dim != b.dim || a.structure.is_some() || b.structure.is_some() || a.whole.is_some() || b.whole.is_some() {
+            return false;
+        }
+        let b = self.undo.pop().expect("two steps");
+        let a = self.undo.last_mut().expect("two steps");
+        // What the first touched keeps its pre-image; what only the second
+        // did, the second's.
+        for (level, pos, blob) in b.tiles {
+            if a.seen.insert((level, pos)) {
+                a.tiles.push((level, pos, blob));
+            }
+        }
+        for (pos, chunk) in b.voxels {
+            if a.voxel_seen.insert(pos) {
+                a.voxels.push((pos, chunk));
+            }
+        }
+        a.selection = a.selection.take().or(b.selection);
+        a.caves = a.caves.take().or(b.caves);
+        a.placed = a.placed.take().or(b.placed);
+        a.areas = a.areas.take().or(b.areas);
+        a.settlements = a.settlements.take().or(b.settlements);
+        a.forest = a.forest.take().or(b.forest);
+        Kept::join(&mut a.meta, b.meta);
+        Kept::join(&mut a.registry, b.registry);
+        let joined = std::mem::replace(a, Step::new(String::new(), 0)).measure();
+        *self.undo.last_mut().expect("two steps") = joined;
+        true
+    }
+
     /// Redo the last undone step. Returns its label.
     pub fn redo(&mut self, world: &mut World) -> Option<String> {
         self.commit();
@@ -405,7 +585,7 @@ impl History {
         }
         self.begin(label, 0);
         let step = self.open.as_mut().expect("just begun");
-        step.meta = Some(Box::new(std::mem::replace(&mut world.meta, meta)));
+        step.meta = Some(Kept::new(meta, &mut world.meta));
         self.commit()
     }
 
@@ -419,7 +599,7 @@ impl History {
         }
         self.begin(label, 0);
         let step = self.open.as_mut().expect("just begun");
-        step.registry = Some(Box::new(std::mem::replace(&mut world.registry, registry)));
+        step.registry = Some(Kept::new(registry, &mut world.registry));
         self.commit()
     }
 
@@ -431,12 +611,10 @@ impl History {
             return;
         };
         if let Some(meta) = meta.filter(|m| *m != world.meta) {
-            let old = std::mem::replace(&mut world.meta, meta);
-            step.meta.get_or_insert(Box::new(old));
+            Kept::join(&mut step.meta, Some(Kept::new(meta, &mut world.meta)));
         }
         if let Some(registry) = registry.filter(|r| *r != world.registry) {
-            let old = std::mem::replace(&mut world.registry, registry);
-            step.registry.get_or_insert(Box::new(old));
+            Kept::join(&mut step.registry, Some(Kept::new(registry, &mut world.registry)));
         }
     }
 
@@ -449,16 +627,11 @@ impl History {
         meta.name = world.meta.name.clone();
         // A point made before the map had its identifier has none.
         meta.map_id = world.meta.map_id.or(meta.map_id);
-        let whole = Whole {
-            meta,
-            registry: point.registry.clone(),
-            dims: point.dims.clone(),
-        };
         // The map as it is, cold, to undo it.
         let before = world.snapshot();
         world.dims = before.dims;
         let step = self.open.as_mut().expect("just begun");
-        step.whole = Some(Box::new(whole.swap(world)));
+        step.whole = Some(Box::new(Whole::new(meta, point.registry.clone(), point.dims.clone(), world)));
         self.commit();
     }
 
@@ -466,8 +639,9 @@ impl History {
     /// of dimension `dim` back as `point` holds them, as one step to undo
     /// labelled `label`: every column of each level (heights, water,
     /// terrain, biome, layers, caves, streams), the blocks sculpted in 3D,
-    /// and the structures standing wholly within them. The rest of the map
-    /// stays as it is. Returns whether anything changed.
+    /// and the structures, villages, buildings and walls standing wholly
+    /// within them. The rest of the map stays as it is. Returns whether
+    /// anything changed.
     pub fn restore_chunks(&mut self, world: &mut World, point: &World, dim: usize, chunks: &[(i32, i32)], label: impl Into<String>) -> bool {
         use crate::coords::TILE_SIZE;
         let (Some(then), true) = (point.dims.get(dim), dim < world.dims.len()) else { return false };
@@ -523,22 +697,39 @@ impl History {
             }
         }
         // The structures wholly within the chunks: those of the map go,
-        // those of the point come back.
-        let within = |s: &crate::structures::Structure| {
+        // those of the point come back. So do the villages, buildings and
+        // walls, which lay their own again at the next change of any of them.
+        let chosen: HashSet<(i32, i32)> = chunks.iter().copied().collect();
+        let inside = |x0: i32, z0: i32, x1: i32, z1: i32| {
             let c = |b: i32| b.div_euclid(side as i32);
-            (c(s.min[0])..=c(s.max[0])).all(|x| (c(s.min[2])..=c(s.max[2])).all(|z| chunks.contains(&(x, z))))
+            (c(x0)..=c(x1)).all(|x| (c(z0)..=c(z1)).all(|z| chosen.contains(&(x, z))))
         };
-        let now_in = edit.dim().structures.iter().any(|s| within(s));
-        let then_in: Vec<_> = then.structures.iter().filter(|s| within(s)).cloned().collect();
+        let (settlements, gone, back) = settlements_restored(edit.dim(), then, &inside);
+        let within = |s: &crate::structures::Structure, villages: &HashSet<u32>| match s.owner {
+            None => inside(s.min[0], s.min[2], s.max[0], s.max[2]),
+            Some(Item::Village(v)) => villages.contains(&v),
+            // Laid from the settlements.
+            Some(_) => false,
+        };
+        let now_in = edit.dim().structures.iter().any(|s| within(s, &gone));
+        let then_in: Vec<_> = then.structures.iter().filter(|s| within(s, &back)).cloned().collect();
         if now_in || !then_in.is_empty() {
+            let span = edit.dim().span;
             let placed = edit.structures_mut();
-            placed.retain(|s| !within(s));
-            for s in then_in {
-                if !placed.iter().any(|p| p.id == s.id) {
-                    placed.push(s);
+            placed.retain(|s| !within(s, &gone));
+            for mut s in then_in {
+                if let Some(other) = placed.iter().find(|p| p.id == s.id) {
+                    // The same one, standing elsewhere since: it stays there.
+                    // Another that has its number since: it takes a new one.
+                    if (&other.kind, &other.name, other.seed, other.owner) == (&s.kind, &s.name, s.seed, s.owner) {
+                        continue;
+                    }
+                    Arc::make_mut(&mut s).id = span.next(placed.iter().map(|p| p.id), || crate::structures::next_id(placed));
                 }
+                placed.push(s);
             }
         }
+        edit.set_settlements(settlements);
         self.commit()
     }
 
@@ -547,12 +738,11 @@ impl History {
     /// `label`. The map keeps its save points.
     pub fn replace_world(&mut self, world: &mut World, meta: crate::world::WorldMeta, registry: crate::registry::Registry, dims: Vec<Dimension>, label: impl Into<String>) {
         self.begin(label, 0);
-        let whole = Whole { meta, registry, dims };
         // The map as it is, cold, to undo it.
         let before = world.snapshot();
         world.dims = before.dims;
         let step = self.open.as_mut().expect("just begun");
-        step.whole = Some(Box::new(whole.swap(world)));
+        step.whole = Some(Box::new(Whole::new(meta, registry, dims, world)));
         self.commit();
     }
 
@@ -573,9 +763,8 @@ impl History {
         let mut dims = world.dims.clone();
         dims[dim] = dimension;
         let (meta, registry) = settings.unwrap_or_else(|| (world.meta.clone(), world.registry.clone()));
-        let whole = Whole { meta, registry, dims };
         let step = self.open.as_mut().expect("just begun");
-        step.whole = Some(Box::new(whole.swap(world)));
+        step.whole = Some(Box::new(Whole::new(meta, registry, dims, world)));
         self.commit();
     }
 
@@ -587,9 +776,9 @@ impl History {
         // The map as it is, cold, to undo it: its tiles shared, not copied.
         let before = world.snapshot();
         world.dims = before.dims;
-        let whole = Whole { meta, registry, dims: world.dims.clone() };
+        let dims = world.dims.clone();
         let step = self.open.as_mut().expect("just begun");
-        step.whole = Some(Box::new(whole.swap(world)));
+        step.whole = Some(Box::new(Whole::new(meta, registry, dims, world)));
         self.commit();
     }
 
@@ -600,6 +789,58 @@ impl History {
     }
 }
 
+/// The villages, buildings and walls of `now` with those standing wholly
+/// `inside` (west, north, east, south, in blocks) put back as `then` has
+/// them, and the numbers of the villages gone and come back so. One that
+/// stands partly out of there, in either, stays as it is now.
+fn settlements_restored(now: &Dimension, then: &Dimension, inside: &dyn Fn(i32, i32, i32, i32) -> bool) -> (Settlements, HashSet<u32>, HashSet<u32>) {
+    // Where a village stands: what is built of it, else its outline.
+    let village = |dim: &Dimension, v: &Village| match dim.structures.iter().find(|s| s.owner == Some(Item::Village(v.id))) {
+        Some(s) => inside(s.min[0], s.min[2], s.max[0], s.max[2]),
+        None => crate::settlements::bounds(&v.outline).is_some_and(|f| inside(f.min[0], f.min[1], f.max[0], f.max[1])),
+    };
+    let building = |b: &Building| {
+        let f = b.footprint();
+        inside(f.min[0], f.min[1], f.max[0], f.max[1])
+    };
+    let wall = |w: &Wall| w.footprint().is_some_and(|f| inside(f.min[0], f.min[1], f.max[0], f.max[1]));
+    let mut out = (*now.settlements).clone();
+    let old = &then.settlements;
+
+    let gone: HashSet<u32> = out.villages.iter().filter(|v| village(now, v) && old.village(v.id).is_none_or(|v| village(then, v))).map(|v| v.id).collect();
+    out.villages.retain(|v| !gone.contains(&v.id));
+    let villages: Vec<Village> = old.villages.iter().filter(|v| village(then, v) && out.village(v.id).is_none()).cloned().collect();
+    let back = villages.iter().map(|v| v.id).collect();
+    out.villages.extend(villages);
+    out.buildings.retain(|b| !building(b) || old.building(b.id).is_some_and(|b| !building(b)));
+    let buildings: Vec<Building> = old.buildings.iter().filter(|b| building(b) && out.building(b.id).is_none()).cloned().collect();
+    out.buildings.extend(buildings);
+    out.walls.retain(|w| !wall(w) || old.wall(w.id).is_some_and(|w| !wall(w)));
+    let walls: Vec<Wall> = old.walls.iter().filter(|w| wall(w) && out.wall(w.id).is_none()).cloned().collect();
+    out.walls.extend(walls);
+    out.next_id = out.next_id.max(old.next_id);
+
+    // Of a village or a district that is not there: on its own.
+    let known: HashSet<u32> = out.villages.iter().map(|v| v.id).collect();
+    let districts: HashSet<u32> = out.villages.iter().flat_map(|v| v.districts.iter().map(|d| d.id)).collect();
+    for b in &mut out.buildings {
+        b.village = b.village.filter(|v| known.contains(v));
+        b.district = b.district.filter(|d| districts.contains(d));
+    }
+    for w in &mut out.walls {
+        w.village = w.village.filter(|v| known.contains(v));
+    }
+    // In the order they had: the same ones back make no change.
+    let place = |id: u32, list: &[u32]| list.iter().position(|&k| k == id).unwrap_or(usize::MAX);
+    let ids: Vec<u32> = now.settlements.villages.iter().map(|v| v.id).collect();
+    out.villages.sort_by_key(|v| place(v.id, &ids));
+    let ids: Vec<u32> = now.settlements.buildings.iter().map(|b| b.id).collect();
+    out.buildings.sort_by_key(|b| place(b.id, &ids));
+    let ids: Vec<u32> = now.settlements.walls.iter().map(|w| w.id).collect();
+    out.walls.sort_by_key(|w| place(w.id, &ids));
+    (out, gone, back)
+}
+
 /// Apply a step's pre-images and return the step that reverses it.
 fn swap(step: Step, world: &mut World) -> Step {
     let mut inverse = Step::new(step.label, step.dim);
@@ -608,10 +849,10 @@ fn swap(step: Step, world: &mut World) -> Step {
         return inverse;
     }
     if let Some(meta) = step.meta {
-        inverse.meta = Some(Box::new(std::mem::replace(&mut world.meta, *meta)));
+        inverse.meta = Some(meta.swap(&mut world.meta));
     }
     if let Some(registry) = step.registry {
-        inverse.registry = Some(Box::new(std::mem::replace(&mut world.registry, *registry)));
+        inverse.registry = Some(registry.swap(&mut world.registry));
     }
     let Some(dim) = world.dims.get_mut(step.dim) else {
         return inverse;
@@ -711,12 +952,19 @@ pub struct Edit<'a> {
     locks: &'a crate::registry::Locks,
     /// The world's sea level (its water's default level).
     sea: i16,
+    /// The world's seed, which the blocks of its terrains' mixes go by.
+    seed: u64,
 }
 
 impl Edit<'_> {
     /// The world's sea level: the level of the water a new tile has.
     pub fn sea_level(&self) -> i16 {
         self.sea
+    }
+
+    /// The world's seed.
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     pub fn dim(&self) -> &Dimension {
@@ -1221,7 +1469,6 @@ impl Edit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::WorldMeta;
 
     const POS: TilePos = TilePos::new(0, 0);
 
@@ -1345,6 +1592,56 @@ mod tests {
         h.commit();
         assert!(!h.can_redo());
         assert_eq!(h.undo_label(), Some("B"));
+    }
+
+    /// Undone, a change of settings puts back what it changed, and leaves
+    /// what changed since with no step of its own (the terrain graph, the
+    /// version the map stands on, a layer renamed).
+    #[test]
+    fn undoing_settings_leaves_what_changed_since() {
+        let mut w = world();
+        let mut h = History::default();
+        let meta = WorldMeta { sea_level: 40, ..w.meta.clone() };
+        let mut registry = w.registry.clone();
+        registry.terrains[0].name = "Turf".into();
+        let grass = w.registry.terrains[0].name.clone();
+        h.replace_settings(&mut w, meta, registry, "Settings");
+        let mut spawn = w.meta.clone();
+        spawn.spawn = [5, 70, 5];
+        h.set_meta(&mut w, "Spawn", spawn);
+
+        w.meta.terrain_graph = Some(serde_json::json!({ "nodes": 3 }));
+        w.meta.head = Some(crate::versions::Id::random());
+        w.registry.covers[0].name = "Frost".into();
+        let (graph, head) = (w.meta.terrain_graph.clone(), w.meta.head);
+        let since = |w: &World| (w.meta.terrain_graph.clone(), w.meta.head, w.registry.covers[0].name.clone()) == (graph.clone(), head, "Frost".into());
+
+        h.undo(&mut w);
+        assert!(w.meta.spawn != [5, 70, 5] && since(&w));
+        h.undo(&mut w);
+        assert_eq!((w.meta.sea_level, &w.registry.terrains[0].name), (WorldMeta::default().sea_level, &grass));
+        assert!(since(&w), "what changed since the step is kept");
+        h.redo(&mut w);
+        h.redo(&mut w);
+        assert_eq!((w.meta.sea_level, w.registry.terrains[0].name.as_str(), w.meta.spawn), (40, "Turf", [5, 70, 5]));
+        assert!(since(&w));
+    }
+
+    /// Two changes of settings in one step: each field goes back to what it
+    /// was before the step, whichever changed it.
+    #[test]
+    fn settings_changed_twice_in_a_step_go_back() {
+        let mut w = world();
+        let mut h = History::default();
+        let before = w.meta.clone();
+        h.begin("Both", 0);
+        h.set_settings(&mut w, Some(WorldMeta { sea_level: 40, ..before.clone() }), None);
+        h.set_settings(&mut w, Some(WorldMeta { sea_level: 30, seed: 9, ..before.clone() }), None);
+        h.commit();
+        h.undo(&mut w);
+        assert_eq!(w.meta, before);
+        h.redo(&mut w);
+        assert_eq!((w.meta.sea_level, w.meta.seed), (30, 9));
     }
 
     #[test]

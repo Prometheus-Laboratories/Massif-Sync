@@ -4,7 +4,7 @@
 
 use fastanvil::biome::Biome;
 use fastanvil::{Chunk, JavaChunk, Region};
-use massif_anvil::{Era, ExportError, ExportOptions, Progress, Target, export};
+use massif_anvil::{Era, ExportError, ExportOptions, Progress, Surroundings, Target, export};
 use massif_core::compose::{Materializer, TileStack};
 use massif_core::coords::local_index;
 use massif_core::generate::{GenParams, Landform, generate};
@@ -106,8 +106,8 @@ fn region_dir(dir: &Path) -> PathBuf {
 }
 
 /// A chunk as fastanvil reads it: the block states of 26.3 (`id` and
-/// `properties`) under the names they had before (`Name` and `Properties`),
-/// which fastanvil knows.
+/// `properties`) and the status of 26.4 (`status`) under the names they had
+/// before (`Name`, `Properties` and `Status`), which fastanvil knows.
 fn as_fastanvil_reads(data: &[u8]) -> Vec<u8> {
     use fastnbt::Value;
     let mut root: Value = fastnbt::from_bytes(data).unwrap();
@@ -115,9 +115,31 @@ fn as_fastanvil_reads(data: &[u8]) -> Vec<u8> {
     if !matches!(chunk.get("DataVersion"), Some(Value::Int(v)) if *v >= 5006) {
         return data.to_vec();
     }
+    if let Some(status) = chunk.remove("status") {
+        chunk.insert("Status".into(), status);
+    }
     if let Some(Value::List(sections)) = chunk.get_mut("sections") {
         for section in sections {
             let Value::Compound(section) = section else { continue };
+            // 26.4's biome of each block, by cells as before.
+            if let Some(Value::Compound(biomes)) = section.get_mut("biomes") {
+                let n = match biomes.get("palette") {
+                    Some(Value::List(p)) => p.len(),
+                    _ => 0,
+                };
+                if let Some(Value::LongArray(data)) = biomes.get_mut("data")
+                    && data.len() >= 64
+                {
+                    let bits = (usize::BITS - (n - 1).leading_zeros()) as usize;
+                    let (per, mask) = (64 / bits, (1u64 << bits) - 1);
+                    let mut cells = vec![0i64; 64usize.div_ceil(per)];
+                    for c in 0..64 {
+                        let i = ((c >> 4) * 4 * 16 + (c >> 2 & 3) * 4) * 16 + (c & 3) * 4;
+                        cells[c / per] |= ((data[i / per] as u64 >> (i % per * bits) & mask) << (c % per * bits)) as i64;
+                    }
+                    *data = fastnbt::LongArray::new(cells);
+                }
+            }
             let Some(Value::Compound(states)) = section.get_mut("block_states") else { continue };
             let Some(Value::List(palette)) = states.get_mut("palette") else { continue };
             for entry in palette {
@@ -556,7 +578,7 @@ fn ores_keep_to_their_biomes() {
 fn every_era_gets_its_own_chunks() {
     let mut world = build_world();
     let snapshot = world.snapshot();
-    for name in ["26.3", "1.21.4", "1.19.2", "1.17.1", "1.16.5", "1.15.2", "1.14.4", "1.12.2", "1.8.9"] {
+    for name in ["26.4", "26.3", "1.21.4", "1.19.2", "1.17.1", "1.16.5", "1.15.2", "1.14.4", "1.12.2", "1.8.9"] {
         let target = Target::release(name).unwrap();
         let dir = temp_dir(&format!("era-{name}"));
         let options = ExportOptions {
@@ -639,6 +661,27 @@ fn every_era_gets_its_own_chunks() {
     }
 }
 
+/// Two data packs of the same name, from two folders, are both in the
+/// world, each whole and enabled.
+#[test]
+fn two_data_packs_of_one_name_are_both_kept() {
+    let root = std::env::temp_dir().join(format!("massif-two-packs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let packs: Vec<_> = ["a", "b"].iter().map(|d| root.join(d).join("pack.zip")).collect();
+    for p in &packs {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, p.to_string_lossy().as_bytes()).unwrap();
+    }
+    let mut world = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Flat, ..GenParams::default() });
+    let options = ExportOptions { datapacks: packs.clone(), ..ExportOptions::default() };
+    let dir = root.join("world");
+    export(&world.snapshot(), &dir, &options, &Progress::default()).unwrap();
+    for (p, name) in packs.iter().zip(["pack.zip", "pack (2).zip"]) {
+        assert_eq!(std::fs::read(dir.join("datapacks").join(name)).unwrap(), p.to_string_lossy().as_bytes(), "{name}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn test_exports_datapacks_and_settings() {
     let mut world = build_world();
@@ -712,6 +755,91 @@ fn export_refuses_to_clobber_and_can_be_cancelled() {
     assert!(matches!(err, ExportError::Cancelled), "{err}");
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An export over a world that does not end (cancelled, an extension's
+/// error, a data pack that is gone) leaves every file of that world as it
+/// was, and none of its own; one that ends gives the files of an export into
+/// a new folder, a data pack taken from the very world replaced included.
+#[test]
+fn an_export_over_a_world_keeps_it_until_it_is_done() {
+    use massif_anvil::hooks::{ChunkHook, ChunkView, Hooks};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+    struct Fails(AtomicUsize);
+    impl ChunkHook for Fails {
+        fn name(&self) -> &str {
+            "Fails"
+        }
+        fn chunk(&self, _: &ChunkView) -> Result<Vec<(String, massif_anvil::hooks::Tag)>, String> {
+            // After some regions are written.
+            if self.0.fetch_add(1, Ordering::Relaxed) < 1500 { Ok(Vec::new()) } else { Err("stopped".into()) }
+        }
+    }
+    fn files(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                files(root, &path, out);
+            } else {
+                let mut bytes = std::fs::read(&path).unwrap();
+                if path.extension().is_some_and(|e| e == "mca") && bytes.len() >= 8192 {
+                    // When each chunk was written.
+                    bytes[4096..8192].fill(0);
+                }
+                out.insert(path.strip_prefix(root).unwrap().to_owned(), bytes);
+            }
+        }
+    }
+    let all = |dir: &Path| {
+        let mut out = BTreeMap::new();
+        files(dir, dir, &mut out);
+        out
+    };
+    // Region files on both sides of the axes: several are written.
+    let world = generate(&GenParams { tiles_x: 8, tiles_z: 8, min_y: -64, max_y: 512, ..GenParams::default() }).snapshot();
+    let dir = temp_dir("keeps");
+    let pack = dir.join("datapacks/mine");
+    let put = |file: &str, text: &str| {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), text).unwrap();
+    };
+    for (file, text) in [("region/r.0.0.mca", "built in"), ("region/r.40.40.mca", "far"), ("entities/r.0.0.mca", "villagers"), ("playerdata/me.dat", "me"), ("level.dat", "level"), ("datapacks/mine/pack.mcmeta", "{}")] {
+        put(file, text);
+    }
+    let before = all(&dir);
+    let options = ExportOptions { overwrite: true, datapacks: vec![pack.clone()], ..ExportOptions::default() };
+
+    let progress = Progress::default();
+    progress.cancel.store(true, Ordering::Relaxed);
+    let err = export(&world, &dir, &options, &progress).unwrap_err();
+    assert!(matches!(err, ExportError::Cancelled), "{err}");
+    assert!(all(&dir) == before, "cancelled");
+
+    let failing = ExportOptions { hooks: Hooks(vec![std::sync::Arc::new(Fails(AtomicUsize::new(0)))]), ..options.clone() };
+    let err = export(&world, &dir, &failing, &Progress::default()).unwrap_err().to_string();
+    assert!(all(&dir) == before, "an extension's error");
+    assert!(err.contains("stopped") && err.ends_with("the world already there was not changed"), "{err}");
+
+    let gone = ExportOptions { datapacks: vec![dir.join("no such pack.zip")], ..options.clone() };
+    export(&world, &dir, &gone, &Progress::default()).unwrap_err();
+    assert!(all(&dir) == before, "a data pack that is gone");
+
+    let fresh = temp_dir("keeps-fresh");
+    export(&world, &fresh, &options, &Progress::default()).unwrap();
+    let mut expected = all(&fresh);
+    expected.insert("playerdata/me.dat".into(), b"me".to_vec());
+    export(&world, &dir, &options, &Progress::default()).unwrap();
+    let mut done = all(&dir);
+    // The time of the export is in it.
+    assert_ne!(done.remove(Path::new("level.dat")).unwrap(), b"level");
+    expected.remove(Path::new("level.dat"));
+    assert_eq!(done.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+    assert!(done == expected, "the files of a new export");
+    assert!(done.keys().filter(|p| p.starts_with("region")).count() > 1);
+    for d in [dir, fresh] {
+        std::fs::remove_dir_all(d).unwrap();
+    }
 }
 
 /// A map taller than the game's limits: its sections go as high as it does,
@@ -1279,6 +1407,66 @@ fn objects_are_placed_by_their_own_rules() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A tree of the map's stands whole among what a village sows on the ground
+/// it leaves wild: the grass gives way to its trunk and its vine, with no
+/// half of a plant left.
+#[test]
+fn trees_stand_among_what_a_village_sows() {
+    use massif_core::settlements::{Item, structure_of};
+    let mut w = generate(&GenParams { tiles_x: 2, tiles_z: 2, seed: 7, ..GenParams::default() });
+    let k = w.registry.objects.len() as u32;
+    w.registry.objects.push(little_oak());
+    let mut layer = ObjectLayerDef::new("Oaks", &[k], &w.registry);
+    (layer.spacing, layer.density, layer.soil_only) = (12, 1.0, false);
+    let n = w.registry.add_object_layer(layer);
+    let mut h = History::default();
+    h.begin("oaks", 0);
+    {
+        let mut e = h.edit(&mut w, 0);
+        ops::set_height(&mut e, &hard(60.0), 0.0, 0.0, 90.0, Surface::Top);
+        ops::paint_objects(&mut e, &hard(30.0), 0.0, 0.0, n, 1);
+    }
+    h.commit();
+    // Tall grass on coarse dirt, 72 blocks a side.
+    let sown: Vec<([i32; 3], &str)> = (-36..36).flat_map(|z| (-36..36).flat_map(move |x| [([x, 89, z], "minecraft:coarse_dirt"), ([x, 90, z], "minecraft:tall_grass[half=lower]"), ([x, 91, z], "minecraft:tall_grass[half=upper]")])).collect();
+    let mut village = structure_of(1, "Village", Item::Village(1), &sown);
+    village.wild = (-36..36).map(|z| [-36, z, 72]).collect();
+    w.dims[0].structures.push(std::sync::Arc::new(village));
+    let snapshot = w.snapshot();
+    let def = &w.registry.objects[k as usize];
+    let dim = &w.dims[0];
+    let mat = Materializer::new(&w.registry, w.meta.seed, dim.min_y);
+    let mut placements = Vec::new();
+    for pos in [TilePos::new(-1, -1), TilePos::new(0, -1), TilePos::new(-1, 0), TilePos::new(0, 0)] {
+        let stack = TileStack::new(dim, pos, true).unwrap();
+        placements.extend(massif_core::objects::tile_placements(&w.registry, &mat, w.meta.seed as u64, false, &stack, pos));
+    }
+    assert!(placements.len() >= 8, "{} oaks", placements.len());
+    let dir = temp_dir("trees-in-a-village");
+    export(&snapshot, &dir, &ExportOptions { target: Target::release("1.21.11").unwrap(), ..ExportOptions::default() }, &Progress::default()).unwrap();
+    let mut r = Reader::new(&dir);
+    for p in &placements {
+        for by in 1..4 {
+            let (x, y, z) = p.world(def, 2, by, 2);
+            assert_eq!(r.block(x, y, z), "minecraft:oak_log", "{p:?} at {y}");
+        }
+        // The vine beside the trunk, over the block the grass left.
+        let (x, y, z) = p.world(def, 3, 2, 2);
+        assert_eq!((r.block(x, y, z).as_str(), r.block(x, y - 1, z).as_str()), ("minecraft:vine", "minecraft:air"), "{p:?}");
+    }
+    // The village's elsewhere.
+    let mut grass = 0;
+    for x in -30..30 {
+        if placements.iter().all(|p| !p.bounds(def).contains(x, 7)) {
+            assert_eq!(r.block(x, 89, 7), "minecraft:coarse_dirt");
+            assert_eq!((r.state(x, 90, 7).as_str(), r.state(x, 91, 7).as_str()), ("minecraft:tall_grass|half=lower", "minecraft:tall_grass|half=upper"));
+            grass += 1;
+        }
+    }
+    assert!(grass > 10, "{grass} columns of grass");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Objects of a layer painted across the border of two tiles stand whole,
 /// turned and mirrored, in every chunk they reach.
 #[test]
@@ -1427,7 +1615,8 @@ fn the_height_pack_has_each_versions_overworld() {
         ("1.21.11", &["attributes", "timelines"][..], &["has_ender_dragon_fight", "effects", "ultrawarm"][..]),
         ("26.1", &["attributes", "has_ender_dragon_fight", "default_clock"][..], &["effects"][..]),
         ("26.2", &["has_ender_dragon_fight"][..], &[][..]),
-        ("26.3", &["has_ender_dragon_fight", "minecraft:gameplay/straw_bed_rule"][..], &[][..]),
+        ("26.3", &["has_ender_dragon_fight", "minecraft:gameplay/straw_bed_rule"][..], &["minecraft:visual/has_sky_occluder"][..]),
+        ("26.4", &["minecraft:gameplay/straw_bed_rule", "minecraft:visual/has_sky_occluder"][..], &[][..]),
     ] {
         let json = overworld_type(&Target::release(name).unwrap(), -128, 1152);
         let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{name}: {e}\n{json}"));
@@ -1979,11 +2168,23 @@ fn save_points_leave_the_export_unchanged() {
     std::fs::remove_dir_all(&plain).unwrap();
 }
 
+/// The blocks 26.4 brought, but for icicles and ice crystals, which need
+/// something to hang from.
+#[rustfmt::skip]
+const NEW_IN_26_4: [&str; 23] = [
+    "brittle_ice[age=0]", "calcite_pillar[axis=x]", "calcite_slab[type=top,waterlogged=false]", "calcite_stairs[facing=east,half=top,shape=straight,waterlogged=false]", "calcite_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]",
+    "chiseled_packed_ice", "chiseled_soulshale", "packed_ice_bricks", "packed_ice_brick_slab[type=top,waterlogged=false]", "packed_ice_brick_stairs[facing=east,half=top,shape=straight,waterlogged=false]", "packed_ice_brick_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]",
+    "polished_calcite", "polished_calcite_slab[type=top,waterlogged=false]", "polished_calcite_stairs[facing=east,half=top,shape=straight,waterlogged=false]", "polished_calcite_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]",
+    "polished_calcite_bricks", "polished_calcite_brick_slab[type=top,waterlogged=false]", "polished_calcite_brick_stairs[facing=east,half=top,shape=straight,waterlogged=false]", "polished_calcite_brick_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]",
+    "snow_bricks", "snow_brick_slab[type=top,waterlogged=false]", "snow_brick_stairs[facing=east,half=top,shape=straight,waterlogged=false]", "snow_brick_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]",
+];
+
 /// A map of things later versions added or renamed: ground of mud (1.19),
 /// tuff bricks (1.21), pale moss (1.21.4) and sulfur (26.2); plants under
 /// grass's old name, pink petals (1.20), leaf litter (1.21.5) and golden
 /// dandelions (26.1); posts of chain (renamed iron chain in 1.21.9), cherry
-/// planks and poplar logs (26.3); cherry groves and pale gardens.
+/// planks and poplar logs (26.3); every block of 26.4 under the ground;
+/// cherry groves, pale gardens and ice caves.
 fn newer_world() -> World {
     let mut w = generate(&GenParams {
         tiles_x: 2,
@@ -1997,7 +2198,8 @@ fn newer_world() -> World {
     let ground: Vec<_> = ["minecraft:mud", "minecraft:tuff_bricks", "minecraft:pale_moss_block", "minecraft:sulfur"].iter().map(|b| (reg.intern_block(b, [90; 3]), 1)).collect();
     let mut terrain = reg.terrains[reg.terrain_by_name("Grass").unwrap().index()].clone();
     terrain.name = "Newer ground".into();
-    terrain.strata = vec![massif_core::registry::Stratum { blocks: ground, depth: (3, 3), mix: Default::default() }];
+    let under: Vec<_> = NEW_IN_26_4.iter().map(|b| (reg.intern_block(&format!("minecraft:{b}"), [90; 3]), 1)).collect();
+    terrain.strata = [ground, under].map(|blocks| massif_core::registry::Stratum { blocks, depth: (3, 3), mix: Default::default() }).to_vec();
     terrain.submerged_top = None;
     reg.terrains.push(terrain);
     let terrain = TerrainId((reg.terrains.len() - 1) as _);
@@ -2017,6 +2219,7 @@ fn newer_world() -> World {
     layer.density = 1.0;
     layer.soil_only = false;
     let posts = reg.add_object_layer(layer);
+    let ice = reg.intern_biome(massif_core::registry::BiomeDef { id: "minecraft:ice_caves".into(), name: "Ice Caves".into(), color: [168, 200, 240], foliage: None, grass: None, group: Default::default() });
     let (cherry, pale) = (reg.biome_by_id("minecraft:cherry_grove").unwrap(), reg.biome_by_id("minecraft:pale_garden").unwrap());
     let mut h = History::default();
     h.begin("newer", 0);
@@ -2028,6 +2231,7 @@ fn newer_world() -> World {
         ops::paint_objects(&mut e, &hard(40.0), 0.0, 0.0, posts, 3);
         ops::paint_biome(&mut e, &hard(40.0), -64.0, -64.0, cherry, 4);
         ops::paint_biome(&mut e, &hard(40.0), 64.0, 64.0, pale, 5);
+        ops::paint_biome(&mut e, &hard(40.0), -64.0, 64.0, ice, 6);
     }
     h.commit();
     w
@@ -2049,7 +2253,7 @@ fn chunk_values(dir: &Path) -> Vec<HashMap<String, fastnbt::Value>> {
     chunks
 }
 
-/// From 1.18.2 to 26.3, each version gets chunks as it writes them itself:
+/// From 1.18.2 to 26.4.1, each version gets chunks as it writes them itself:
 /// its own data version and status, the keys it reads, and only blocks and
 /// biomes it has, under the names it gives them, so the game loads them
 /// without upgrading anything.
@@ -2057,7 +2261,7 @@ fn chunk_values(dir: &Path) -> Vec<HashMap<String, fastnbt::Value>> {
 fn chunks_are_each_versions_own() {
     let mut world = newer_world();
     let snapshot = world.snapshot();
-    let versions = ["1.18.2", "1.19.2", "1.19.4", "1.20.1", "1.20.4", "1.20.6", "1.21.1", "1.21.4", "1.21.5", "1.21.8", "1.21.11", "26.1.2", "26.2", "26.3"];
+    let versions = ["1.18.2", "1.19.2", "1.19.4", "1.20.1", "1.20.4", "1.20.6", "1.21.1", "1.21.4", "1.21.5", "1.21.8", "1.21.11", "26.1.2", "26.2", "26.3", "26.4", "26.4.1"];
     for name in versions {
         let target = Target::release(name).unwrap();
         let dir = temp_dir(&format!("native-{name}"));
@@ -2065,18 +2269,22 @@ fn chunks_are_each_versions_own() {
         export(&snapshot, &dir, &options, &Progress::default()).unwrap();
         let chunks = chunk_values(&dir);
         assert_eq!(chunks.len(), 256, "{name}");
+        let at_least = |since: &str| target.data_version >= Target::release(since).unwrap().data_version;
         let mut blocks: HashMap<String, String> = HashMap::new();
         let mut biomes = std::collections::BTreeSet::new();
+        let mut mixed = 0;
         for chunk in &chunks {
-            let mut keys: Vec<&str> = chunk.keys().map(String::as_str).collect();
+            // 26.4 skips a chunk whose status goes by its old name.
+            let status = if at_least("26.4") { "status" } else { "Status" };
+            assert_eq!(chunk.get(status), Some(&fastnbt::Value::String(target.full_status().into())), "{name}");
+            let mut keys: Vec<&str> = chunk.keys().map(String::as_str).filter(|k| *k != status).collect();
             keys.sort();
             assert_eq!(
                 keys,
-                ["DataVersion", "Heightmaps", "InhabitedTime", "LastUpdate", "Status", "block_entities", "block_ticks", "fluid_ticks", "isLightOn", "sections", "structures", "xPos", "yPos", "zPos"],
+                ["DataVersion", "Heightmaps", "InhabitedTime", "LastUpdate", "block_entities", "block_ticks", "fluid_ticks", "isLightOn", "sections", "structures", "xPos", "yPos", "zPos"],
                 "{name}"
             );
             assert_eq!(chunk["DataVersion"], fastnbt::Value::Int(target.data_version), "{name}");
-            assert_eq!(chunk["Status"], fastnbt::Value::String(target.full_status().into()), "{name}");
             let fastnbt::Value::List(sections) = &chunk["sections"] else { panic!("{name}: sections") };
             for section in sections {
                 let fastnbt::Value::Compound(section) = section else { panic!() };
@@ -2098,12 +2306,25 @@ fn chunks_are_each_versions_own() {
                     blocks.insert(id.clone(), props);
                 }
                 let fastnbt::Value::List(palette) = &biome["palette"] else { panic!() };
+                // As many biomes as the version counts: any other number and
+                // the game drops the chunk.
+                let entries = if at_least("26.4") { 4096usize } else { 64 };
+                match (palette.len(), biome.get("data")) {
+                    (1, data) => assert!(data.is_none(), "{name}"),
+                    (n, Some(fastnbt::Value::LongArray(data))) => {
+                        let bits = usize::BITS - (n - 1).leading_zeros();
+                        assert_eq!(data.len(), entries.div_ceil(64 / bits as usize), "{name}: {n} biomes");
+                        mixed += 1;
+                    }
+                    (n, data) => panic!("{name}: {n} biomes, {data:?}"),
+                }
                 for id in palette {
                     let fastnbt::Value::String(id) = id else { panic!() };
                     biomes.insert(id.clone());
                 }
             }
         }
+        assert!(mixed > 0, "{name}: no section of several biomes to look at");
         // Nothing the version lacks.
         for id in blocks.keys() {
             let short = id.strip_prefix("minecraft:").unwrap_or_else(|| panic!("{name}: {id}"));
@@ -2114,7 +2335,6 @@ fn chunks_are_each_versions_own() {
         }
         // Each thing as the version knows it.
         let has = |id: &str| blocks.contains_key(&format!("minecraft:{id}"));
-        let at_least = |since: &str| target.data_version >= Target::release(since).unwrap().data_version;
         assert_eq!(has("mud"), at_least("1.19"), "{name}");
         assert_eq!(has("coarse_dirt"), !at_least("1.19"), "{name}: mud before 1.19");
         assert_eq!(has("tuff_bricks"), at_least("1.21"), "{name}");
@@ -2136,10 +2356,22 @@ fn chunks_are_each_versions_own() {
         if !at_least("26.3") {
             assert_eq!(blocks.get("minecraft:birch_log").map(String::as_str), Some("axis=y"), "{name}: poplar before 26.3");
         }
+        for block in NEW_IN_26_4 {
+            let (id, props) = block.trim_end_matches(']').split_once('[').unwrap_or((block, ""));
+            assert_eq!(blocks.get(&format!("minecraft:{id}")).map(String::as_str), at_least("26.4").then_some(props), "{name}: {id}");
+        }
+        assert!(has("packed_ice") != at_least("26.4"), "{name}: packed ice in the place of its bricks");
+        assert_eq!(biomes.contains("minecraft:ice_caves"), at_least("26.4"), "{name}");
         assert_eq!(biomes.contains("minecraft:cherry_grove"), at_least("1.20"), "{name}");
         assert_eq!(biomes.contains("minecraft:meadow"), !at_least("1.20"), "{name}");
         assert_eq!(biomes.contains("minecraft:pale_garden"), at_least("1.21.4"), "{name}");
         assert_eq!(biomes.contains("minecraft:dark_forest"), !at_least("1.21.4"), "{name}");
+        // To open in the game itself (tools/ingame_check.py).
+        if let Some(maps) = std::env::var_os("MASSIF_INGAME_MAPS").filter(|_| at_least("26.4")) {
+            let kept = std::path::PathBuf::from(maps).join(format!("newer-{name}"));
+            std::fs::remove_dir_all(&kept).ok();
+            export(&snapshot, &kept, &options, &Progress::default()).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -2760,6 +2992,54 @@ fn smooth_terrain_uses_the_mods_block_families() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A caldera's floor of the game's moss, smoothed with Conquest Reforged
+/// read: the mod has no piece of that block, and the floor stood in whole
+/// steps in the middle of a smoothed map. A bowl whose floor rises an
+/// eighth of a block every four blocks: its layers now follow it to the
+/// eighth, and where it is level with a block, a whole block of the same.
+#[test]
+fn a_floor_of_moss_is_smoothed_with_conquest() {
+    use massif_core::registry::{Mix, Stratum, TerrainDef, TerrainId};
+    let mut world = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Hills, seed: 3, ..GenParams::default() });
+    world.meta.ores.on = false;
+    world.meta.smooth.on = true;
+    let moss = {
+        let reg = &mut world.registry;
+        let b = reg.intern_block("minecraft:moss_block", [84, 95, 49]);
+        reg.terrains.push(TerrainDef { name: "Floor".into(), group: "Test".into(), color: [84, 95, 49], strata: vec![Stratum { blocks: vec![(b, 1)], depth: (3, 5), mix: Mix::Grain }], submerged_top: None, biome_hint: None });
+        TerrainId((reg.terrains.len() - 1) as u16)
+    };
+    let pos = world.dims[0].ground().positions().next().unwrap();
+    let (ox, oz) = pos.origin();
+    let tile = world.dims[0].ground_mut().tile_mut(pos).unwrap();
+    for i in 0..massif_core::TILE_AREA {
+        tile.top.set(i, 64.0 + (i % 128 / 4) as f32 / 8.0);
+        tile.fluid.set(i, massif_core::NO_FLUID);
+        tile.terrain.set(i, moss.0);
+        tile.cover.set(i, 0);
+        tile.objects.set(i, 0);
+    }
+    let base = "conquest:light_green_sphagnum_moss_block";
+    let mods: std::collections::HashMap<String, Vec<String>> = [(base.to_owned(), Vec::new()), (format!("{base}_layer"), vec!["layers".to_owned()])].into_iter().collect();
+    let options = ExportOptions { target: Target::release("1.20.1").unwrap(), mod_blocks: std::sync::Arc::new(mods), ..ExportOptions::default() };
+    let dir = temp_dir("moss-floor");
+    export(&world.snapshot(), &dir, &options, &Progress::default()).unwrap();
+    let mut r = Reader::new(&dir);
+    // The surface of each column, in eighths, from what was written.
+    let mut surface = |x: i32| {
+        let y = (60..72).rev().find(|&y| r.block(ox + x, y, oz + 64) != "minecraft:air").unwrap();
+        let s = r.state(ox + x, y, oz + 64);
+        let n = s.split("layers=").nth(1).map_or(8, |n| n[..1].parse::<i32>().unwrap());
+        assert!(!s.contains("moss_block") || s.contains("light_green"), "one moss all along: {s} at {x}");
+        y * 8 + n
+    };
+    let line: Vec<i32> = (4..124).map(&mut surface).collect();
+    let steepest = line.windows(2).map(|w| (w[1] - w[0]).abs()).max().unwrap();
+    assert!(steepest <= 1, "steps of an eighth at most, not whole blocks: {line:?}");
+    assert!(line[119] - line[0] >= 27, "the slope itself is kept: {line:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Jack: Flood on layered terrain. A lake filled to y 63 over ground
 /// smoothed by eighths (Conquest's limestone slabs): the water reaches the
 /// shallowest step, the piece in place of the top block under the
@@ -2987,7 +3267,7 @@ fn smoothing_over_a_stream_rubbed_out_leaves_no_steps() {
             }
         }
     }
-    assert_eq!(massif_core::streams::migrate(&mut old.dims[0], &old.registry.streams), 1);
+    assert_eq!(massif_core::streams::migrate(&mut old.dims[0], &old.registry.streams, &mut Default::default()), 1);
     {
         let tile = old.dims[0].ground_mut().tile_mut(pos).unwrap();
         for i in 0..massif_core::TILE_AREA {
@@ -3234,8 +3514,9 @@ fn smooth_covers_follow_the_slope_by_eighths() {
             // from intHeight + 1, at least one.
             let eighths = (((h + 1.0 - y1 as f32) * 8.0).round() as i32).max(1);
             let blocks = (eighths + 7) / 8;
-            assert_eq!(r.block(x, y1 - 1, z), "minecraft:grass_block", "the ground whole under the cover at {x}");
+            // Its grass, dirt under layers that hide it, as WorldPainter's.
             let plant = def.growth(x, z, world.meta.seed as u64).unwrap().plant;
+            assert_eq!(r.block(x, y1 - 1, z), if plant == 0 { "minecraft:dirt" } else { "minecraft:grass_block" }, "the ground whole under the cover at {x}");
             for k in 0..blocks {
                 let s = r.state(x, y1 + k, z);
                 if plant == 1 {
@@ -3731,4 +4012,442 @@ fn cover_steep_terrain_paints_any_terrain() {
     assert_eq!(blocks(&mut w, "steep-any-off"), [blue, "minecraft:stone", "minecraft:stone", "minecraft:stone", "minecraft:stone"]);
     w.meta.cover_steep = true;
     assert_eq!(blocks(&mut w, "steep-any-on"), [blue, blue, blue, "minecraft:stone", "minecraft:stone"]);
+}
+
+/// Jack ("the plants just delete the layers"): Conquest Reforged's plants
+/// over its layers, as a WorldPainter map lays them: a cover of
+/// `grass_block_layer` blocks and over it, in the same columns, a cover of
+/// meadow grass two blocks high (WorldPainter needs it so: the plant snaps
+/// down onto the layer). Both are covers of blocks laid on the ground, as
+/// Conquest's grass is no plant the game knows. The layers stay, one plant
+/// stands on them as high as they are, none over it; on bare ground the
+/// grass grows one block high. The game's ferns, which would float, do not
+/// grow on the layers, as before.
+#[test]
+fn conquest_plants_grow_on_the_covers_of_layers_under_them() {
+    use massif_core::layer_stack::{Entry, Kind};
+    use massif_core::registry::CoverDef;
+    let mut world = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Hills, seed: 3, ..GenParams::default() });
+    world.meta.ores.on = false;
+    let laid = |world: &mut massif_core::World, name: &str, block: &str, height: u8| {
+        let mut c = CoverDef::new(name, [60, 120, 40], &[(block, 1)], 1.0);
+        (c.soil_only, c.height) = (false, [height, height]);
+        world.registry.add_cover(c)
+    };
+    let layers = laid(&mut world, "Grass layers", "conquest:grass_block_layer[layers=3]", 1);
+    let meadow = laid(&mut world, "Meadow grass", "conquest:common_meadow_grass[layers=8]", 2);
+    let ferns = laid(&mut world, "Ferns", "minecraft:fern", 2);
+    assert!(world.registry.cover(meadow).unwrap().is_laid(), "Conquest's grass is laid, as imported");
+    let grass = world.registry.terrains.iter().position(|t| t.name == "Grass").unwrap() as u16;
+    let pos = world.dims[0].ground().positions().next().unwrap();
+    let (ox, oz) = pos.origin();
+    let tile = world.dims[0].ground_mut().tile_mut(pos).unwrap();
+    for i in 0..massif_core::TILE_AREA {
+        tile.top.set(i, 64.0);
+        tile.fluid.set(i, massif_core::NO_FLUID);
+        tile.terrain.set(i, grass);
+        tile.objects.set(i, 0);
+        let z = i / 128;
+        // The layers under the grass, the grass alone, the layers under ferns.
+        tile.cover.set(i, if z < 96 { meadow } else { ferns });
+        if !(48..96).contains(&z) {
+            tile.stacked.set(i, &[Entry::new(Kind::Cover, layers, 255)]);
+        }
+    }
+    let mods: std::collections::HashMap<String, Vec<String>> = [("conquest:grass_block_layer", "layers"), ("conquest:common_meadow_grass", "layers")].into_iter().map(|(k, v)| (k.to_owned(), vec![v.to_owned()])).collect();
+    let options = ExportOptions { target: Target::release("1.20.1").unwrap(), mod_blocks: std::sync::Arc::new(mods), ..ExportOptions::default() };
+    let dir = temp_dir("conquest-plants-on-cover-layers");
+    export(&world.snapshot(), &dir, &options, &Progress::default()).unwrap();
+    let mut r = Reader::new(&dir);
+    let (x, z) = (ox + 10, oz + 10);
+    let s = r.state(x, 64, z);
+    assert!(s.contains("conquest:grass_block_layer") && s.contains("layers=3"), "the layers kept under the grass: {s}");
+    let s = r.state(x, 65, z);
+    assert!(s.contains("conquest:common_meadow_grass") && s.contains("layers=3"), "the grass on the layers, as high as they are: {s}");
+    assert_eq!(r.block(x, 66, z), "minecraft:air", "one plant, not two stacked");
+    // Without layers under it: one block high, whole.
+    let s = r.state(x, 64, oz + 60);
+    assert!(s.contains("conquest:common_meadow_grass") && s.contains("layers=8"), "the grass alone: {s}");
+    assert_eq!(r.block(x, 65, oz + 60), "minecraft:air", "the grass alone, one high");
+    // The game's ferns, which would float, do not grow on the layers, as before.
+    assert_eq!((r.block(x, 64, oz + 110), r.block(x, 65, oz + 110)), ("conquest:grass_block_layer".to_owned(), "minecraft:air".to_owned()), "the game's ferns as before");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A cover of Conquest's grass two high and smooth (as a WorldPainter map
+/// can carry it) on a terrain whose top is a block of layers: one plant
+/// stands on the layers, as high as they are, not two.
+#[test]
+fn a_smooth_cover_of_conquest_grass_keeps_the_ground_layers() {
+    use massif_core::registry::{CoverDef, Mix, Stratum, TerrainDef, TerrainId};
+    let mut world = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Hills, seed: 3, ..GenParams::default() });
+    world.meta.ores.on = false;
+    let soil = {
+        let reg = &mut world.registry;
+        let b = reg.intern_block("conquest:ochre_soil_slab[layers=5,type=bottom]", [150, 110, 60]);
+        reg.terrains.push(TerrainDef { name: "Ochre soil".into(), group: "Test".into(), color: [150, 110, 60], strata: vec![Stratum { blocks: vec![(b, 1)], depth: (1, 1), mix: Mix::Grain }], submerged_top: None, biome_hint: None });
+        TerrainId((reg.terrains.len() - 1) as u16)
+    };
+    let mut c = CoverDef::new("Meadow grass", [60, 120, 40], &[("conquest:common_meadow_grass[layers=8]", 1)], 1.0);
+    (c.soil_only, c.height, c.smooth) = (false, [2, 2], true);
+    let meadow = world.registry.add_cover(c);
+    let pos = world.dims[0].ground().positions().next().unwrap();
+    let (ox, oz) = pos.origin();
+    let tile = world.dims[0].ground_mut().tile_mut(pos).unwrap();
+    for i in 0..massif_core::TILE_AREA {
+        tile.top.set(i, 64.0);
+        tile.fluid.set(i, massif_core::NO_FLUID);
+        tile.terrain.set(i, soil.0);
+        tile.cover.set(i, meadow);
+        tile.objects.set(i, 0);
+    }
+    let options = ExportOptions { target: Target::release("1.20.1").unwrap(), ..ExportOptions::default() };
+    let dir = temp_dir("smooth-conquest-grass");
+    export(&world.snapshot(), &dir, &options, &Progress::default()).unwrap();
+    let mut r = Reader::new(&dir);
+    let (x, z) = (ox + 10, oz + 10);
+    assert!(r.state(x, 63, z).contains("conquest:ochre_soil_slab"), "the layers under the grass: {}", r.state(x, 63, z));
+    let s = r.state(x, 64, z);
+    assert!(s.contains("conquest:common_meadow_grass") && s.contains("layers=5"), "the grass on five eighths: {s}");
+    assert_eq!(r.block(x, 65, z), "minecraft:air", "one plant");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Populate's ground plants on moss are exported as on grass: a map of
+/// plains half of the Moss terrain, populated, has as many plants over its
+/// moss blocks as over its grass blocks.
+#[test]
+fn ground_plants_on_moss_are_exported() {
+    let mut world = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Flat, ..GenParams::default() });
+    let moss = world.registry.terrain_by_name("Moss").unwrap().0;
+    let tiles: Vec<TilePos> = world.dims[0].ground().positions().collect();
+    for &t in &tiles {
+        let tile = world.dims[0].ground_mut().tile_mut(t).unwrap();
+        for z in 0..128 {
+            for x in 64..128 {
+                tile.terrain.set(local_index(x, z), moss);
+            }
+        }
+    }
+    {
+        use massif_core::populate::{Settings, Steps, lay};
+        let reg = world.registry.clone();
+        let sea = world.meta.sea_level;
+        let mut history = History::new(4);
+        history.begin("Populate", 0);
+        let laid = lay(&mut history.edit(&mut world, 0), &reg, &massif_core::auto::AutoRules::default(), sea, &Settings::default(), None, &Steps::default());
+        history.commit();
+        if let Some(r) = &laid.registry {
+            world.registry = r.clone();
+        }
+    }
+    let dir = temp_dir("moss-plants");
+    export(&world.snapshot(), &dir, &ExportOptions::default(), &Progress::default()).unwrap();
+    let mut reader = Reader::new(&dir);
+    let mut counts: HashMap<(String, bool), usize> = HashMap::new();
+    let t = tiles[0];
+    for z in 0..128 {
+        for x in 0..128 {
+            let (wx, wz) = (t.x * 128 + x, t.z * 128 + z);
+            let top = world.dims[0].ground().view(t).unwrap().top.get(local_index(x, z)).floor() as i32;
+            // The top is the height of the ground's surface: its block under it.
+            let ground = reader.block(wx, top - 1, wz);
+            let above = reader.block(wx, top, wz);
+            let plant = above != "minecraft:air";
+            *counts.entry((ground.to_string(), plant)).or_default() += 1;
+        }
+    }
+    let n = |g: &str, p: bool| counts.get(&(g.to_string(), p)).copied().unwrap_or(0);
+    eprintln!("{counts:?}");
+    let grass = n("minecraft:grass_block", true) as f32 / (n("minecraft:grass_block", true) + n("minecraft:grass_block", false)).max(1) as f32;
+    let on_moss = n("minecraft:moss_block", true) as f32 / (n("minecraft:moss_block", true) + n("minecraft:moss_block", false)).max(1) as f32;
+    assert!(n("minecraft:moss_block", false) + n("minecraft:moss_block", true) > 3000, "moss on the ground: {counts:?}");
+    assert!(grass > 0.1 && on_moss > grass * 0.6, "plants on moss {on_moss} as on grass {grass}");
+}
+
+/// A path built, saved and opened again is the same, and is exported block
+/// for block; undone before the export, nothing is left of it.
+#[test]
+fn a_built_path_is_kept_and_exported() {
+    use massif_core::path::{self, CurveKind, PathPoint, PathSpec};
+    let target = Target::release("1.21.11").unwrap();
+    let exists = |b: &str| target.has_block(b.trim_start_matches("minecraft:"));
+    let options = || ExportOptions { target: Target::release("1.21.11").unwrap(), ..ExportOptions::default() };
+    let mut w = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Hills, seed: 3, ..GenParams::default() });
+    let bare = w.snapshot();
+    let mut history = History::default();
+    for (k, id) in ["town", "forest"].into_iter().enumerate() {
+        let st = path::style(id).unwrap();
+        let spec = PathSpec { style: st.resolved(&exists), width: st.width, curve: CurveKind::Smooth, edges: st.edges, decoration: 1.0, lamps: 14, bridges: true, avoid_trees: true, banks: 5.0, grade: 0.4, seed: 5 };
+        let z = k as f32 * 90.0 - 45.0;
+        let points = [(-90.0, z), (0.0, z + 15.0), (90.0, z - 10.0)].map(PathPoint::new);
+        let plan = path::plan_path(&w, 0, &points, &spec);
+        history.begin("Path", 0);
+        path::build_path(&mut history, &mut w, 0, &plan, &spec, &exists, &|_| {});
+        history.commit();
+    }
+    let dir = temp_dir("path");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("path.massif");
+    massif_format::save(&w.snapshot(), &file).unwrap();
+    let mut again = massif_format::load(&file).unwrap();
+    assert_eq!(again.dims[0].structures, w.dims[0].structures);
+    let out = dir.join("world");
+    export(&again.snapshot(), &out, &options(), &Progress::default()).unwrap();
+    let mut r = Reader::new(&out);
+    let mut n = 0;
+    for s in &w.dims[0].structures {
+        for sec in &s.sections {
+            for &(i, k) in &sec.blocks {
+                let [x, y, z] = sec.block(i);
+                let name = s.palette[k as usize].split('[').next().unwrap().to_owned();
+                assert_eq!(r.block(x, y, z), name, "at {x}, {y}, {z}");
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 1000, "{n} blocks");
+    // Undone, the world is the one before, to the block.
+    assert!(history.undo(&mut w).is_some() && history.undo(&mut w).is_some());
+    let (a, b) = (dir.join("bare"), dir.join("undone"));
+    export(&bare, &a, &options(), &Progress::default()).unwrap();
+    export(&w.snapshot(), &b, &options(), &Progress::default()).unwrap();
+    let (mut a, mut b) = (Reader::new(&a), Reader::new(&b));
+    for z in (-120..120).step_by(3) {
+        for x in (-120..120).step_by(3) {
+            for y in 50..110 {
+                assert_eq!(a.block(x, y, z), b.block(x, y, z));
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A tile of grass whose top block is at y 63, the grass cover painted all
+/// over it at full density, no water.
+fn meadow() -> (World, i32, i32) {
+    let mut w = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Hills, seed: 3, ..GenParams::default() });
+    w.meta.ores.on = false;
+    let (grass, pos) = (w.registry.terrain_by_name("Grass").unwrap(), w.dims[0].ground().positions().next().unwrap());
+    let cover = w.registry.add_cover(CoverDef::new("Thick grass", [0; 3], &[("minecraft:short_grass", 1)], 1.0));
+    let tile = w.dims[0].ground_mut().tile_mut(pos).unwrap();
+    for i in 0..massif_core::TILE_AREA {
+        tile.top.set(i, 64.0);
+        tile.fluid.set(i, massif_core::NO_FLUID);
+        tile.terrain.set(i, grass.0);
+        tile.cover.set(i, cover);
+        tile.objects.set(i, 0);
+    }
+    let (ox, oz) = pos.origin();
+    (w, ox, oz)
+}
+
+fn exported(w: &mut World, name: &str, release: &str) -> PathBuf {
+    let dir = temp_dir(name);
+    export(&w.snapshot(), &dir, &ExportOptions { target: Target::release(release).unwrap(), ..ExportOptions::default() }, &Progress::default()).unwrap();
+    dir
+}
+
+/// Every block the game keeps a block entity for has one, whoever set it,
+/// empty and at its place; a chest that had one keeps it alone. Beds are
+/// blocks like others in 26.3.
+#[test]
+fn every_block_that_needs_one_has_its_block_entity() {
+    use massif_core::settlements::{Item, structure_of};
+    let (mut w, ox, oz) = meadow();
+    let states = [
+        ("minecraft:chest[facing=north,type=single,waterlogged=false]", "minecraft:chest"),
+        ("minecraft:barrel[facing=up,open=false]", "minecraft:barrel"),
+        ("minecraft:blast_furnace[facing=north,lit=false]", "minecraft:blast_furnace"),
+        ("minecraft:campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]", "minecraft:campfire"),
+        ("minecraft:bell[attachment=floor,facing=north,powered=false]", "minecraft:bell"),
+        ("minecraft:white_wall_banner[facing=north]", "minecraft:banner"),
+        ("minecraft:red_bed[facing=north,occupied=false,part=foot]", "minecraft:bed"),
+    ];
+    let mut blocks: Vec<([i32; 3], &str)> = states.iter().enumerate().map(|(k, s)| ([ox + 2 * k as i32, 70, oz + 1], s.0)).collect();
+    blocks.push(([ox, 70, oz + 3], "minecraft:piston_head[facing=up,short=false,type=normal]"));
+    w.dims[0].structures.push(std::sync::Arc::new(structure_of(1, "House", Item::Village(1), &blocks)));
+    for (release, beds) in [("1.21.11", true), ("26.3", false)] {
+        let dir = exported(&mut w, "needed-entities", release);
+        let mut want: Vec<(String, i32, i32, i32)> = states.iter().enumerate().filter(|(_, s)| beds || s.1 != "minecraft:bed").map(|(k, s)| (s.1.to_owned(), ox + 2 * k as i32, 70, oz + 1)).collect();
+        let mut got = block_entities(&dir, ox, oz);
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{release}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let dir = exported(&mut w, "needed-entities-1.16", "1.16.5");
+    let chunk = raw_chunk(&dir, "region", ox, oz).unwrap();
+    assert_eq!(list(&chunk, &["Level", "TileEntities"]).len(), states.len());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The plants of the map's covers stay on the land and on a village's
+/// lawns, and on the earth it leaves wild; never on its streets, floors
+/// and ponds, on the ground of a path, nor under a roof. What a village
+/// or a path plants itself stays as it is.
+#[test]
+fn no_wild_plant_grows_on_streets_floors_and_paths_nor_under_a_roof() {
+    use massif_core::settlements::{Item, structure_of};
+    let (mut w, ox, oz) = meadow();
+    let at = |x: i32, y: i32| [ox + x, y, oz + 4];
+    let mut village = structure_of(
+        1,
+        "Village",
+        Item::Village(1),
+        &[
+            (at(0, 63), "minecraft:coarse_dirt"),
+            (at(1, 63), "minecraft:stone_bricks"),
+            (at(2, 63), "minecraft:water[level=0]"),
+            (at(3, 63), "minecraft:grass_block[snowy=false]"),
+            (at(4, 63), "minecraft:coarse_dirt"),
+            // A roof four blocks over the land, and a crown of leaves.
+            (at(5, 68), "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"),
+            (at(6, 68), "minecraft:oak_leaves[distance=1,persistent=true,waterlogged=false]"),
+            // A plant of its own on its street.
+            (at(7, 63), "minecraft:coarse_dirt"),
+            (at(7, 64), "minecraft:poppy"),
+            // The ground dug away.
+            (at(8, 63), "minecraft:air"),
+        ],
+    );
+    village.wild = vec![[ox + 4, oz + 4, 1]];
+    let mut path = structure_of(2, "Path", Item::Village(2), &[(at(10, 63), "minecraft:dirt_path"), (at(11, 63), "minecraft:grass_block[snowy=false]"), (at(12, 63), "minecraft:coarse_dirt"), (at(12, 64), "minecraft:dead_bush")]);
+    path.pieces = vec![massif_core::structures::Piece { template: massif_core::path::lay::WAY.into(), min: path.min, max: path.max, origin: path.min, turn: 0, depth: 0, ground_delta: 1, rigid: true, processors: String::new(), key: None }];
+    assert!(path.is_path());
+    w.dims[0].structures.extend([std::sync::Arc::new(village), std::sync::Arc::new(path)]);
+    let dir = exported(&mut w, "wild-plants", "1.21.11");
+    let mut r = Reader::new(&dir);
+    let grass = "minecraft:short_grass";
+    let air = "minecraft:air";
+    for (x, want) in [(0, air), (1, air), (2, air), (3, grass), (4, grass), (5, air), (6, grass), (7, "minecraft:poppy"), (8, air), (9, grass), (10, air), (11, air), (12, "minecraft:dead_bush"), (13, grass)] {
+        assert_eq!(r.block(ox + x, 64, oz + 4), want, "column {x}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A path under a solid block is written as the dirt the game makes of it;
+/// under a fence gate or a carpet it stays.
+#[test]
+fn a_path_under_a_solid_block_is_dirt() {
+    use massif_core::settlements::{Item, structure_of};
+    let (mut w, ox, oz) = meadow();
+    let over = [
+        ("minecraft:spruce_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]", "minecraft:dirt"),
+        ("minecraft:oak_fence_gate[facing=north,in_wall=false,open=false,powered=false]", "minecraft:dirt_path"),
+        ("minecraft:red_carpet", "minecraft:dirt_path"),
+        ("minecraft:stone_bricks", "minecraft:dirt"),
+    ];
+    let blocks: Vec<([i32; 3], &str)> = over.iter().enumerate().flat_map(|(k, o)| [([ox + k as i32, 63, oz], "minecraft:dirt_path"), ([ox + k as i32, 64, oz], o.0)]).collect();
+    w.dims[0].structures.push(std::sync::Arc::new(structure_of(1, "Stable", Item::Village(1), &blocks)));
+    let dir = exported(&mut w, "smothered-paths", "1.21.11");
+    let mut r = Reader::new(&dir);
+    for (k, (state, want)) in over.iter().enumerate() {
+        assert_eq!(r.block(ox + k as i32, 63, oz), *want, "under {state}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With Smooth terrain, no layers of snow stand in the water, under it or
+/// beside it, where the game would run the water into them: snow blocks
+/// there, and the water whole. The dry steps keep their layers.
+#[test]
+fn smooth_snow_keeps_clear_of_the_water() {
+    let (mut w, ox, oz) = meadow();
+    w.meta.smooth.on = true;
+    let snow = w.registry.terrain_by_name("Snow").unwrap();
+    let pos = w.dims[0].ground().positions().next().unwrap();
+    let tile = w.dims[0].ground_mut().tile_mut(pos).unwrap();
+    // Steps of a block and of two, and a slope of a third of a block, down
+    // into a lake and away from it.
+    let height = |x: i32| match x {
+        0..20 => 70.0,
+        20..30 => 68.0,
+        30..60 => 68.0 - (x - 30) as f32 / 3.0,
+        60..70 => 57.0,
+        _ => 55.0,
+    };
+    for i in 0..massif_core::TILE_AREA {
+        let h = height((i % 128) as i32);
+        tile.top.set(i, h);
+        tile.fluid.set(i, if h < 63.5 { 64 } else { massif_core::NO_FLUID });
+        tile.terrain.set(i, snow.0);
+        tile.cover.set(i, 0);
+    }
+    let dir = exported(&mut w, "snow-and-water", "1.21.11");
+    let mut r = Reader::new(&dir);
+    let mut dry = 0;
+    let z = oz + 10;
+    for x in ox + 1..ox + 127 {
+        for y in 50..75 {
+            let b = r.block(x, y, z);
+            if height(x - ox) < 63.5 && y < 64 && y >= massif_core::compose::block_top(height(x - ox)) {
+                assert_eq!(r.state(x, y, z), "minecraft:water|level=0", "({x}, {y})");
+            }
+            if b == "minecraft:snow" {
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1)] {
+                    assert_ne!(r.block(x + dx, y + dy, z), "minecraft:water", "beside the snow at ({x}, {y})");
+                }
+                dry += 1;
+            }
+        }
+    }
+    assert!(dry > 3, "{dry} layers of snow left");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The surroundings joined to the map ([`ExportOptions::blend_surroundings`]):
+/// every chunk carries the sections the game reads, those of the map's edge
+/// the heights of its ground, and nothing else of a chunk changes; none does
+/// without the option, over a void, or before 1.18.
+#[test]
+fn blended_surroundings_mark_every_chunk_and_change_nothing_else() {
+    let world = build_world().snapshot();
+    let chunks = |name: &str, version: &str, surroundings: Surroundings, blend: bool| -> Vec<fastnbt::Value> {
+        let dir = temp_dir(name);
+        let target = Target::release(version).unwrap();
+        let options = ExportOptions { blend_surroundings: blend, surroundings, target: target.clone(), ..ExportOptions::default() };
+        export(&world, &dir, &options, &Progress::default()).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(dir.join(target.region_dir())).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        let mut out = Vec::new();
+        for file in files {
+            let mut region = fastanvil::Region::from_stream(std::fs::File::open(file).unwrap()).unwrap();
+            for chunk in region.iter() {
+                out.push(fastnbt::from_bytes(&chunk.unwrap().data).unwrap());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!out.is_empty());
+        out
+    };
+    for version in ["1.18.2", "1.21.11", "26.3", "26.4"] {
+        let plain = chunks("blend-off", version, Surroundings::Vanilla, false);
+        assert!(plain == chunks("blend-void", version, Surroundings::Void, true), "{version}: over a void");
+        let blended = chunks("blend-on", version, Surroundings::Vanilla, true);
+        assert_eq!(plain.len(), blended.len());
+        for (a, mut b) in plain.into_iter().zip(blended) {
+            let fastnbt::Value::Compound(root) = &mut b else { panic!() };
+            let Some(fastnbt::Value::Compound(data)) = root.remove("blending_data") else { panic!("{version}: no blending data") };
+            let at = |key: &str| root[key].as_i64().unwrap() as i32;
+            let (cx, cz) = (at("xPos"), at("zPos"));
+            // The map is square: tiles −1 and 0, chunks −8 to 7.
+            let sides = [cz == -8, cx == -8, cz == 7, cx == 7];
+            assert_eq!(data.contains_key("heights"), sides.contains(&true), "{version}: chunk {cx}, {cz}");
+            if let Some(fastnbt::Value::List(heights)) = data.get("heights") {
+                let heights: Vec<f64> = heights.iter().map(|h| h.as_f64().unwrap()).collect();
+                assert_eq!(heights.len(), 16);
+                // One column of each side, and a corner.
+                for (i, x, z) in [(1, 8, 0), (5, 0, 8), (9, 8, 15), (13, 15, 8), (15, 15, 0)] {
+                    let (x, z) = (cx * 16 + x, cz * 16 + z);
+                    let tile = world.dims[0].ground().view(TilePos::containing(x, z)).unwrap();
+                    let top = massif_core::compose::block_top(tile.top.get(local_index(x, z))) - 1;
+                    assert_eq!(heights[i], top as f64, "{version}: {x}, {z}");
+                }
+            }
+            assert_eq!((&data["min_section"], &data["max_section"]), (&fastnbt::Value::Int(-4), &fastnbt::Value::Int(20)));
+            assert!(a == b, "{version}: the rest of a chunk changed");
+        }
+    }
+    assert!(chunks("blend-old", "1.16.5", Surroundings::Vanilla, false) == chunks("blend-old-on", "1.16.5", Surroundings::Vanilla, true));
 }

@@ -64,12 +64,16 @@ pub struct Options {
     pub biomes: bool,
     /// Caves and what lies under the ground kept as sculpted chunks.
     pub caves: bool,
+    /// With [`Self::caves`], all that lies under the ground, its ores and
+    /// its patches of granite too, not only the cubes holding caves: for a
+    /// map that goes back into its world.
+    pub whole: bool,
 }
 
 impl Options {
     pub fn new(world: &McWorld, dimension: DimensionKind) -> Self {
         let (min_y, max_y) = world.heights(dimension);
-        Options { dimension, area: None, min_y, max_y, above: Above::Keep, covers: true, mixes: false, biomes: true, caves: false }
+        Options { dimension, area: None, min_y, max_y, above: Above::Keep, covers: true, mixes: false, biomes: true, caves: false, whole: false }
     }
 }
 
@@ -114,14 +118,23 @@ impl McWorld {
     }
 }
 
+/// The most a level.dat, or a file of a zip archive read here, may inflate
+/// to: far more than any world's.
+const MAX_LEVEL_DAT: u64 = 256 << 20;
+
 /// The level.dat of a world, read.
 fn read_level(path: &Path) -> Option<fastnbt::Value> {
     use std::io::Read;
     let raw = std::fs::read(path).ok()?;
     let mut out = Vec::new();
-    if flate2::read::GzDecoder::new(&raw[..]).read_to_end(&mut out).is_err() {
+    let read = flate2::read::GzDecoder::new(&raw[..]).take(MAX_LEVEL_DAT + 1).read_to_end(&mut out);
+    if out.len() as u64 > MAX_LEVEL_DAT {
+        return None;
+    }
+    if read.is_err() {
         out = raw;
     }
+    massif_objects::check_nbt(&out).ok()?;
     fastnbt::from_bytes(&out).ok()
 }
 
@@ -302,8 +315,8 @@ fn zip_entry(zip: &[u8], name: &str) -> Option<Vec<u8>> {
                 0 => Some(data.to_vec()),
                 8 => {
                     let mut out = Vec::new();
-                    flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).ok()?;
-                    Some(out)
+                    flate2::read::DeflateDecoder::new(data).take(MAX_LEVEL_DAT + 1).read_to_end(&mut out).ok()?;
+                    (out.len() as u64 <= MAX_LEVEL_DAT).then_some(out)
                 }
                 _ => None,
             };
@@ -1032,12 +1045,12 @@ fn region_work(file: &RegionFile, ctx: &Ctx) -> RegionOut {
                 }
                 let mut cave_cubes: BTreeSet<i32> = BTreeSet::new();
                 if opts.caves {
-                    // The whole underground block for block, not only the
-                    // cubes holding caves: a cube of solid ground came back
-                    // as the terrain's plain stone and deepslate, without its
-                    // ores and granite, the deepslate's ragged top a straight
-                    // line. Past MAX_SCULPTED, the caves' cubes only.
-                    let whole = ctx.sculpted.load(Ordering::Relaxed) < MAX_SCULPTED;
+                    // Asked whole, the underground block for block, not only
+                    // the cubes holding caves: a cube of solid ground comes
+                    // back as the terrain's plain stone and deepslate,
+                    // without its ores and granite. Past MAX_SCULPTED, the
+                    // caves' cubes only.
+                    let whole = opts.whole && ctx.sculpted.load(Ordering::Relaxed) < MAX_SCULPTED;
                     for z in 0..16usize {
                         for x in 0..16usize {
                             let top = ground_top[z * 16 + x];
@@ -1079,7 +1092,8 @@ fn region_work(file: &RegionFile, ctx: &Ctx) -> RegionOut {
                                             Class::Lava => v.set_fluid(lx, ly, lz, Some(Fluid::Lava)),
                                             _ => {
                                                 v.set(lx, ly, lz, 255);
-                                                let t = if y >= top - 6 {
+                                                // What hangs in a cave stays itself, however near the top.
+                                                let t = if y >= top - 6 && class(b) == Class::Ground {
                                                     ground_terrain[col]
                                                 } else {
                                                     Some(TerrainId(match cave_terrains.get(&b) {

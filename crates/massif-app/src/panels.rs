@@ -188,13 +188,13 @@ pub fn tools_panel(ui: &mut Ui, tools: &mut ToolState) {
 pub fn sculpt_toolbar(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLibrary, reg: &Registry) -> bool {
     use crate::tools::Use3d;
     let pal = Palette::of(ui);
-    let use3d = tools.tool.in_3d();
+    let use3d = tools.in_3d_here();
     let mut show_brushes = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
         ui.spacing_mut().interact_size.y = 22.0;
         let name = crate::i18n::tr_name(tools.tool.label());
-        crate::cards::tool(tool_tag(ui, tools.tool, name, use3d != Use3d::MapOnly), tools.tool);
+        crate::cards::tool(tool_tag(ui, tools.tool, name, use3d != Use3d::MapOnly || tools.tool == Tool::Road), tools.tool);
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
@@ -239,6 +239,7 @@ pub fn sculpt_toolbar(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
             ui.label(RichText::new(what).size(12.0)).on_hover_text(tr!("Pick it in Terrain or Blocks"));
         }
         let hint = match use3d {
+            Use3d::MapOnly if tools.tool == Tool::Road => std::borrow::Cow::Borrowed(tr!("Click: add a point · drag a point or the path: move it, curve it · wheel over a point: its bend · drag elsewhere: turn")),
             Use3d::MapOnly => tr!("{name} works on the map: here the left button turns the view, the right one moves it", name).into(),
             _ if tools.sculpt.player => std::borrow::Cow::Borrowed(tr!("The keys and buttons: along the bottom of the view")),
             Use3d::Paint if tools.unpaint == crate::tools::Unpaint::MapTerrain => tr!("Left: paint · right: back to the map's terrain · Shift+drag: move · Alt+drag: turn · ⌘+wheel: size · Alt+wheel: fly to the point").into(),
@@ -456,22 +457,57 @@ pub fn tool_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blo
     let pal = Palette::of(ui);
     ui.spacing_mut().slider_width = (ui.available_width() - label_width(ui) - 4.0 - 84.0).clamp(30.0, 220.0);
     let tool = tools.tool;
+    // Its help on demand, behind the title's (i); kept in view for a tool
+    // with nothing to set, and none while a village's points are laid.
+    let laying = crate::settlements_ui::laying(tools);
+    let name = crate::i18n::tr_name(if laying { "Villages" } else { tool.label() }).to_owned();
+    let bare = matches!(tool, Tool::Eyedropper | Tool::Smooth | Tool::EraseSlab | Tool::Pan);
+    let help_id = egui::Id::unique("tool settings help");
+    let mut help = !laying && (bare || ui.data(|d| d.get_temp::<bool>(help_id)).unwrap_or(false));
     ui.horizontal(|ui| {
-        crate::icons::show(ui, tool, 20.0, pal.accent);
+        if !bare && !laying {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let color = if help { pal.accent } else { pal.weak };
+                let r = ui.add(egui::Button::new(RichText::new(theme::glyph(Icon::Info).to_string()).color(color)).frame_when_inactive(false)).on_hover_text(if help { tr!("Hide help") } else { tr!("Show help") });
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if help { tr!("Hide help") } else { tr!("Show help") }));
+                if r.clicked() {
+                    help = !help;
+                    ui.data_mut(|d| d.insert_temp(help_id, help));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| title_of(ui, tool, &name, pal.accent));
+            });
+        } else {
+            title_of(ui, tool, &name, pal.accent);
+        }
+    });
+    if help {
+        hint(ui, tool.help());
+    }
+    ui.add_space(4.0);
+    tool_options(ui, tools, doc, blocks, tool);
+}
+
+/// The tool's icon and name, smaller where its longest word would not fit
+/// the panel, so as not to be broken in the middle.
+fn title_of(ui: &mut Ui, tool: Tool, name: &str, accent: Color32) {
+    ui.horizontal(|ui| {
+        crate::icons::show(ui, tool, 20.0, accent);
         // Smaller where its longest word would not fit the panel, so as not
         // to be broken in the middle.
-        let name = crate::i18n::tr_name(tool.label());
         let longest = name
             .split(' ')
             .map(|w| egui::WidgetText::from(RichText::new(w).bold().size(14.0)).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x)
             .fold(0.0, f32::max);
         let room = ui.available_width() - 2.0;
         let size = if longest > room { (14.0 * room / longest).floor().clamp(10.0, 14.0) } else { 14.0 };
-        ui.add(egui::Label::new(RichText::new(name).bold().size(size)).wrap());
+        let label = egui::Label::new(RichText::new(name).bold().size(size));
+        // Too long at the smallest too: cut (whole on hover), not broken.
+        ui.add(if longest * size / 14.0 > room { label.truncate() } else { label.wrap() });
     });
-    hint(ui, tool.help());
+}
 
-    section(ui, Icon::SlidersHorizontal, tr!("Options"));
+fn tool_options(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: &mut BlockLibrary, tool: Tool) {
+    let pal = Palette::of(ui);
     match tool {
         Tool::Raise => {
             slider_row(ui, tr!("Speed"), |ui| {
@@ -496,7 +532,7 @@ pub fn tool_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blo
                 hint(ui, tr!("Repaints the land it flattens with the terrain its new height calls for."));
             }
         }
-        Tool::Road => crate::road_draft::settings(ui, tools, doc),
+        Tool::Road => crate::path_draft::settings(ui, tools, doc, blocks),
         Tool::Roughen => {
             slider_row(ui, tr!("Amplitude"), |ui| ui.add(crate::widgets::Field::new(&mut tools.roughness, 0.5..=40.0).suffix(tr!(" blocks"))));
         }
@@ -537,8 +573,7 @@ pub fn tool_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blo
         Tool::Layer => crate::caves::layer_settings(ui, tools, doc),
         Tool::Combined => combined_settings(ui, tools, doc),
         Tool::Structure => crate::structure_tool::settings(ui, tools, doc, blocks.catalogue.clone()),
-        Tool::Building => crate::building_tool::settings(ui, tools, doc),
-        Tool::VillagePlan | Tool::BuildingPlace | Tool::Selection => {
+        Tool::VillagePlan | Tool::BuildingPlace | Tool::Selection | Tool::Building => {
             if let Some(note) = crate::settlements_ui::settings(ui, tools, doc) {
                 tools.structure.rt.say(note);
             }
@@ -1144,9 +1179,10 @@ pub fn brush_settings(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
     });
     // In 3D Sculpt, the tools that shape matter take no more than their
     // reach: said by the size, in the accent when it is passed. Paint takes
-    // whole columns, as on the map, at any size.
+    // whole columns, as on the map, at any size, and so does Raise / Lower
+    // wider than that reach on open land (see `ToolState::in_3d_here`).
     let most = massif_core::voxel::MAX_SCULPT_RADIUS;
-    if sculpt_3d && matches!(tools.tool.in_3d(), crate::tools::Use3d::Sculpt | crate::tools::Use3d::Smooth) {
+    if sculpt_3d && matches!(tools.in_3d_here(), crate::tools::Use3d::Sculpt | crate::tools::Use3d::Smooth) {
         let over = tools.brush.radius > most;
         ui.horizontal(|ui| {
             ui.add_space(label_width(ui) + ui.spacing().item_spacing.x);
@@ -1203,6 +1239,9 @@ pub fn brush_settings(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
         }
     });
 
+    crate::widgets::checkbox(ui, &mut tools.show_filter, tr!("Show on the map"))
+        .on_hover_text(tr!("Shades the 2D map by these options: dark where the brush does nothing, tinted where it acts."));
+
     section(ui, Icon::ArrowUpDown, tr!("Height limits"));
     height_limits(ui, f, heights, min_y, max_y, sea);
 
@@ -1219,6 +1258,14 @@ pub fn brush_settings(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
         crate::widgets::checkbox(ui, &mut f.slope_below, tr!("below"));
         crate::widgets::drag_enabled(ui, f.slope_above || f.slope_below, egui::DragValue::new(&mut f.slope).range(0.0..=90.0).speed(0.5).suffix("°"),
         );
+    });
+    ui.horizontal(|ui| {
+        ui.label(tr!("Slope detail")).on_hover_text(slope_detail_help());
+        let mut reach = f.reach();
+        let unit = if reach == 1 { tr!(" block") } else { tr!(" blocks") };
+        if crate::widgets::drag_enabled(ui, f.slope_above || f.slope_below, egui::DragValue::new(&mut reach).range(1..=massif_core::filter::MAX_SLOPE_REACH).speed(0.05).suffix(unit)).changed() {
+            f.slope_reach = reach;
+        }
     });
 
     section(ui, Icon::Compass, tr!("Facing"));
@@ -1276,6 +1323,11 @@ pub fn brush_settings(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
     section(ui, Icon::Ruler, tr!("Distance"));
     crate::keep_away_ui::keep_away_editor(ui, &mut f.keep_away, reg, &|| crate::keep_away_ui::structure_blocks(structures), "brush keep away", true);
     crate::keep_away_ui::only_near_editor(ui, &mut f.only_near, reg, &|| crate::keep_away_ui::structure_blocks(structures), "brush only near");
+}
+
+/// What Slope detail sets, where it is set.
+pub fn slope_detail_help() -> &'static str {
+    tr!("How far around each column its slope is measured. 1 follows every step of the land, as WorldPainter does; more follows the hillside as a whole and leaves its steps out.")
 }
 
 /// The pattern of the Paint tool: its shape, its terrains and their
@@ -1669,10 +1721,12 @@ pub fn object_layer_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Docum
     );
 
     let mut add = false;
+    let mut conquest = false;
     if list {
         section(ui, Icon::Boxes, &tr!("Objects · {n}", n = layer.objects.len()));
         reg.objects = objects;
         crate::object_list::object_list(ui, reg, k);
+        let game_trees = crate::grow_trees::conquest_loaded(blocks.catalogue.as_deref()) && crate::populate_ui::in_game_blocks(reg, k);
         let objects = std::mem::take(&mut reg.objects);
         let layer = &mut reg.object_layers[k];
         ui.horizontal(|ui| {
@@ -1681,6 +1735,11 @@ pub fn object_layer_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Docum
                 tools.grow_trees = true;
             }
         });
+        if game_trees {
+            conquest = crate::widgets::button(ui, theme::with_icon(Icon::Trees, tr!("Use Conquest Reforged's blocks")))
+                .on_hover_text(tr!("This layer's trees are made of the game's blocks: each is grown again in the mod's, where it stands"))
+                .clicked();
+        }
         if layer.objects.is_empty() {
             hint(ui, tr!("Nothing stands yet: add objects."));
         }
@@ -1715,6 +1774,9 @@ pub fn object_layer_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Docum
             massif_core::ops::move_object_layer(&mut doc.history.edit(&mut doc.world, level), n, under);
         }
         doc.history.commit();
+    }
+    if conquest {
+        crate::populate_ui::conquest_layer(doc, k);
     }
     if add {
         let files = pick(tr!("Add objects"));
@@ -1868,7 +1930,13 @@ fn annotation_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document) {
     use massif_core::annotations::PRESETS;
     use massif_core::curve::Interp;
     ui.horizontal(|ui| {
-        if let Some(k) = crate::widgets::button_group(ui, "annotation shape", &[tr!("Brush"), tr!("Curve")], &[!tools.annotation_curve, tools.annotation_curve]) {
+        // The eye's room kept: in a narrow panel the group folds beside it.
+        let room = (ui.available_width() - ui.spacing().interact_size.y - 2.0 * ui.spacing().item_spacing.x).max(40.0);
+        let picked = ui.scope(|ui| {
+            ui.set_max_width(room);
+            crate::widgets::button_group(ui, "annotation shape", &[tr!("Brush"), tr!("Curve")], &[!tools.annotation_curve, tools.annotation_curve])
+        });
+        if let Some(k) = picked.inner {
             tools.annotation_curve = k == 1;
             if !tools.annotation_curve {
                 tools.curve_draft = None;
@@ -2635,8 +2703,8 @@ pub fn cover_editor(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, bloc
     // The names take the room the icon, weight, share and × leave.
     // Too narrow for all: the shares go (each weight says it on hover).
     let shares = ui.available_width() >= 190.0;
-    let name_w = (ui.available_width() - 20.0 - 44.0 - if shares { 32.0 + 6.0 } else { 0.0 } - 18.0 - 3.0 * 6.0).clamp(30.0, 118.0);
-    egui::Grid::new("cover plants").num_columns(if shares { 5 } else { 4 }).spacing([6.0, 3.0]).show(ui, |ui| {
+    let name_w = (ui.available_width() - 20.0 - 44.0 - if shares { 32.0 + 6.0 } else { 0.0 } - ui.spacing().interact_size.y.clamp(22.0, 26.0) - 3.0 * 6.0).clamp(30.0, 118.0);
+    egui::Grid::new("cover plants").num_columns(if shares { 5 } else { 4 }).min_col_width(0.0).spacing([6.0, 3.0]).show(ui, |ui| {
         for (k, (state, weight)) in def.plants.iter_mut().enumerate() {
             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
             let icon = catalogue.as_ref().and_then(|cat| cat.block(state)).and_then(|b| blocks.icon(&ctx, b));
@@ -2957,7 +3025,12 @@ pub fn pattern_presets(ui: &mut Ui, ps: &mut crate::tools::PatternSettings) {
     let (mut load, mut forget) = (None, None);
     ui.horizontal(|ui| {
         crate::widgets::name_label(ui, tr!("Preset"), vec2(72.0, 18.0));
-        let width = (ui.available_width() - 40.0).clamp(90.0, 190.0);
+        // The select takes what the Save button leaves, measured on the
+        // frame before: a guess too small pushed the panel out a little
+        // more on every frame.
+        let reserve_id = egui::Id::unique("noise preset save width");
+        let reserve = ui.data(|d| d.get_temp::<f32>(reserve_id)).unwrap_or(48.0);
+        let width = (ui.available_width() - reserve).floor().clamp(60.0, 190.0);
         crate::widgets::combo("noise preset").selected_text(current.clone().unwrap_or_else(|| tr!("Custom").to_owned())).width(width).show_ui(ui, |ui| {
             for p in PatternPreset::built_in() {
                 if ui.selectable_label(current.as_deref() == Some(p.name.as_str()), &p.name).clicked() {
@@ -2994,6 +3067,8 @@ pub fn pattern_presets(ui: &mut Ui, ps: &mut crate::tools::PatternSettings) {
         if let Some(name) = save.inner.flatten() {
             ps.save(&name);
         }
+        let reserve = save.response.rect.width() + ui.spacing().item_spacing.x;
+        ui.data_mut(|d| d.insert_temp(reserve_id, reserve.ceil()));
         save.response.on_hover_text(tr!("Save this pattern, to paint with it again"));
     });
     if let Some(p) = load {
@@ -3028,7 +3103,6 @@ fn pattern_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, bloc
         let bin = ui.spacing().interact_size.y.clamp(22.0, 26.0);
         let row_w = ui.available_width();
         let name_w = (row_w * 0.36).clamp(48.0, 120.0);
-        let share_w = (row_w - 22.0 - name_w - bin - 3.0 * gap - 1.0).max(44.0);
         for k in 0..ps.terrains.len() {
             let name = ps.terrains[k].0.clone();
             let terrain = reg.terrain_by_name(&name);
@@ -3062,6 +3136,10 @@ fn pattern_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, bloc
                             replace = Some((k, pick));
                         }
                     });
+                    // The share takes what the row has left once the bin is
+                    // kept, never more: a share wider than that pushed the
+                    // panel out a little more on every frame.
+                    let share_w = (ui.available_width() - bin - gap).floor().max(0.0);
                     let mut share = ps.share(k);
                     let field = ui.add(
                         crate::widgets::Field::new(&mut share, 0.0..=1.0)
@@ -3274,7 +3352,9 @@ fn pattern_pictures(ui: &mut Ui, tools: &ToolState, doc: &Document) {
     };
     let (_, ground, noise, spread, colours) = sampler;
     ui.add_space(6.0);
-    let side = ((ui.available_width() - 8.0) / 2.0).clamp(60.0, 150.0);
+    // Two pictures and the gap between them, never wider than the panel:
+    // wider, they pushed it out a little more on every frame.
+    let side = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).floor().clamp(40.0, 150.0);
     ui.horizontal(|ui| {
         for (texture, caption, tip) in [(&ground, tr!("Ground"), tr!("What it paints")), (&noise, tr!("Noise"), tr!("Its noise, dark to light: the blocks follow it in the order of the list"))] {
             ui.vertical(|ui| {
@@ -4598,7 +4678,7 @@ pub fn blocks_panel(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, bloc
         if blocks.is_loading() {
             crate::loader::loader(ui, 16.0);
         }
-        if ui.add(egui::Button::new(theme::with_icon(Icon::Puzzle, tr!("Game & mods…"))).small().truncate()).on_hover_text(tr!("The version of the game, the mods, the modpack instances and the resource packs whose blocks are read (also File ▸ Game & mods…)")).clicked() {
+        if ui.add(egui::Button::new(theme::with_icon(Icon::Puzzle, tr!("Game & mods…"))).truncate()).on_hover_text(tr!("The version of the game, the mods, the modpack instances and the resource packs whose blocks are read (also File ▸ Game & mods…)")).clicked() {
             blocks.open_setup = true;
         }
     });
@@ -6008,6 +6088,47 @@ mod tests {
         }
     }
 
+    /// Many Noise blocks in a narrow side panel, drawn for many frames: the
+    /// shares never grow from one frame to the next, so the panel keeps its
+    /// width and every bin stays inside it. Rendered with MASSIF_SNAPSHOT_DIR.
+    #[test]
+    fn noise_block_rows_never_grow() {
+        use egui_kittest::kittest::Queryable;
+        struct S {
+            tools: ToolState,
+            doc: Document,
+            blocks: BlockLibrary,
+        }
+        let world = massif_core::generate::generate(&massif_core::generate::GenParams { tiles_x: 1, tiles_z: 1, ..Default::default() });
+        let mut tools = ToolState::default();
+        let names = ["Grass", "Sand", "Gravel", "Stone", "Mossy cobblestone", "Dirt", "Coarse dirt", "Podzol", "Andesite", "Diorite", "Granite", "Tuff"];
+        tools.pattern.terrains = names.iter().enumerate().map(|(k, n)| (n.to_string(), 1.0 + k as f32 * 3.0)).collect();
+        let state = S { tools, doc: Document::new(world, None, 1), blocks: BlockLibrary::default() };
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_accessibility_check(false).wgpu().build_ui_state(
+            |ui, s: &mut S| {
+                crate::theme::install(ui.ctx());
+                egui::Panel::right("noise panel").resizable(true).default_size(220.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| pattern_settings(ui, &mut s.tools, &mut s.doc, &mut s.blocks));
+                });
+            },
+            state,
+        );
+        h.run_steps(3);
+        let first: Vec<egui::Rect> = h.query_all_by_label("Take it out").map(|n| n.rect()).collect();
+        h.run_steps(40);
+        if let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(std::path::PathBuf::from) {
+            h.render().unwrap().save(dir.join("noise-blocks-many.png")).unwrap();
+        }
+        let bins: Vec<egui::Rect> = h.query_all_by_label("Take it out").map(|n| n.rect()).collect();
+        assert_eq!(bins.len(), names.len());
+        for (a, b) in first.iter().zip(&bins) {
+            assert!((a.left() - b.left()).abs() < 0.5, "a bin moved from one frame to the next: {a:?} then {b:?}");
+        }
+        for b in &bins {
+            assert!(b.right() <= 600.5, "a bin out of the window: {b:?}");
+        }
+    }
+
     /// Saving a Noise preset: the name field takes typing as soon as the
     /// menu opens, Enter saves it, Escape leaves without saving. Rendered
     /// with MASSIF_SNAPSHOT_DIR.
@@ -6266,7 +6387,7 @@ mod tests {
             blocks: BlockLibrary,
             search: String,
         }
-        let block = |id: &str, name: &str, full: bool, translucent: bool, category: Category, color: [u8; 3]| Block { id: id.into(), name: name.into(), top: Some("block/x".into()), side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: full, translucent, tall: false, color, side_color: color, category, properties: Vec::new() };
+        let block = |id: &str, name: &str, full: bool, translucent: bool, category: Category, color: [u8; 3]| Block { id: id.into(), name: name.into(), top: Some("block/x".into()), side: None, bottom: None, top_tint: Tint::None, side_tint: Tint::None, full_cube: full, translucent, tall: false, color, side_color: color, category, cross: false, properties: Vec::new() };
         let mut list = vec![
             block("conquest:limestone", "Limestone", true, false, Category::Stone, [200, 196, 180]),
             block("conquest:loamy_dirt", "Loamy Dirt", true, false, Category::Natural, [110, 80, 60]),
@@ -6275,7 +6396,7 @@ mod tests {
         ];
         list.sort_by(|a, b| a.id.cmp(&b.id));
         let mods = vec![massif_assets::ModInfo { name: "Conquest Reforged".to_owned(), namespaces: vec!["conquest".to_owned()], kind: massif_assets::SourceKind::Mod, blocks: 4, ..Default::default() }];
-        let cat = massif_assets::Catalogue { version: "1.20.1".into(), source: std::path::PathBuf::new(), blocks: list, textures: Default::default(), mods, skipped: Vec::new(), definitions: Default::default(), registered: Default::default(), biomes: Vec::new(), colors: Default::default(), connected: Default::default(), stonecutting: Vec::new(), state_properties: Default::default() };
+        let cat = massif_assets::Catalogue { version: "1.20.1".into(), source: std::path::PathBuf::new(), blocks: list, textures: Default::default(), mods, skipped: Vec::new(), definitions: Default::default(), registered: Default::default(), biomes: Vec::new(), colors: Default::default(), connected: Default::default(), stonecutting: Vec::new(), state_properties: Default::default(), turns: Default::default() };
         let mut lib = BlockLibrary::default();
         lib.catalogue = Some(std::sync::Arc::new(cat));
         let draw = |ui: &mut Ui, s: &mut S| {

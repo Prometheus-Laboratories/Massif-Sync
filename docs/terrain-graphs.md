@@ -344,6 +344,14 @@ Albedo is enough. The Generator Viewer shows the map in the Albedo's
 colours, as SatMap's own preview does; the blocks show on the World side's
 map once applied.
 
+To see those blocks before applying, set the Map Output's **Preview** to
+**Minecraft**: SatMap then shows the colour of each block it lays (its own
+**Preview** follows the Map Output's unless set to Realistic or Minecraft).
+**Realistic**, the default, keeps the satellite look. A Custom palette's
+Blocks can be another palette's (a Workshop palette sets them so): changing
+its colours by hand then makes them the nearest to its colours, so that a
+green ground is laid as grass rather than as that palette's basalt.
+
 SatMap nodes added from 1.5.2 on (version 3) choose the blocks by the
 ground's shape more than by its height: on a face, the rock's lighter blocks
 (andesite for Alpine) run down the crests and spurs and its darker ones
@@ -643,6 +651,18 @@ same) to 1 (far) for each, and a board of hillshades side by side
 `massif_terrain::bench`, so that work on erosion and shapes is judged by
 numbers.
 
+### Meshes: shaping the relief by hand
+
+The **Geometry** family has three mesh nodes, marked **Experimental** in the node menu while they settle, for shaping a relief by hand where no node makes the shape you want: an overhang leaning out from a cliff, an arch, a ridge pulled into place.
+
+- **Mesh from Height** turns a height into a mesh: a sheet of vertices over the relief, one every few blocks (at most 1,024 a side, whatever the map's size).
+- **Mesh Sculpt** shapes it. Select it with the Generator Viewer in 3D: a toolbar at the view's top left offers **Orbit** (the left button turns the view, as usual), **Grab** and **Smooth**. With **Grab**, drag the surface under the pointer: it follows the pointer in the plane facing you, so dragging a cliff's top sideways leans it out over the void. **Smooth** evens the surface out where you paint. `[` and `]` make the brush smaller and larger; its circle follows the pointer on the relief. The right and middle buttons and the wheel still move the view.
+- **Mesh to Height** brings the mesh back: **Height** is the ground, and where the mesh folds over itself the rock above the void comes out as **Level top** and **Level bottom**, to wire into the Map Output's **Level 1 top** and **Level 1 bottom**. Wire the relief the mesh came from into **Detail**: the sculpt's change is added to it, so untouched land keeps every block of its detail on a large map.
+
+In 3D the viewer draws a mesh, and the Height of a Mesh to Height, with the mesh's own triangles, so that an overhang shows as it is; Apply writes the ground and the level as the Map Output takes them.
+
+Every stroke is kept in the Mesh Sculpt, in order, and played again each time the graph is evaluated. Change a node before it, a noise's height, an erosion, and your strokes stay where you made them, on the new relief; the graph gives the same result each time, saved and loaded. A stroke grabs the surface within its radius of where you pressed, measured in 3D, so grabbing a cliff's top leaves the ground at its foot where it is. Each stroke is one step to undo.
+
 ### Underground
 
 A **Cave layer** node is one of the map's cave layers
@@ -764,6 +784,9 @@ probably meant; `terrain patch` applies edits a step at a time (add, set,
 link, unlink, remove, rename) or a JSON Patch; `terrain render` draws a
 graph; `terrain migrate` prints a world's graph, migrated; `terrain build`
 builds a graph into a world.
+`terrain catalog --index` lists every type in a line each, `--node <type>`
+gives one alone, and `terrain schema --page <n>` gives the schema in pages:
+see [Massif for AI agents](ai-tools.md).
 
 ## The generator graph
 
@@ -798,14 +821,22 @@ builds a graph into a world.
 - **Remove and reconnect** (⌘X, as Blender's Ctrl X, or a node's menu):
   the selected nodes go, and what they fed is wired from what fed them, by
   their first wired input, when what it carries fits.
+- **Connect matching** (⇧F, or the menu of one of two nodes selected):
+  with two nodes selected (Shift-click), every output of the one upstream
+  is wired to the input of the other of the same name and type (a Rock
+  slide's Rock to SatMap's Rock as well), in one step to undo: an Erosion
+  node's Height, Flow, Wear and Deposition into a SatMap at once. Upstream
+  is the node that already feeds the other, else the one whose outputs
+  match more of the other's inputs, else the one on the left. Inputs
+  already wired keep their wire; when nothing matches, the graph says so.
 - **Arrange**: the grid button lays the selected nodes (or all) out in
   layers from their sources on the left to their output on the right, each
   node spaced by its real size so that none overlaps another, the order in
   each layer the one where the fewest wires cross, each node drawn toward
   what it is wired to and put in the layer where its wires are shortest.
-  A wire that crosses several layers runs through reroute points in the
-  gaps between them rather than over the nodes (the points it had before
-  are dropped). A frame is laid out as a block: its nodes inside
+  A wire that crosses several layers keeps off the nodes between with as
+  few reroute points as it takes, two in most graphs, none where nothing
+  is in its way (the points it had before are dropped). A frame is laid out as a block: its nodes inside
   it, the frame fitted round them, placed whole among the rest; a folded
   frame moves as one piece. Nodes wired to nothing wait in rows under the
   rest. With nodes selected only they move; it is one step to undo. A
@@ -830,7 +861,14 @@ script or a model uses: see [For models and scripts](#for-models-and-scripts).
 
 Each node shows its result as a thumbnail, lit as the viewer lights it,
 with the range of its values (in blocks for a height, from 0 to 1 for a
-mask) when the graph is zoomed in.
+mask) when the graph is zoomed in. A node whose **Water** output is
+connected (a Caldera's crater lake, a river's water) draws that water over
+its relief in its thumbnail, and the Map Output's thumbnail draws the water
+its Water input carries, as the viewer and Apply do.
+
+The search forgives typing faults: "erro" or "erosoin" finds Erosion, "mix
+colors" Mix colours. Under three results it adds **Suggestions**, the nodes
+closest to what it found; the Node Library's search does the same.
 
 ![The add-node search of the Generator Graph after typing therm](images/generator-add-node.png)
 
@@ -1064,7 +1102,9 @@ another side stops it too.
   centre to the middle of the basin around it (a crater, a valley's floor)
   and grows the radius to its nearest rim, from the Map Output's heights.
 - At the picture's top right, the settings changed most often are at
-  hand: **Relief** (how much it is exaggerated), **Mask** (the opacity of a
+  hand: **Relief** (how much steeper it is drawn than it is: 1× is true;
+  in 3D a low relief is drawn steeper by itself, and the field says by how
+  much), **Mask** (the opacity of a
   mask over its relief), the **Resolution**, and in 2D the contour lines.
 - Where the viewer looks from, in 2D and in 3D, is kept in the map: it opens
   where it was when the map was saved.
@@ -1119,11 +1159,29 @@ another side stops it too.
   stretches them taller on a larger map; **World range** lays the terrain's height
   range from **Ground from Y** to **Ground to Y** whatever the map's size.
   Graphs made before 1.5.2 keep World range from 0 to 320, a unit a block,
-  and apply as they did. The world's things stay in blocks: the sea level,
+  and apply as they did; an example started from the Node Library is a new
+  graph, in Keep proportions, and so is the home screen's **Alpine range**:
+  on a map smaller than its terrain its range is made up to twice as tall
+  in the graph itself (its **Height**), so that it still reads as mountains
+  while its slopes on the map are those the viewer shows; what replaces the
+  range in the graph keeps its own slopes. A graph saved with Massif 1.5 is
+  laid as it was, until its **Heights** are chosen again: from then on, laid
+  smaller in Keep proportions, its shallow rivers keep their water and its
+  Forests read the map's true slopes, and Massif 1.5 no longer builds it
+  (it says that the graph was made with a newer Massif). World range over a
+  map smaller than the terrain makes slopes steeper than the terrain's, 5.3
+  times for 4,096 blocks over 768, and the 3D viewer draws the relief that
+  steep, as Apply lays it. In Keep proportions the viewer draws the terrain
+  itself, the same whatever the map. Whenever the map changes the slopes or
+  shrinks the relief, a note under Apply says how it will stand (**On this
+  map · Y 70 to 258, slopes 5.3× steeper**), with a click to the other
+  setting, whose tooltip says what it gives; **Heights** in the **Apply**
+  menu shows both. The world's things stay in blocks: the sea level,
   the Map Output's range, volumes, caves, forests and villages. The map's **Apply** menu (the arrow
   beside it) says how much, and its **Terrain** row lays it **At its
   scale** instead: a block of the terrain a block of the map, its square
-  around the map's middle. Forests keep their spacing and villages their
+  around the map's middle; where that square is wider than the map, Apply
+  makes new land there, on a map longer than wide too. Forests keep their spacing and villages their
   size in the map's blocks either way. To place a graph in a part of the
   map, give it a graph area: the terrain is stretched over the area the
   same way. A level whose
@@ -1254,6 +1312,14 @@ of an existing island. The arrow beside **Apply to map** opens the
   output is the layer its setting names (a ground cover or an object
   layer) as a mask, and its **Border** output 1 across the area's border,
   0 at the outline and where the area is whole.
+- In any graph, the **Map** node reads one column of the map for each
+  sample, one a block at most. A coarse picture of a large map is made of a
+  column in so many, and the figures at its bottom left say so (**1 block in
+  64 of the map**); one finer than a block draws the map's blocks larger.
+  A terrain is a square: past the edges of a map longer than wide, and where
+  the map has no land, **Beyond the map** says what is read. **Goes on**
+  carries the land and the water of the map's edge on; **Flat** gives a dry
+  plain at the sea level, as graphs made before this setting keep doing.
 - **Protect** makes a protected area of the selection's shape: every Apply,
   the whole map's and the areas', leaves it as it is, fading into it across
   its border. The protected areas are listed in the Map menu, to delete.
@@ -1267,7 +1333,7 @@ Apply to an area is one step to undo, the area's kept ground with it.
 
 ## MassifScript
 
-A graph can be written as text, and text made into a graph: the **script** button at the top right of the Generator Graph (a page with `<>`) shows the **Script** pane. **Apply** builds the graph from the script (one step to undo), **From graph** writes the graph open as a script, and **Copy for AI** copies a guide to paste into any AI chat (ChatGPT, Claude, Mistral…): the language, every node, examples and the graph open now. Paste the script it answers into the pane, and Apply. See [MassifScript](massifscript.md) and [its reference](massifscript-reference.md). An MCP server, so that an AI assistant could work on the graph in Massif directly, is planned, not shipped.
+A graph can be written as text, and text made into a graph: the **script** button at the top right of the Generator Graph (a page with `<>`) shows the **Script** pane. **Apply** builds the graph from the script (one step to undo), **From graph** writes the graph open as a script, and **Copy for AI** copies a guide to paste into any AI chat (ChatGPT, Claude, Mistral…): the language, every node, examples and the graph open now. Paste the script it answers into the pane, and Apply. See [MassifScript](massifscript.md) and [its reference](massifscript-reference.md). An AI assistant can also build graphs and worlds itself through the MCP server, `massif-cli mcp`, on files: see [Massif for AI agents](ai-tools.md).
 
 ![The Script pane beside the Generator Graph, the Copy for AI button among its commands](images/generator-script.png)
 
@@ -1295,6 +1361,7 @@ Script pane's included).
 | ⌘C, ⌘V | copy, paste at the pointer |
 | X, Delete, Backspace | remove the selected nodes (a frame selected: the frame, its nodes staying) |
 | ⌘X | remove and reconnect |
+| ⇧F | connect matching: wire the two selected nodes' outputs to the inputs of the same name and type |
 | M | bypass the selected nodes, or stop (Blender's mute) |
 | H | fold or unfold the selected nodes |
 | ⌘G | make a composite of the selected nodes |

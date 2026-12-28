@@ -13,7 +13,7 @@
 use crate::doc::Document;
 use crate::theme::{self, Icon, Palette};
 use crate::widgets::{Field, row};
-use egui::{Align2, Color32, FontId, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use massif_core::animation::{Animation, Pose};
 use massif_core::coords::TilePos;
 use massif_render::map_source::{Extent, MapBuilder, target_for, tiles_by_distance};
@@ -48,8 +48,27 @@ struct Still {
     light: Light,
     /// Denoised before it is saved.
     denoise: bool,
+    /// The style it is saved in (see `massif_render::style`).
+    style: u32,
     row: u32,
     started: Instant,
+}
+
+impl Still {
+    /// As its style draws it: all but Natural are the renderer's own images,
+    /// clean after a few samples; an EXR has the light as traced whatever
+    /// the style.
+    fn ready(mut self) -> Self {
+        if massif_render::style::drawn(self.style) {
+            if self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr")) {
+                self.style = massif_render::style::NATURAL;
+            } else {
+                self.samples = self.samples.min(massif_render::LOOK_SAMPLES);
+                self.denoise = false;
+            }
+        }
+        self
+    }
 }
 
 /// What a frame of an animation gives its writer: the samples to denoise
@@ -57,6 +76,22 @@ struct Still {
 enum FrameData {
     Samples(massif_render::gpu::Samples),
     Image(u32, u32, Vec<u8>),
+}
+
+/// Frames of an animation drawn and not written yet, at most: past them
+/// the next is not drawn, and the interface goes on, until the writer has
+/// caught up.
+const FRAMES_WAITING: u32 = 3;
+
+/// The memory those frames may take. A frame of 3840 × 2160 is 330 MB of
+/// samples and one of 7680 × 4320 1.3 GB: they wait one at a time, the next
+/// still drawn while it is written.
+const WAITING_BYTES: u64 = 512 << 20;
+
+/// How many frames of `size` may wait for the writer.
+fn frames_waiting(size: [u32; 2]) -> u32 {
+    let frame = size[0] as u64 * size[1] as u64 * massif_render::gpu::Samples::PIXEL;
+    (WAITING_BYTES / frame.max(1)).clamp(1, FRAMES_WAITING as u64) as u32
 }
 
 /// An animation being drawn along the Timeline's camera path, a still a
@@ -71,11 +106,15 @@ struct Movie {
     size: [u32; 2],
     samples: u32,
     denoise: bool,
+    style: u32,
     light: Light,
     time: Time,
-    tx: Option<std::sync::mpsc::SyncSender<(u32, FrameData)>>,
+    tx: Option<std::sync::mpsc::Sender<(u32, FrameData)>>,
     written: Arc<std::sync::atomic::AtomicU32>,
     result: Receiver<Result<String, String>>,
+    /// Closed before its last frame, as its map was left (`true`) or the
+    /// blocks' textures changed.
+    stopped: Option<bool>,
     started: Instant,
 }
 
@@ -91,7 +130,13 @@ impl Movie {
         apply_tracks(&self.anim, t, &mut light, &mut time);
         light.time = t;
         let camera = Orbit::between(pose.eye, pose.target).camera(pose.fov.clamp(10.0, 100.0));
-        Some(Still { path: PathBuf::new(), size: self.size, samples: self.samples, camera, light, denoise: self.denoise, row: 0, started: Instant::now() })
+        Some(Still { path: PathBuf::new(), size: self.size, samples: self.samples, camera, light, denoise: self.denoise, style: self.style, row: 0, started: Instant::now() }.ready())
+    }
+
+    /// Whether the writer has room for another frame: at most
+    /// [`frames_waiting`] wait for it, each as large as the image.
+    fn room(&self) -> bool {
+        self.frame - self.first < self.written.load(std::sync::atomic::Ordering::Relaxed) + frames_waiting(self.size)
     }
 
     /// Frames drawn and written so far, of those to draw this time.
@@ -129,51 +174,10 @@ impl Default for Time {
 /// The ready-made looks of the sky, by name.
 const PRESETS: [&str; 7] = [tn!("Clear noon"), tn!("Fair weather"), tn!("Golden hour"), tn!("Blue hour"), tn!("Foggy morning"), tn!("Night"), tn!("Valley mist")];
 
-/// Put a ready-made look of the sky on `light`, its sun by `time` (the
-/// clouds from the sea level `sea`, the fog and the mist lying on the floor
-/// of the map's valleys `valley`, whatever the map's height).
-///
-/// A look sets everything of the sky it owns (the hour, the sun's and the
-/// sky's strength, the air, the haze, the fog, the clouds, the exposure),
-/// and leaves the rest (the lens, the bounces, the grass, the water) as it
-/// was.
+/// Put a ready-made look of the sky on `light` (see
+/// [`massif_render::camera::sky_preset`]), its sun by `time`.
 fn preset(k: usize, light: &mut Light, time: &mut Time, sea: f32, valley: f32) {
-    let d = Light::default();
-    let base = Light {
-        sun_strength: d.sun_strength,
-        sun_tint: d.sun_tint,
-        sky_strength: d.sky_strength,
-        air: d.air,
-        haze: d.haze,
-        haze_g: d.haze_g,
-        fog: 0.0,
-        fog_height: valley + 8.0,
-        fog_falloff: d.fog_falloff,
-        fog_g: d.fog_g,
-        moon: d.moon,
-        cloud_cover: 0.0,
-        cloud_height: sea + 1200.0,
-        cloud_thickness: d.cloud_thickness,
-        cloud_density: d.cloud_density,
-        cloud_size: d.cloud_size,
-        exposure: d.exposure,
-        ..*light
-    };
-    let (hour, l) = match k {
-        0 => (12.5, base),
-        1 => (14.5, Light { cloud_cover: 0.42, ..base }),
-        2 => (18.8, Light { haze: 4.0, cloud_cover: 0.2, exposure: 2.5, ..base }),
-        // Twilight and moonlight are a thousand and some hundred thousand
-        // times dimmer than day: exposed for them, as a camera would be.
-        3 => (20.1, Light { haze: 2.0, exposure: 60.0, ..base }),
-        // Fog one sees 300 blocks through, lying in the low ground.
-        4 => (7.5, Light { fog: 3.912 / 300.0, fog_height: valley + 6.0, fog_falloff: 10.0, haze: 1.5, exposure: 0.8, ..base }),
-        // A thin bright mist in the low ground at sunrise, the air clear
-        // above it.
-        6 => (6.6, Light { fog: 3.912 / 120.0, fog_height: valley + 2.0, fog_falloff: 6.0, fog_g: 0.75, haze: 1.2, exposure: 1.6, ..base }),
-        5 => (23.0, Light { exposure: 40.0, moon: 1.0 / 150.0, ..base }),
-        _ => (12.5, base),
-    };
+    let (hour, l) = massif_render::camera::sky_preset(k, light, sea, valley);
     *light = l;
     time.hour = hour;
     light.set_time(time.hour, time.day, time.latitude, time.north);
@@ -210,6 +214,7 @@ impl Orbit {
     /// turning as much: Blender's orbit about the point under the pointer
     /// (its "Orbit Around Selection" with "Auto Depth"), the pivot staying
     /// where it is on the screen.
+    #[cfg(test)]
     fn orbit_about(&mut self, pivot: [f64; 3], dyaw: f32, dpitch: f32) {
         let eye = self.eye();
         let pitch = (self.pitch + dpitch).clamp(-1.55, 1.55);
@@ -234,18 +239,6 @@ impl Orbit {
         *self = Orbit::from_eye(eye, self.yaw, self.pitch, (self.distance * factor).max(0.5));
     }
 
-    /// Slid across the view by `dx`, `dy` pixels (y down), `per_pixel`
-    /// blocks a pixel at the depth of the point held: that point follows
-    /// the pointer.
-    fn pan(&mut self, dx: f64, dy: f64, per_pixel: f64) {
-        let b = self.camera(50.0).basis();
-        let (r, u) = (b.right, b.up);
-        let d = [(-r.x as f64 * dx + u.x as f64 * dy) * per_pixel, (-r.y as f64 * dx + u.y as f64 * dy) * per_pixel, (-r.z as f64 * dx + u.z as f64 * dy) * per_pixel];
-        for (t, d) in self.target.iter_mut().zip(d) {
-            *t += d;
-        }
-    }
-
     /// The eye and the ray through the point `at` of `view`.
     fn ray(&self, fov: f32, view: Rect, at: egui::Pos2) -> ([f64; 3], [f64; 3]) {
         let camera = self.camera(fov);
@@ -254,24 +247,6 @@ impl Orbit {
         let ndc = [((at.x - view.left()) / view.width()) * 2.0 - 1.0, ((at.y - view.top()) / view.height()) * 2.0 - 1.0];
         let d = (b.forward + b.right * (ndc[0] * tan * view.width() / view.height()) - b.up * (ndc[1] * tan)).normalize();
         (camera.eye, [d.x as f64, d.y as f64, d.z as f64])
-    }
-
-    /// Slid level so that `held`, a point of the land, is under `at`:
-    /// the land dragged as a map is, the point held staying under the
-    /// pointer. Nothing toward the horizon, where the ground under the
-    /// pointer would run off.
-    fn grab(&mut self, held: [f64; 3], fov: f32, view: Rect, at: egui::Pos2) {
-        let (eye, dir) = self.ray(fov, view, at);
-        if dir[1].abs() < 1e-3 {
-            return;
-        }
-        let t = (held[1] - eye[1]) / dir[1];
-        let far = 20.0 * ((held[0] - eye[0]).hypot(held[2] - eye[2]).hypot(held[1] - eye[1])) + 1000.0;
-        if t <= 0.0 || t > far {
-            return;
-        }
-        self.target[0] += held[0] - (eye[0] + dir[0] * t);
-        self.target[2] += held[2] - (eye[2] + dir[2] * t);
     }
 
     /// Turning about `target` from `eye`.
@@ -325,6 +300,9 @@ struct Playback {
 }
 
 pub struct RenderSide {
+    /// The writer of the animations waits while this is set (tests).
+    #[cfg(test)]
+    pub hold_writer: Arc<std::sync::atomic::AtomicBool>,
     scene: Option<Scene>,
     /// The scene around where the camera went, built in the background
     /// while the one shown stays: it takes its place once whole.
@@ -356,6 +334,13 @@ pub struct RenderSide {
     /// The view shown denoised, and the stills saved so.
     denoise: bool,
     still_denoise: bool,
+    /// Stills saved as OpenEXR (their linear light) rather than PNG.
+    still_exr: bool,
+    /// The folder stills go to without asking; none to ask each time.
+    still_folder: Option<PathBuf>,
+    /// The style the image is given (see `massif_render::style`): the
+    /// view's, the stills' and the animations' saved.
+    style: u32,
     /// Open Image Denoise on the view: the image it is working on (the
     /// renderer's round of samples), the round last seen, the samples last
     /// denoised, and whether its image is the one shown.
@@ -363,6 +348,11 @@ pub struct RenderSide {
     round: u64,
     intel_at: u32,
     intel_shown: bool,
+    /// The image started over for the map alone (built), the view as it
+    /// was; then the image shown kept until the new one is as clean (see
+    /// [`CLEAN_AT`]) or Open Image Denoise's comes.
+    soft_restart: bool,
+    soft_hold: bool,
     /// The grass drawn as blades of grass (detailed), not as the game's.
     blades: bool,
     still: Option<Still>,
@@ -381,11 +371,17 @@ pub struct RenderSide {
     /// The area the view was drawn in, and in which pass: only one area
     /// draws it a pass, the others say where it is.
     drawn: Option<(u64, u64)>,
+    /// When it was last drawn (the interface's time); the map and the
+    /// dimension of the scene given back since (see `rest_if_hidden`): made
+    /// again as it was, camera and light, when the view comes back.
+    drawn_at: f64,
+    rested: Option<(u64, usize)>,
     playback: Playback,
     /// How fast W A S D walk, times the distance ahead (the wheel, while
     /// walking); the keys held, by their places; the point a drag turns
     /// about (or slides) and how far it is; `.` pressed: in close there.
-    walk_factor: f64,
+    /// The camera as the view steering it left it.
+    steered: Option<Orbit>,
     /// The minimap: drawn at the document's revision (its texture and the
     /// blocks it covers), being drawn, when it was last asked.
     minimap: Option<(u64, egui::TextureHandle, [f64; 4])>,
@@ -402,11 +398,12 @@ pub struct RenderSide {
     /// The render camera, as Blender's camera object, apart from the view
     /// while it is not locked to it: what stills, keyframes and the video
     /// are taken from.
-    lock_camera: bool,
-    camera: Option<Orbit>,
-    held: HashSet<egui::Key>,
-    grab: Option<([f64; 3], f64)>,
+    /// The next click in the Render Viewport sets the focus distance.
+    pick_focus: bool,
     focus_here: bool,
+    /// Preview: the 3D view's quick image of the same camera and sun (see
+    /// [`crate::view3d::Drive`]), with tools of its own that do nothing.
+    preview: Option<Box<(crate::view3d::View3d, crate::tools::ToolState)>>,
 }
 
 impl Default for RenderSide {
@@ -415,6 +412,8 @@ impl Default for RenderSide {
         let time = Time::default();
         light.set_time(time.hour, time.day, time.latitude, time.north);
         Self {
+            #[cfg(test)]
+            hold_writer: Default::default(),
             scene: None,
             next_scene: None,
             scenes_made: 0,
@@ -433,10 +432,15 @@ impl Default for RenderSide {
             still_samples: 256,
             denoise: true,
             still_denoise: true,
+            still_exr: false,
+            still_folder: None,
+            style: massif_render::style::NATURAL,
             intel: None,
             round: 0,
             intel_at: 0,
             intel_shown: false,
+            soft_restart: false,
+            soft_hold: false,
             blades: false,
             still: None,
             movie: None,
@@ -449,7 +453,9 @@ impl Default for RenderSide {
             view_px: [0; 2],
             drawn: None,
             playback: Playback::default(),
-            walk_factor: 1.0,
+            drawn_at: 0.0,
+            rested: None,
+            steered: None,
             minimap: None,
             minimap_job: None,
             minimap_asked: None,
@@ -457,21 +463,28 @@ impl Default for RenderSide {
             key_hover: 0,
             timeline_pass: 0,
             most_samples: MOST_SAMPLES,
-            lock_camera: true,
-            camera: None,
-            held: HashSet::new(),
-            grab: None,
+            pick_focus: false,
             focus_here: false,
+            preview: None,
         }
     }
 }
 
-/// An image denoised on the processor: its light (linear) and exposure.
-type Denoised = Result<(Vec<f32>, massif_render::color::Tone), String>;
+/// An image denoised on the processor: its bytes, as shown.
+type Denoised = Result<Vec<u8>, String>;
 
 /// The samples a pixel at which the view is denoised by Open Image
 /// Denoise (and at the last, where it stops).
 const INTEL_AT: [u32; 6] = [1, 4, 16, 64, 256, 1024];
+
+/// While the map's chunks are being built, the samples the view's image
+/// is a running mean of: the chunks come in as they are put on the
+/// graphics card, the image never starting over to a sample's grain.
+const BUILD_MEAN: u32 = 8;
+/// Samples of an image started over for the map alone (once built) before
+/// it takes the place of the one shown: the graphics card's filter makes
+/// them about as clean.
+const CLEAN_AT: u32 = 8;
 
 /// A section's title over its well, as Blender's panels: a click folds the
 /// well away (and back), kept per section.
@@ -616,6 +629,12 @@ impl RenderSide {
         self.scene.as_ref().map_or(0, |s| s.renderer.samples)
     }
 
+    /// The drawn look the image is in, once its passes are made (tests).
+    #[cfg(test)]
+    pub fn look(&self) -> u32 {
+        self.scene.as_ref().map_or(0, |s| s.renderer.look())
+    }
+
     /// Forget the scene, the camera kept: it is built afresh (tests).
     #[cfg(test)]
     pub fn rebuild(&mut self) {
@@ -626,6 +645,36 @@ impl RenderSide {
     #[cfg(test)]
     pub fn image(&self) -> Option<(u32, u32, Vec<u8>)> {
         self.scene.as_ref()?.renderer.read_image()
+    }
+
+    /// Hold the view's image, as the view's own denoised image does once
+    /// shown (tests).
+    #[cfg(test)]
+    pub fn hold_view(&mut self) {
+        if let Some(scene) = &mut self.scene {
+            scene.renderer.hold = true;
+        }
+    }
+
+    /// The graphics card the view is drawn on, and its queue (tests).
+    #[cfg(test)]
+    pub fn gpu(&self) -> Option<(wgpu::Device, wgpu::Queue)> {
+        self.scene.as_ref().map(|s| s.renderer.gpu()).map(|(d, q)| (d.clone(), q.clone()))
+    }
+
+    /// The height of the highest block of the chunk of `(x, z)` (tests).
+    #[cfg(test)]
+    pub fn surface(&self, x: f64, z: f64) -> f64 {
+        self.scene.as_ref().and_then(|s| s.renderer.surface(x, z)).unwrap_or(0.0)
+    }
+
+    /// Put the style on, Natural for one that is gone (tests, as the
+    /// setting does).
+    #[cfg(test)]
+    pub fn set_style(&mut self, doc: &mut Document, style: u32) {
+        let ink = massif_render::style::ink(style);
+        doc.world.meta.render_style = massif_core::world::RenderStyle { style: style & 0xff, monochrome: ink != 0, ink };
+        self.style = style_of(doc);
     }
 
     /// Draw the map's animation now into `target`, without asking where
@@ -644,13 +693,42 @@ impl RenderSide {
         (self.movie.is_some(), self.movie_saved.as_ref())
     }
 
+    /// The frames of the animation under way given to its writer, and those
+    /// written (tests).
+    #[cfg(test)]
+    pub fn movie_frames(&self) -> (u32, u32) {
+        self.movie.as_ref().map_or((0, 0), |m| (m.frame - m.first, m.progress().0))
+    }
+
+    /// Where a still of `size` is saved: under a free name in the folder
+    /// chosen, else where the save dialog says (none if cancelled), in the
+    /// format chosen.
+    fn still_path(&self, doc: &Document, size: [u32; 2]) -> Option<PathBuf> {
+        let ext = if self.still_exr { "exr" } else { "png" };
+        let export = crate::file_names::Export { name: &doc.title(), kind: tr!("Render"), size: Some(size) };
+        if let Some(folder) = self.still_folder.as_ref().filter(|f| f.is_dir()) {
+            let naming = crate::file_names::current();
+            let stem = naming.format(&export, crate::file_names::Moment::now(), naming.counter + 1);
+            return Some(crate::file_names::saved(folder.join(crate::file_names::free_name(Some(folder), &stem, ext))));
+        }
+        let d = crate::file_names::dialog(export, ext);
+        let d = if self.still_exr { d.add_filter(tr!("OpenEXR, linear light with depth, normal and albedo"), &["exr"]) } else { d.add_filter(tr!("PNG image"), &["png"]) };
+        d.save_file().map(crate::file_names::saved)
+    }
+
     /// Draw a still now, without asking where: for tests.
     #[cfg(test)]
     pub fn save_still(&mut self, path: PathBuf, size: [u32; 2], samples: u32) {
         let fov = self.fov;
         if let Some(orbit) = self.shot() {
-            self.still = Some(Still { path, size, samples, camera: orbit.camera(fov), light: self.light, denoise: self.still_denoise, row: 0, started: Instant::now() });
+            self.still = Some(Still { path, size, samples, camera: orbit.camera(fov), light: self.light, denoise: self.still_denoise, style: self.style, row: 0, started: Instant::now() }.ready());
         }
+    }
+
+    /// Give up the still being drawn (tests).
+    #[cfg(test)]
+    pub fn drop_still(&mut self) {
+        self.still = None;
     }
 
     /// Whether a still is being drawn or written.
@@ -741,15 +819,6 @@ impl RenderSide {
         self.orbit.map(|o| (o.yaw, o.pitch, o.target, o.eye()))
     }
 
-    /// Lock Camera to View on or off, as its switch (tests).
-    #[cfg(test)]
-    pub fn set_lock_camera(&mut self, on: bool) {
-        if !on && self.lock_camera {
-            self.camera = self.orbit;
-        }
-        self.lock_camera = on;
-    }
-
     /// Whether the Timeline's camera path plays (tests).
     #[cfg(test)]
     pub fn playing(&self) -> bool {
@@ -780,17 +849,24 @@ impl RenderSide {
         self.orbit = Some(Orbit { target, yaw, pitch, distance });
     }
 
+    /// The view's camera and the fog's height (tests).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn camera_and_fog(&self) -> (Option<([f64; 3], f32, f32, f64)>, f32) {
+        (self.orbit.map(|o| (o.target, o.yaw, o.pitch, o.distance)), self.light.fog_height)
+    }
+
     /// Tiles the map changed in: built again when the side is shown.
     pub fn invalidate(&mut self, tiles: &[TilePos]) {
         if self.scene.is_some() {
             self.dirty.extend(tiles.iter().copied());
         }
+        self.invalidate_preview(tiles);
     }
 
-    /// Where stills, keyframes and the video are taken from: the view, or
-    /// the camera apart from it while it is not locked to the view.
+    /// Where stills, keyframes and the video are taken from: the view.
     fn shot(&self) -> Option<Orbit> {
-        if self.lock_camera { self.orbit } else { self.camera.or(self.orbit) }
+        self.orbit
     }
 
     /// The camera and the sun now, as a keyframe holds them.
@@ -811,7 +887,116 @@ impl RenderSide {
 
     /// The Render Viewport: the map path-traced in `ui`'s whole room. Area
     /// `area` draws it, unless another did in this pass.
+    /// The Render Viewport's header: Preview (the 3D view's quick image)
+    /// or Rendered (the path tracer's), kept with the project.
+    pub fn header(&mut self, ui: &mut Ui, doc: &mut Document) {
+        let traced = doc.world.meta.render_traced;
+        if let Some(k) = crate::header_fit::choice(ui, "render viewport shading", &[tr!("Preview"), tr!("Rendered")], traced as usize) {
+            let want = k == 1;
+            if want != traced {
+                doc.world.meta.render_traced = want;
+                doc.mark_changed();
+                if !want {
+                    // The 3D view's image builds again from the map as it is.
+                    if let Some(p) = &mut self.preview {
+                        p.0.invalidate_all();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the viewport shows the 3D view's quick image (Preview).
+    #[cfg(test)]
+    pub fn previewing(&self, doc: &Document) -> bool {
+        !doc.world.meta.render_traced && self.still.is_none() && self.movie.is_none()
+    }
+
+    /// Whether the Preview's 3D view is still building tiles (tests).
+    #[cfg(test)]
+    pub fn preview_building(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.0.pending() > 0 || p.0.building())
+    }
+
+    /// The Preview no longer shown stops building, and after a while gives
+    /// back its memory, as the other 3D views do.
+    pub fn rest_if_hidden(&mut self, ctx: &egui::Context, recording: bool) {
+        if let Some(p) = &mut self.preview {
+            p.0.rest_if_hidden(ctx);
+        }
+        // The path tracer's scene too, unless an image or an animation is
+        // being drawn or written, the Timeline plays, or the app's
+        // performance is being recorded.
+        let shown = self.drawn.is_some_and(|(p, _)| p + 1 >= ctx.cumulative_pass_nr());
+        let busy = self.still.is_some() || self.movie.is_some() || self.writing.is_some() || self.playback.playing || recording;
+        if let Some(s) = self.scene.as_ref().filter(|_| !shown && !busy)
+            && crate::view3d::rested(ctx, self.drawn_at, crate::view3d::SCENE_RELEASE)
+        {
+            log::info!("render out of sight: its scene of {} tiles given back", s.built.len());
+            self.rested = Some((s.generation, s.dim));
+            (self.scene, self.next_scene) = (None, None);
+            self.dirty.clear();
+            crate::memory::freed();
+        }
+    }
+
+    /// What the Preview holds on the graphics card, in bytes (tests).
+    #[cfg(test)]
+    pub fn preview_bytes(&self) -> u64 {
+        self.preview.as_ref().map_or(0, |p| p.0.gpu_bytes())
+    }
+
+    /// What the scene shown holds on the graphics card (tests).
+    #[cfg(test)]
+    pub fn memory(&self) -> Option<massif_render::Memory> {
+        self.scene.as_ref().map(|s| s.renderer.memory())
+    }
+
+    /// Whether the graphics card can draw an image of `size` (tests).
+    #[cfg(test)]
+    pub fn fits(&self, size: [u32; 2]) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.renderer.fits(size[0], size[1]))
+    }
+
+    /// The row the still being drawn is at (tests).
+    #[cfg(test)]
+    pub fn still_row(&self) -> Option<u32> {
+        self.still.as_ref().map(|s| s.row)
+    }
+
+    /// The tiles edited reach the Preview too.
+    fn invalidate_preview(&mut self, tiles: &[TilePos]) {
+        if let Some(p) = &mut self.preview {
+            p.0.invalidate(tiles);
+        }
+    }
+
+    /// The scene about to change under what is being drawn from it. The map
+    /// `left` (another opened, another dimension shown): an image is given
+    /// up, an animation closes on the frames drawn. The blocks' textures
+    /// alone: an image starts again in the new ones, and so does the first
+    /// frame of an animation; one further on closes too.
+    fn stop_drawing(&mut self, left: bool) {
+        if !left && self.movie.as_ref().is_none_or(|m| m.frame == m.first) {
+            if let Some(still) = &mut self.still {
+                still.row = 0;
+            }
+            return;
+        }
+        let still = self.still.take().is_some();
+        match &mut self.movie {
+            Some(movie) => {
+                if movie.tx.take().is_some() {
+                    movie.stopped = Some(left);
+                }
+            }
+            None if still => self.saved = Some(Err(tr!("The image was not saved: the map it was drawn from was left").to_owned())),
+            None => {}
+        }
+    }
+
     pub fn viewport_ui(&mut self, ui: &mut Ui, area: u64, frame: &eframe::Frame, doc: &mut Document, catalogue: Option<Arc<massif_assets::Catalogue>>) {
+        self.style = style_of(doc);
         let pal = Palette::of(ui);
         let view = ui.available_rect_before_wrap();
         ui.painter().rect_filled(view, 0.0, pal.canvas);
@@ -821,17 +1006,52 @@ impl RenderSide {
             return;
         }
         self.drawn = Some((pass, area));
+        self.drawn_at = ui.input(|i| i.time);
         let Some(render_state) = frame.wgpu_render_state() else {
             ui.painter().text(view.center(), Align2::CENTER_CENTER, tr!("Rendering needs the wgpu renderer"), FontId::proportional(13.0), pal.weak);
             return;
         };
+        if crate::startup::no_render() {
+            ui.painter().text(view.center(), Align2::CENTER_CENTER, tr!("Render is not available on this graphics card: it needs Vulkan, or DirectX 12 with shader model 6"), FontId::proportional(13.0), pal.weak);
+            return;
+        }
         let (device, queue) = (&render_state.device, &render_state.queue);
         let cat_key = catalogue.as_ref().map(|c| Arc::as_ptr(c) as usize);
-        // A new map (or the game's textures read since): a new scene.
-        if self.scene.as_ref().is_some_and(|s| s.generation != doc.generation || s.catalogue != cat_key || s.dim != doc.dim) {
+        // Massif Preview: a shader saved in its folder, the scene made again
+        // with it, seen from where it was.
+        if massif_render::shaders::live() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            if massif_render::shaders::changed() {
+                self.stop_drawing(false);
+                (self.scene, self.next_scene) = (None, None);
+            }
+        }
+        // A new map (or the game's textures read since): a new scene. What
+        // is being drawn of the map left stops there.
+        if let Some(s) = self.scene.as_ref().filter(|s| s.generation != doc.generation || s.catalogue != cat_key || s.dim != doc.dim) {
+            let left = s.generation != doc.generation || s.dim != doc.dim;
+            self.stop_drawing(left);
             self.scene = None;
             self.orbit = None;
+            self.steered = None;
             self.playback = Playback::default();
+        }
+        // The same after its scene was given back while it was out of sight.
+        if self.rested.is_some_and(|r| r != (doc.generation, doc.dim)) {
+            (self.rested, self.orbit, self.steered) = (None, None, None);
+            self.playback = Playback::default();
+        }
+        // The camera where it was left in the project: its place, its way
+        // and its lens.
+        if self.orbit.is_none()
+            && let Some(c) = doc.world.meta.cameras.get("render")
+        {
+            self.orbit = Some(Orbit { target: c.target, yaw: c.yaw, pitch: c.pitch, distance: c.distance });
+            if let Some([fov, focus, aperture]) = c.lens {
+                self.fov = fov.clamp(10.0, 100.0);
+                self.light.focus = focus;
+                self.light.aperture = aperture;
+            }
         }
         // Loading around the view: the camera gone far from the part of the
         // map the scene holds (or the setting changed), a scene around it
@@ -888,6 +1108,9 @@ impl RenderSide {
             ui.ctx().request_repaint();
             if next.builder.is_none() {
                 self.scene = self.next_scene.take();
+                if let Some(still) = &mut self.still {
+                    still.row = 0;
+                }
                 self.last = None;
                 self.texture_size = [0; 2];
             }
@@ -916,7 +1139,9 @@ impl RenderSide {
                 return;
             };
             // A map with a camera path opens where it starts.
-            if let Some(pose) = doc.world.meta.animation.as_ref().and_then(|a| a.sample(0.0)) {
+            let again = self.rested.take().is_some();
+            if !again
+                && let Some(pose) = doc.world.meta.animation.as_ref().and_then(|a| a.sample(0.0)) {
                 self.put(&pose);
                 self.playback.applied = Some(0.0);
             }
@@ -938,9 +1163,11 @@ impl RenderSide {
             // A new renderer, a new image: shown from it even at the same size.
             self.texture_size = [0; 2];
             // The fog and the clouds where they belong on this map.
-            let sea = doc.world.meta.sea_level as f32;
-            self.light.fog_height = sea + 8.0;
-            self.light.cloud_height = sea + 1200.0;
+            if !again {
+                let sea = doc.world.meta.sea_level as f32;
+                self.light.fog_height = sea + 8.0;
+                self.light.cloud_height = sea + 1200.0;
+            }
         }
         let scene = self.scene.as_mut().expect("made above");
         scene.renderer.sea_level = doc.world.meta.sea_level as f64;
@@ -971,7 +1198,12 @@ impl RenderSide {
             scene.started = Instant::now();
         }
 
-        // Built chunks onto the graphics card, a few milliseconds' worth.
+        // Built chunks onto the graphics card, a few milliseconds' worth;
+        // while the map is being built (no still drawn), into a running mean
+        // of the last samples (see below).
+        if scene.builder.is_some() && self.still.is_none() {
+            scene.renderer.cap = BUILD_MEAN;
+        }
         let started = Instant::now();
         let mut changed = false;
         if let Some(builder) = &mut scene.builder {
@@ -1010,11 +1242,8 @@ impl RenderSide {
         // that two blocks over the grass and two kilometres over the map
         // are both in hand. Double-click: in close on the point there (on
         // the sky: the whole map).
-        let sense = if self.still.is_some() { Sense::hover() } else { Sense::click_and_drag() };
-        let response = ui.interact(view, egui::Id::unique(("massif render view", area)), sense);
         let now = ui.input(|i| i.time);
         let map = scene.map;
-        let span = map.width.max(map.depth) as f64 * 16.0;
         let renderer = &scene.renderer;
         let fov = self.fov;
         // The surface under a point of the view: the ray there, the point
@@ -1024,112 +1253,13 @@ impl RenderSide {
             (eye, dir, renderer.pick(eye, dir, 60000.0))
         };
         let point_at = |eye: [f64; 3], dir: [f64; 3], t: f64| [eye[0] + dir[0] * t, eye[1] + dir[1] * t, eye[2] + dir[2] * t];
-        // Track the keys by their places (the walk keys are where W A S D
-        // are on any keyboard), and forget them when the window loses the
-        // keyboard.
-        ui.input(|i| {
-            for e in &i.events {
-                if let egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } = e {
-                    let k = physical_key.unwrap_or(*key);
-                    // (A key pressed with Cmd is a shortcut: macOS does not
-                    // say when it is let go, and it would walk on.)
-                    if *pressed && !modifiers.command {
-                        self.held.insert(k);
-                    } else {
-                        self.held.remove(&k);
-                    }
-                }
-            }
-            if !i.focused {
-                self.held.clear();
-            }
-        });
-        // Space goes up unless a Timeline is shown, where it plays.
-        let timeline_shown = self.timeline_pass + 2 >= ui.ctx().cumulative_pass_nr();
-        let (mods, pointer, scroll, pinch, dt) = ui.input(|i| (i.modifiers, i.pointer.hover_pos(), i.smooth_scroll_delta.y + i.smooth_scroll_delta.x, i.zoom_delta(), i.stable_dt.min(0.1) as f64));
-        let middle = response.dragged_by(PointerButton::Middle);
-        let orbiting = response.dragged_by(PointerButton::Primary) || middle;
-        if response.drag_started_by(PointerButton::Primary) || response.drag_started_by(PointerButton::Middle) {
-            // The pivot (or the point held, to slide): what is under the
-            // pointer as the drag starts, else the point looked at.
-            self.grab = response.interact_pointer_pos().map(|at| {
-                let (eye, dir, t) = under(orbit, at);
-                match t {
-                    Some(t) => (point_at(eye, dir, t), t),
-                    None => (orbit.target, orbit.distance),
-                }
-            });
-        }
-        if orbiting {
-            let d = response.drag_delta();
-            let (pivot, depth) = self.grab.unwrap_or((orbit.target, orbit.distance));
-            if mods.shift {
-                // The point held follows the pointer, across the view.
-                orbit.pan(d.x as f64, d.y as f64, depth * (2.0 * (fov.to_radians() * 0.5).tan() as f64) / view.height().max(1.0) as f64);
-            } else if middle || mods.alt {
-                orbit.orbit_about(pivot, d.x * 0.006, -d.y * 0.006);
-            } else if let Some(at) = pointer {
-                // The land held follows the pointer, as a map dragged.
-                orbit.grab(pivot, fov, view, at);
-            }
-        }
-        if response.drag_stopped() {
-            self.grab = None;
-        }
-        let looking = response.dragged_by(PointerButton::Secondary);
-        if looking {
-            let d = response.drag_delta();
-            let eye = orbit.eye();
-            orbit.orbit_about(eye, d.x * 0.004, -d.y * 0.004);
-        }
-        if (response.hovered() || looking || orbiting) && self.still.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+        // The mouse, the keys and the wheel move the camera as in the 3D
+        // View: its view, drawn (Preview) or not (Rendered), steers it
+        // below. Here, the numeric pad's views.
+        let (mods, pointer) = ui.input(|i| (i.modifiers, i.pointer.hover_pos()));
+        let over = pointer.is_some_and(|p| view.contains(p));
+        if over && self.still.is_none() && !ui.ctx().egui_wants_keyboard_input() {
             use egui::Key;
-            let k = |key: Key| self.held.contains(&key) as i32 as f64;
-            let up = k(Key::E).max(if timeline_shown { 0.0 } else { k(Key::Space) });
-            let down = k(Key::Q).max(k(Key::C));
-            let keys = if mods.command || mods.ctrl { [0.0; 3] } else { [k(Key::W) - k(Key::S), k(Key::D) - k(Key::A), up - down] };
-            let walking = keys != [0.0; 3];
-            // Moving the camera by hand stops a camera path playing, which
-            // would take it back.
-            if (walking || orbiting || looking) && self.playback.playing {
-                self.playback.playing = false;
-            }
-            if looking {
-                if scroll != 0.0 {
-                    self.walk_factor = (self.walk_factor * (scroll as f64 * 0.004).exp()).clamp(0.02, 50.0);
-                }
-            } else if (scroll != 0.0 || pinch != 1.0)
-                && let Some(at) = pointer
-            {
-                // Toward the point under the pointer, a share of the way a
-                // step whatever the distance; on the sky, the point looked
-                // at.
-                let factor = ((-scroll as f64 * 0.003).exp() / pinch as f64).clamp(0.2, 5.0);
-                let (eye, dir, t) = under(orbit, at);
-                let point = t.map_or(orbit.target, |t| point_at(eye, dir, t));
-                if t.is_some() || orbit.distance * factor < span * 3.0 + 2000.0 {
-                    orbit.zoom_toward(point, factor);
-                }
-            }
-            if walking {
-                // Where the eyes look, at a speed by the distance ahead (or
-                // to the ground under the eyes when ahead is sky).
-                let b = orbit.camera(fov).basis();
-                let eye = orbit.eye();
-                let ahead = renderer.pick(eye, [b.forward.x as f64, b.forward.y as f64, b.forward.z as f64], 6000.0);
-                let depth = ahead.unwrap_or_else(|| renderer.surface(eye[0], eye[2]).map_or(200.0, |g| (eye[1] - g).abs().max(2.0)));
-                let speed = walk_speed(depth, self.walk_factor, mods.shift, mods.alt) * dt;
-                let (f, r) = (b.forward, b.right);
-                let step = [
-                    (f.x as f64 * keys[0] + r.x as f64 * keys[1]) * speed,
-                    (f.y as f64 * keys[0] + r.y as f64 * keys[1] + keys[2]) * speed,
-                    (f.z as f64 * keys[0] + r.z as f64 * keys[1]) * speed,
-                ];
-                for (t, d) in orbit.target.iter_mut().zip(step) {
-                    *t += d;
-                }
-                ui.ctx().request_repaint();
-            }
             // The numeric pad's views, as Blender's: 1 from the front, 3
             // from the right, 7 from above (Ctrl: the other side), about
             // the point looked at; . in close on the point under the
@@ -1157,19 +1287,10 @@ impl RenderSide {
                 if i.consume_key(Modifiers::NONE, Key::Period) {
                     self.focus_here = true;
                 }
-                if !self.lock_camera {
-                    if i.consume_key(Modifiers::CTRL | Modifiers::ALT, Key::Num0) {
-                        self.camera = Some(*orbit);
-                    } else if i.consume_key(Modifiers::NONE, Key::Num0)
-                        && let Some(c) = self.camera
-                    {
-                        *orbit = c;
-                    }
-                }
             });
         }
         let focus = std::mem::take(&mut self.focus_here);
-        if (response.double_clicked() || focus)
+        if focus
             && let Some(at) = pointer
         {
             // In close on the point there, half the way.
@@ -1185,10 +1306,11 @@ impl RenderSide {
         if std::mem::take(&mut self.playback.frame_all) {
             *orbit = framing(&map, reach, doc.world.meta.sea_level as f64);
         }
-        // Shift-click: in focus there.
-        if response.clicked()
-            && mods.shift
-            && let Some(at) = response.interact_pointer_pos()
+        // Shift-click, or a click once Pick is pressed: in focus there.
+        if over
+            && (mods.shift || self.pick_focus)
+            && ui.input(|i| i.pointer.primary_clicked())
+            && let Some(at) = pointer
             && let (_, dir, Some(t)) = under(orbit, at)
         {
             let f = orbit.camera(fov).forward();
@@ -1196,6 +1318,10 @@ impl RenderSide {
             if self.light.aperture == 0.0 {
                 self.light.aperture = 0.4;
             }
+            self.pick_focus = false;
+        }
+        if self.pick_focus && over {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
 
         // The image: as large as the view, in pixels; a still's own size
@@ -1210,16 +1336,29 @@ impl RenderSide {
         self.view_px = [(view.width() * ppp).round().max(1.0) as u32, (view.height() * ppp).round().max(1.0) as u32];
         let wanted = self.still.as_ref().map_or(px, |s| s.size);
         scene.renderer.resize(wanted[0], wanted[1]);
-        if scene.renderer.size() != Some(self.texture_size) || self.texture.is_none() {
+        // All but Natural are drawn by the renderer itself, stills too; the
+        // light is shown as traced while their passes are made, and a still
+        // waits for them.
+        let look = self.still.as_ref().map_or(self.style, |s| s.style);
+        let ready = scene.renderer.set_look(look);
+        if !ready {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        let drawn = ready && massif_render::style::drawn(look);
+        let size = scene.renderer.size().unwrap_or(wanted);
+        if size != self.texture_size || self.texture.is_none() {
             let image = scene.renderer.view().expect("made by resize");
             let mut egui_renderer = render_state.renderer.write();
             match self.texture {
                 Some(id) => egui_renderer.update_egui_texture_from_wgpu_texture(device, image, wgpu::FilterMode::Linear, id),
                 None => self.texture = Some(egui_renderer.register_native_texture(device, image, wgpu::FilterMode::Linear)),
             }
-            self.texture_size = scene.renderer.size().unwrap_or(wanted);
+            self.texture_size = size;
         }
         let most = if theme::reduce_motion(ui.ctx()) { 64.min(self.most_samples) } else { self.most_samples };
+        // (No grain in them, and soon no edge left to smooth.)
+        let most = if drawn { most.min(massif_render::LOOK_SAMPLES) } else { most };
+        let denoise = self.denoise && !drawn;
         if let Some(still) = &mut self.still {
             // A band of rows a frame, every row a sample before the next.
             let [w, h] = still.size;
@@ -1227,19 +1366,50 @@ impl RenderSide {
             if still.row == 0 && scene.renderer.samples == 0 {
                 scene.renderer.restart();
             }
+            scene.renderer.cap = 0;
             // Drawn band by band, each sample written as it comes; denoised
-            // once done, if asked.
+            // once done, if asked. Nothing holds the image shown: the view's
+            // own denoised one (`hold`) would keep the still's new image
+            // black until it is done.
             scene.renderer.denoise = false;
-            if let Some(cmd) = scene.renderer.render_rows(&still.camera, &still.light, still.row, (still.row + rows).min(h)) {
-                queue.submit([cmd]);
-            }
-            still.row += rows;
-            if still.row >= h {
+            scene.renderer.hold = false;
+            self.intel = None;
+            self.intel_shown = false;
+            self.soft_hold = false;
+            // A band once the last is done, so that the graphics card never
+            // runs frames behind the interface (a 4K band can take longer
+            // than a frame).
+            // The scene still built (opened just before, or the map edited
+            // since): the image waits for all of it, and starts then.
+            let building = scene.builder.is_some();
+            if building {
+                if still.row > 0 || scene.renderer.samples > 0 {
+                    scene.renderer.restart();
+                }
                 still.row = 0;
-                scene.renderer.sample_done();
+                still.started = Instant::now();
             }
-            ui.ctx().request_repaint();
-            if scene.renderer.samples >= still.samples {
+            let whole = scene.renderer.samples >= still.samples;
+            // An animation's writer behind by too many frames: the next
+            // is kept until it has caught up.
+            let room = self.movie.as_ref().is_none_or(Movie::room);
+            if ready && !building && !whole && !scene.renderer.busy() {
+                if let Some(cmd) = scene.renderer.render_rows(&still.camera, &still.light, still.row, (still.row + rows).min(h)) {
+                    scene.renderer.submit(cmd);
+                }
+                still.row += rows;
+                if still.row >= h {
+                    still.row = 0;
+                    scene.renderer.sample_done();
+                }
+            }
+            let whole = ready && !building && scene.renderer.samples >= still.samples;
+            if whole && !room {
+                ui.ctx().request_repaint_after(Duration::from_millis(20));
+            } else {
+                ui.ctx().request_repaint();
+            }
+            if whole && room {
                 // Done: read it back, and write it away from the frames.
                 let still = self.still.take().expect("drawn above");
                 // Denoised as Blender's renders are (Open Image Denoise, on
@@ -1326,72 +1496,101 @@ impl RenderSide {
             if self.last.is_some_and(|l| l.0 != shown.0 || l.3 != shown.3) {
                 self.moving_until = now + STILL_AFTER;
             }
-            if self.last.is_some_and(|l| l.1 != shown.1) || changed {
+            // While the map is being built, its chunks come into a running
+            // mean of the last samples instead of starting the image over
+            // (it did on every frame a chunk came: a sample a pixel, all
+            // grain, for the whole build); once built, it starts over, the
+            // image so far shown until the new one is as clean.
+            let building = scene.builder.is_some();
+            let built = scene.renderer.cap > 0 && !building;
+            scene.renderer.cap = if building { BUILD_MEAN } else { 0 };
+            let relit = self.last.is_some_and(|l| l.1 != shown.1);
+            if relit || built || (changed && !building) {
                 scene.renderer.restart();
+                self.soft_restart = !relit && self.last.is_some_and(|l| l.0 == shown.0 && l.2 == shown.2 && l.3 == shown.3);
             }
             self.last = Some(shown);
             let moving = now < self.moving_until;
-            // With less motion (Settings ▸ Accessibility), the image settles
-            // sooner and stops there.
-            // Denoised as the samples come (the samples kept as they are);
-            // turned on or off, the image made from them again.
-            // The graphics card's filter at once; Open Image Denoise (as
-            // Blender's) as the samples settle, its image shown in place
-            // of the filter's once it comes.
-            let toggled = scene.renderer.denoise != self.denoise;
-            scene.renderer.denoise = self.denoise;
-            if toggled && !self.denoise {
-                scene.renderer.hold = false;
-                self.intel_shown = false;
-            }
-            let mut drawn = false;
-            // A sample at a time on the graphics card (never frames behind
-            // the interface), none while the window is in the background.
-            let focused = ui.input(|i| i.focused);
-            if (moving || scene.renderer.samples < most) && focused {
-                if !scene.renderer.busy()
-                    && let Some(cmd) = scene.renderer.render(&orbit.camera(self.fov), &self.light, moving)
-                {
-                    scene.renderer.submit(cmd);
-                    drawn = true;
-                }
-                ui.ctx().request_repaint();
-            }
-            let n = scene.renderer.samples;
+            // The samples drawn since the last frame.
+            scene.renderer.follow();
             if scene.renderer.round != self.round {
                 // Started again: what was denoised is of another image.
                 self.round = scene.renderer.round;
                 self.intel = None;
                 self.intel_at = 0;
                 self.intel_shown = false;
-                scene.renderer.hold = false;
+                self.soft_hold = std::mem::take(&mut self.soft_restart) && denoise;
+                scene.renderer.set_hold(self.soft_hold);
             }
-            // (And once more on the last sample, where the image stops.)
-            if !self.intel_shown
-                && (toggled || (drawn && (scene.renderer.denoise_due() || (self.denoise && n >= most))))
-                && let Some(cmd) = scene.renderer.denoise(if self.denoise { 1.0 } else { 0.0 })
-            {
-                queue.submit([cmd]);
+            self.soft_restart = false;
+            // Denoised as the samples come (the samples kept as they are);
+            // turned on or off, the image made from them again.
+            // The graphics card's filter at once; Open Image Denoise (as
+            // Blender's) as the samples settle, its image shown in place
+            // of the filter's once it comes.
+            let toggled = scene.renderer.denoise != denoise;
+            scene.renderer.denoise = denoise;
+            let kept = self.intel_shown || self.soft_hold;
+            if (toggled && !denoise) || (building && kept) || (self.soft_hold && scene.renderer.samples >= CLEAN_AT) {
+                // (Denoised before the chunks came: they show from now on.)
+                scene.renderer.set_hold(false);
+                self.intel_shown = false;
+                self.soft_hold = false;
             }
-            if self.denoise && !moving && self.intel.is_none() && n != self.intel_at && n > 0 && (INTEL_AT.contains(&n) || n >= most) && massif_render::oidn::available()
-                && let Some(mut s) = scene.renderer.read_samples()
+            if toggled || (kept && !self.intel_shown && !self.soft_hold) {
+                scene.renderer.redraw();
+            }
+            // With less motion (Settings ▸ Accessibility), the image settles
+            // sooner and stops there.
+            // Samples one after the other on the graphics card, in short
+            // bands of rows between which the interface's own frames are
+            // drawn; none while the window is in the background.
+            let focused = ui.input(|i| i.focused);
+            let traced = doc.world.meta.render_traced || self.still.is_some() || self.movie.is_some();
+            let n = scene.renderer.samples;
+            // Open Image Denoise at the next of its steps reached (one may go
+            // by while the last runs), and on the last sample; not while the
+            // map is built (its image would hold the chunks coming back).
+            let due = INTEL_AT.iter().find(|&&k| k > self.intel_at).is_some_and(|&k| n >= k) || n >= most;
+            let reads = denoise && !moving && !building && self.intel.is_none() && n != self.intel_at && n > 0 && due && massif_render::oidn::available();
+            if reads
+                && scene.renderer.pause()
+                && let Some(reading) = scene.renderer.ask_samples()
             {
+                // (Read, denoised and toned away from the interface.)
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let result = massif_render::oidn::denoise(&mut s.color, Some(&s.albedo), Some(&s.normal), s.width as usize, s.height as usize).map(|()| (s.color, s.tone));
+                    let result = match reading.take() {
+                        Some(mut s) => massif_render::oidn::denoise(&mut s.color, Some(&s.albedo), Some(&s.normal), s.width as usize, s.height as usize).map(|()| s.tone.map(&s.color)),
+                        None => Err(tr!("the graphics card gave no image").to_owned()),
+                    };
                     let _ = tx.send(result);
                 });
-                self.intel = Some((self.round, rx));
-                self.intel_at = n;
+                scene.renderer.follow();
+                self.intel = Some((scene.renderer.round, rx));
+                self.intel_at = scene.renderer.samples;
+            }
+            let reads = reads && self.intel.is_none();
+            if (moving || building || n < most) && focused && traced {
+                if !reads {
+                    scene.renderer.live(&orbit.camera(self.fov), &self.light, moving, most, most);
+                }
+                ui.ctx().request_repaint();
+            } else {
+                scene.renderer.pause();
+            }
+            if reads || scene.renderer.working() {
+                ui.ctx().request_repaint();
             }
             if let Some((round, rx)) = &self.intel {
                 match rx.try_recv() {
                     Ok(result) => {
                         match result {
-                            Ok((linear, tone)) if *round == self.round && self.denoise => {
-                                scene.renderer.show_linear(&linear, tone);
-                                scene.renderer.hold = true;
+                            Ok(rgba) if *round == scene.renderer.round && denoise => {
+                                scene.renderer.set_hold(true);
+                                scene.renderer.show(&rgba);
                                 self.intel_shown = true;
+                                self.soft_hold = false;
                             }
                             Ok(_) => {}
                             Err(e) => log::warn!("denoising the view: {e}"),
@@ -1406,10 +1605,21 @@ impl RenderSide {
         if let Some(movie) = &self.movie {
             match movie.result.try_recv() {
                 Ok(result) => {
-                    self.movie_saved = Some(result);
+                    let (done, all) = movie.progress();
+                    // A file that could not be written says why, unless
+                    // nothing was there to write.
+                    self.movie_saved = Some(match movie.stopped.filter(|_| result.is_ok() || done == 0) {
+                        Some(true) => Err(tr!("The animation was stopped, as the map it was drawn from was left: {done} of {all} frames were saved", done, all)),
+                        Some(false) => Err(tr!("The animation was stopped, as the blocks' textures changed: {done} of {all} frames were saved", done, all)),
+                        None => result,
+                    });
                     self.movie = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.movie = None,
+                // Its writer is gone: its frame is no image of its own.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.movie = None;
+                    self.still = None;
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(100)),
             }
         }
@@ -1424,10 +1634,55 @@ impl RenderSide {
             }
         }
         let samples = scene.renderer.samples;
-        if samples <= 1 || self.since.is_some_and(|(_, n)| samples < n) {
-            self.since = (samples == 1).then(|| (Instant::now(), 1));
+        if samples <= 1 || self.since.is_none_or(|(_, n)| samples < n) {
+            // (Several may be added in a frame: from the first seen on.)
+            self.since = (samples > 0).then(|| (Instant::now(), samples));
         }
-        if let Some(id) = self.texture {
+        // Preview (the header's switch): the 3D view's image of the same
+        // camera, sun and textures, at the frame rate; stills and
+        // animations are always traced.
+        let preview = !doc.world.meta.render_traced && self.still.is_none() && self.movie.is_none();
+        if self.still.is_none() && self.movie.is_none() {
+            let (v, tools) = &mut **self.preview.get_or_insert_with(|| {
+                let mut v = crate::view3d::View3d::default();
+                v.mode = crate::map_render::MapMode::TrueColour;
+                Box::new((v, crate::tools::ToolState::default()))
+            });
+            let sun = self.light.sun_direction();
+            v.drive = Some(crate::view3d::Drive {
+                draw: preview,
+                input: true,
+                fov: self.fov.to_radians(),
+                sun: (sun.y > 0.0).then_some([sun.x, sun.y, sun.z]),
+            });
+            // The camera as the Render has it (a path played, a view of
+            // the numeric pad, framing), then as the view moved it.
+            let camera = crate::view3d::Camera { target: orbit.target, yaw: -orbit.yaw, pitch: -orbit.pitch, distance: orbit.distance as f32 };
+            if self.steered != Some(*orbit) {
+                v.place(camera);
+            }
+            let given = v.camera;
+            v.water = true;
+            v.catalogue.clone_from(&catalogue);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+            v.ui(&mut child, frame, doc, tools, None, false);
+            let c = v.camera;
+            let moved = Orbit { target: c.target, yaw: -c.yaw, pitch: -c.pitch, distance: c.distance as f64 };
+            // Moving the camera by hand stops a camera path playing, which
+            // would take it back.
+            if v.camera != given && self.playback.playing {
+                self.playback.playing = false;
+            }
+            *orbit = moved;
+            self.steered = Some(moved);
+        }
+        // Kept with the project (not a change to save by itself).
+        let saved = massif_core::world::SavedCamera { target: orbit.target, yaw: orbit.yaw, pitch: orbit.pitch, distance: orbit.distance, lens: Some([self.fov, self.light.focus, self.light.aperture]) };
+        if doc.world.meta.cameras.get("render") != Some(&saved) {
+            doc.world.meta.cameras.insert("render".to_owned(), saved);
+        }
+        if preview {
+        } else if let Some(id) = self.texture {
             // A still fits the view, its own shape kept.
             let [w, h] = self.texture_size;
             let fit = if self.still.is_some() {
@@ -1448,13 +1703,18 @@ impl RenderSide {
             _ if self.still.is_some() => {
                 let s = self.still.as_ref().expect("checked");
                 let done = (scene.renderer.samples as f32 + s.row as f32 / s.size[1].max(1) as f32) / s.samples.max(1) as f32;
-                tr!("Drawing the image: {percent} %", percent = (done * 100.0).floor() as u32)
+                let drawing = tr!("Drawing the image: {percent} %", percent = (done * 100.0).floor() as u32);
+                // The time left, from the time taken so far, once a little
+                // is done.
+                let took = s.started.elapsed().as_secs_f64();
+                if done >= 0.02 && took >= 3.0 { format!("{drawing} · {}", crate::loader::time_left(took * (1.0 - done as f64) / done as f64)) } else { drawing }
             }
             (_, true) => tr!("The map is larger than the graphics card holds: part of it is missing").to_owned(),
             (Some(b), _) => {
                 let (done, all) = b.progress();
                 tr!("Building the scene: {done} of {all} tiles", done, all)
             }
+            _ if preview => tr!("Preview").to_owned(),
             (None, _) => trn!("{n} sample a pixel", "{n} samples a pixel", n = scene.renderer.samples),
         };
         let at = view.left_bottom() + vec2(theme::PAD, -theme::PAD);
@@ -1495,15 +1755,6 @@ impl RenderSide {
                 let r = ui.add(Field::new(&mut time.hour, 0.0..=24.0).suffix(" h").max_decimals(2));
                 keys.diamond(ui, "hour", time.hour, &r);
             });
-            row(ui, tr!("Day"), |ui| {
-                ui.add(Field::new(&mut time.day, 1.0..=365.0).max_decimals(0));
-            });
-            row(ui, tr!("Latitude"), |ui| {
-                ui.add(Field::new(&mut time.latitude, -66.0..=66.0).suffix("°").max_decimals(0));
-            });
-            row(ui, tr!("North"), |ui| {
-                ui.add(Field::new(&mut time.north, 0.0..=360.0).suffix("°").max_decimals(0));
-            });
             row(ui, tr!("Sun"), |ui| {
                 let r = ui.add(Field::new(&mut light.sun_strength, 0.0..=20.0).max_decimals(1));
                 keys.diamond(ui, "sun", light.sun_strength, &r);
@@ -1511,6 +1762,21 @@ impl RenderSide {
             row(ui, tr!("Sky"), |ui| {
                 let r = ui.add(Field::new(&mut light.sky_strength, 0.0..=4.0).max_decimals(2));
                 keys.diamond(ui, "sky", light.sky_strength, &r);
+            });
+        });
+        // Where on Earth and when in the year: what the sun's path follows,
+        // set once, folded away.
+        egui::CollapsingHeader::new(tr!("Place and season")).id_salt("render sky place").default_open(false).show(ui, |ui| {
+            well(ui, |ui| {
+                row(ui, tr!("Day"), |ui| {
+                    ui.add(Field::new(&mut time.day, 1.0..=365.0).max_decimals(0));
+                });
+                row(ui, tr!("Latitude"), |ui| {
+                    ui.add(Field::new(&mut time.latitude, -66.0..=66.0).suffix("°").max_decimals(0));
+                });
+                row(ui, tr!("North"), |ui| {
+                    ui.add(Field::new(&mut time.north, 0.0..=360.0).suffix("°").max_decimals(0));
+                });
             });
         });
         if *time != before {
@@ -1618,98 +1884,98 @@ impl RenderSide {
         }
     }
 
-    /// Camera: its lens, where it stands and looks.
-    pub fn camera_ui(&mut self, ui: &mut Ui, doc: &mut Document) {
+    /// Camera: its lens and depth of field, the camera copied from the 3D
+    /// View (`view3d`, its camera) or framing the map again, and where it
+    /// stands and looks to the tenth, folded away.
+    pub fn camera_ui(&mut self, ui: &mut Ui, doc: &mut Document, view3d: Option<crate::view3d::Camera>) {
         let pal = Palette::of(ui);
         ui.spacing_mut().item_spacing.y = 6.0;
         let mut keys = Keyer::new(doc, self.playback.playhead);
         title(ui, tr!("Lens"));
         let light = &mut self.light;
         well(ui, |ui| {
-            row(ui, tr!("Angle"), |ui| {
+            row(ui, tr!("Field of view"), |ui| {
                 ui.add(Field::new(&mut self.fov, 10.0..=100.0).suffix("°").max_decimals(0));
             });
-            row(ui, tr!("Aperture"), |ui| {
-                let r = ui.add(Field::new(&mut light.aperture, 0.0..=4.0).suffix(" blocks").max_decimals(2));
+        });
+        title(ui, tr!("Depth of field"));
+        well(ui, |ui| {
+            row(ui, tr!("Blur"), |ui| {
+                let r = ui.add(Field::new(&mut light.aperture, 0.0..=4.0).max_decimals(2)).on_hover_text(tr!("0: everything sharp"));
                 keys.diamond(ui, "aperture", light.aperture, &r);
             });
-            row(ui, tr!("Focus"), |ui| {
+            row(ui, tr!("Sharp at"), |ui| {
                 let r = ui.add(Field::new(&mut light.focus, 1.0..=5000.0).logarithmic(true).suffix(" blocks").max_decimals(0));
                 keys.diamond(ui, "focus", light.focus, &r);
             });
+            row(ui, tr!("Pick the sharp point"), |ui| {
+                crate::widgets::switch(ui, &mut self.pick_focus).on_hover_text(tr!("Click a point in the Render Viewport (or Shift-click one at any time)"));
+            });
         });
-        title(ui, tr!("Position"));
         let extent = self.scene.as_ref().map(|s| s.map);
         match (&mut self.orbit, extent) {
             (Some(orbit), Some(extent)) => {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(c) = view3d
+                        && ui.button(theme::with_icon(Icon::Video, tr!("Copy from 3D View"))).clicked()
+                    {
+                        *orbit = Orbit { target: c.target, yaw: -c.yaw, pitch: -c.pitch, distance: (c.distance as f64).max(0.5) };
+                    }
+                    if ui.button(theme::with_icon(Icon::Map, tr!("Reset view"))).on_hover_text(tr!("The whole map in view")).clicked() {
+                        *orbit = framing(&extent, render_reach(), doc.world.meta.sea_level as f64);
+                    }
+                });
                 let span = extent.width.max(extent.depth) as f64 * 16.0;
                 let (min_y, max_y) = (doc.dimension().min_y as f64, doc.dimension().max_y as f64);
-                well(ui, |ui| {
-                    // Where the eye stands, to the tenth of a block.
-                    let c = extent.center();
-                    let mut eye = orbit.eye();
-                    let before = eye;
-                    row(ui, tr!("Location X"), |ui| {
-                        ui.add(Field::new(&mut eye[0], c[0] - span * 2.0..=c[0] + span * 2.0).max_decimals(1));
-                    });
-                    row(ui, tr!("Location Y"), |ui| {
-                        ui.add(Field::new(&mut eye[1], min_y..=max_y + 4096.0).max_decimals(1));
-                    });
-                    row(ui, tr!("Location Z"), |ui| {
-                        ui.add(Field::new(&mut eye[2], c[2] - span * 2.0..=c[2] + span * 2.0).max_decimals(1));
-                    });
-                    if eye != before {
-                        *orbit = Orbit::from_eye(eye, orbit.yaw, orbit.pitch, orbit.distance);
-                    }
-                    let mut turn = orbit.yaw.to_degrees().rem_euclid(360.0);
-                    row(ui, tr!("Turn"), |ui| {
-                        if ui.add(Field::new(&mut turn, 0.0..=360.0).suffix("°").max_decimals(0)).changed() {
-                            orbit.yaw = turn.to_radians();
+                egui::CollapsingHeader::new(tr!("Exact position")).id_salt("render camera exact").default_open(false).show(ui, |ui| {
+                    well(ui, |ui| {
+                        // Where the eyes stand, to the tenth of a block, and
+                        // which way they look.
+                        let c = extent.center();
+                        let mut eye = orbit.eye();
+                        let before = eye;
+                        row(ui, tr!("Position X"), |ui| {
+                            ui.add(Field::new(&mut eye[0], c[0] - span * 2.0..=c[0] + span * 2.0).max_decimals(1));
+                        });
+                        row(ui, tr!("Position Y"), |ui| {
+                            ui.add(Field::new(&mut eye[1], min_y..=max_y + 4096.0).max_decimals(1));
+                        });
+                        row(ui, tr!("Position Z"), |ui| {
+                            ui.add(Field::new(&mut eye[2], c[2] - span * 2.0..=c[2] + span * 2.0).max_decimals(1));
+                        });
+                        if eye != before {
+                            *orbit = Orbit::from_eye(eye, orbit.yaw, orbit.pitch, orbit.distance);
                         }
-                    });
-                    let mut tilt = orbit.pitch.to_degrees();
-                    row(ui, tr!("Tilt"), |ui| {
-                        if ui.add(Field::new(&mut tilt, -89.0..=68.0).suffix("°").max_decimals(0)).changed() {
-                            orbit.pitch = tilt.to_radians();
-                        }
-                    });
-                    row(ui, tr!("Distance"), |ui| {
-                        ui.add(Field::new(&mut orbit.distance, 3.0..=span * 3.0 + 2000.0).logarithmic(true).suffix(" blocks").max_decimals(0));
+                        // The way it looks: the eyes stay where they are.
+                        let eye = orbit.eye();
+                        let mut heading = orbit.yaw.to_degrees().rem_euclid(360.0);
+                        row(ui, tr!("Heading"), |ui| {
+                            if ui.add(Field::new(&mut heading, 0.0..=360.0).suffix("°").max_decimals(0)).changed() {
+                                *orbit = Orbit::from_eye(eye, heading.to_radians(), orbit.pitch, orbit.distance);
+                            }
+                        });
+                        let mut pitch = orbit.pitch.to_degrees();
+                        row(ui, tr!("Pitch"), |ui| {
+                            if ui.add(Field::new(&mut pitch, -89.0..=68.0).suffix("°").max_decimals(0)).changed() {
+                                *orbit = Orbit::from_eye(eye, orbit.yaw, pitch.to_radians(), orbit.distance);
+                            }
+                        });
                     });
                 });
-                if ui.button(theme::with_icon(Icon::Focus, tr!("Frame the whole map"))).clicked() {
-                    *orbit = framing(&extent, render_reach(), doc.world.meta.sea_level as f64);
-                }
-                // The camera apart from the view, as Blender's: unlocked,
-                // the view moves alone and stills, keyframes and the video
-                // keep to the camera until it is aligned to the view.
-                let view = *orbit;
-                well(ui, |ui| {
-                    row(ui, tr!("Lock Camera to View"), |ui| {
-                        if crate::widgets::switch(ui, &mut self.lock_camera).changed() && !self.lock_camera {
-                            self.camera = Some(view);
-                        }
-                    });
-                });
-                if !self.lock_camera {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(tr!("Align Camera to View")).on_hover_text(tr!("Put the camera where the view is (Ctrl+Alt+Numpad 0)")).clicked() {
-                            self.camera = Some(view);
-                        }
-                        if ui.button(tr!("View through Camera")).on_hover_text(tr!("Put the view where the camera is (Numpad 0)")).clicked()
-                            && let (Some(c), Some(o)) = (self.camera, self.orbit.as_mut())
-                        {
-                            *o = c;
-                        }
-                    });
-                }
             }
             _ => {
                 ui.label(RichText::new(tr!("The camera is placed once the Render Viewport shows the map.")).size(11.5).color(pal.weak));
             }
         }
         ui.add_space(4.0);
-        ui.label(RichText::new(tr!("Drag: grab the land · Alt-drag or middle-drag: turn about the point there · Shift-drag: slide · wheel: toward the pointer · right-drag: look around (wheel: walking speed) · W A S D: walk, E or Space up, Q or C down (Shift faster, Alt slower; Space plays while a Timeline is shown) · double-click or .: in close there · Shift-click: focus there · Numpad 1 3 7: views")).size(11.0).color(pal.weak));
+        let help = ui.scope_id().with("navigation help");
+        let on = ui.data(|d| d.get_temp::<bool>(help)).unwrap_or(false);
+        if ui.add(egui::Button::selectable(on, theme::with_icon(if on { Icon::ChevronDown } else { Icon::ChevronRight }, tr!("Navigation controls"))).frame_when_inactive(false)).clicked() {
+            ui.data_mut(|d| d.insert_temp(help, !on));
+        }
+        if on {
+            ui.label(RichText::new(tr!("As the 3D View: drag: turn · right-drag: move · wheel: toward the pointer · W A S D: fly, E up, Q down, at the speed in the corner (Shift faster, Alt slower; the wheel while flying sets it) · double-click: look there · .: in close there · Shift-click: focus there · Numpad 1 3 7: views")).size(11.0).color(pal.weak));
+        }
         if keys.hovered {
             self.key_hover = ui.ctx().cumulative_pass_nr();
         }
@@ -1718,9 +1984,144 @@ impl RenderSide {
 
     /// Render Output: how the image is exposed, and saving it.
     pub fn output_ui(&mut self, ui: &mut Ui, doc: &mut Document) {
+        self.style = style_of(doc);
         let pal = Palette::of(ui);
         ui.spacing_mut().item_spacing.y = 6.0;
         let mut keys = Keyer::new(doc, self.playback.playhead);
+        title(ui, tr!("Image"));
+        let mut start = false;
+        well(ui, |ui| {
+            row(ui, tr!("Size"), |ui| {
+                let (name, size) = STILL_SIZES[self.still_size.min(STILL_SIZES.len() - 1)];
+                let text = size.map_or_else(|| crate::i18n::tr_name(name).to_owned(), |[w, h]| format!("{name} · {w} × {h}"));
+                crate::widgets::combo("render still size").selected_text(text).show_ui(ui, |ui| {
+                    for (k, (name, size)) in STILL_SIZES.iter().enumerate() {
+                        let text = size.map_or_else(|| crate::i18n::tr_name(name).to_owned(), |[w, h]| format!("{name} · {w} × {h}"));
+                        ui.selectable_value(&mut self.still_size, k, text);
+                    }
+                });
+            });
+            row(ui, tr!("Format"), |ui| {
+                let labels = ["PNG", "OpenEXR"];
+                if let Some(k) = crate::widgets::button_group(ui, "render still format", &labels, &[!self.still_exr, self.still_exr]) {
+                    self.still_exr = k == 1;
+                }
+            });
+            row(ui, tr!("Save to"), |ui| {
+                let name = self.still_folder.as_ref().and_then(|f| f.file_name()).map_or_else(|| tr!("Ask each time").to_owned(), |n| n.to_string_lossy().into_owned());
+                if self.still_folder.is_some() && ui.add(egui::Button::new(RichText::new(theme::glyph(Icon::X).to_string()).color(pal.weak)).frame_when_inactive(false)).on_hover_text(tr!("Ask each time")).clicked() {
+                    self.still_folder = None;
+                }
+                let r = ui.add(egui::Button::new(theme::with_icon(Icon::FolderOpen, &name)).truncate());
+                let r = match &self.still_folder {
+                    Some(f) => r.on_hover_text(f.display().to_string()),
+                    None => r.on_hover_text(tr!("A folder to save the images in without asking")),
+                };
+                if r.clicked()
+                    && let Some(f) = rfd::FileDialog::new().set_title(tr!("A folder for the images")).pick_folder()
+                {
+                    self.still_folder = Some(f);
+                }
+            });
+            row(ui, tr!("Samples a pixel"), |ui| {
+                ui.add(Field::new(&mut self.still_samples, 16..=4096).logarithmic(true));
+            });
+            row(ui, tr!("Denoise the saved image"), |ui| {
+                crate::widgets::switch(ui, &mut self.still_denoise);
+            });
+        });
+        let ready = self.scene.is_some() && self.orbit.is_some() && self.view_px != [0; 2];
+        if let (Some(s), Some(scene)) = (&self.still, &self.scene) {
+            let done = (scene.renderer.samples as f32 + s.row as f32 / s.size[1].max(1) as f32) / s.samples.max(1) as f32;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                crate::widgets::progress(ui, Some(done), ui.available_width() - 90.0);
+                cancel = ui.button(tr!("Cancel")).clicked();
+            });
+            if cancel {
+                self.still = None;
+                if let Some(scene) = &mut self.scene {
+                    scene.renderer.restart();
+                }
+            }
+        } else if ui
+            .add_enabled(ready && self.writing.is_none(), theme::primary_button(ui, theme::with_icon(Icon::Camera, tr!("Save image…"))))
+            .on_hover_text(tr!("Render the view at full quality and save it"))
+            .on_disabled_hover_text(tr!("Show the Render Viewport first"))
+            .clicked()
+        {
+            start = true;
+        }
+        match &self.saved {
+            Some(Ok(name)) => {
+                ui.label(RichText::new(tr!("Saved {name}", name)).size(11.5).color(pal.weak));
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(e.as_str()).size(11.5).color(pal.danger));
+            }
+            None => {}
+        }
+        let size = STILL_SIZES[self.still_size.min(STILL_SIZES.len() - 1)].1.unwrap_or(self.view_px);
+        if start
+            && let (Some(orbit), Some(fits)) = (self.shot(), self.scene.as_ref().map(|s| s.renderer.fits(size[0], size[1])))
+        {
+            if !fits {
+                self.saved = Some(Err(tr!("This size is larger than the graphics card can draw").to_owned()));
+            } else if let Some(path) = self.still_path(doc, size) {
+                self.saved = None;
+                self.still = Some(Still { path, size, samples: self.still_samples, camera: orbit.camera(self.fov), light: self.light, denoise: self.still_denoise, style: self.style, row: 0, started: Instant::now() }.ready());
+                if let Some(scene) = &mut self.scene {
+                    scene.renderer.restart();
+                }
+            }
+        }
+        if keys.hovered {
+            self.key_hover = ui.ctx().cumulative_pass_nr();
+        }
+        title(ui, tr!("Style"));
+        well(ui, |ui| {
+            use massif_render::style::{INKS, STYLES, UKIYO_E, base, ink};
+            let was = doc.world.meta.render_style;
+            let mut set = was;
+            row(ui, tr!("Style"), |ui| {
+                let names = [tr!("Natural"), tr!("Comic"), tr!("Neon"), tr!("Old Map"), tr!("Paper Cut"), tr!("Ukiyo-e")];
+                let now = base(self.style);
+                crate::widgets::combo("render style")
+                    .selected_text(names[STYLES.iter().position(|s| s.0 == now).unwrap_or(0)])
+                    .show_ui(ui, |ui| {
+                        for ((style, _), name) in STYLES.iter().zip(names) {
+                            if ui.selectable_label(*style == now, name).clicked() {
+                                set.style = *style;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr!("Natural: the light as traced. Comic: a print in flat bold colours, with ink lines and hatching. Neon: a cosmic night, with glowing water, edges and blocks. Old Map: an engraved map on parchment, tinted by hand. Paper Cut: sheets of coloured paper, one before the other. Ukiyo-e: a Japanese woodblock print, in its colours or in one ink. Stills and animations are saved in it too, but for EXR images."));
+            });
+            if base(self.style) == UKIYO_E {
+                row(ui, tr!("Monochrome"), |ui| {
+                    crate::widgets::switch(ui, &mut set.monochrome).on_hover_text(tr!("Print it in shades of one ink, but for the sun and the lit windows"));
+                });
+                if was.monochrome {
+                    row(ui, tr!("Ink"), |ui| {
+                        let names = [tr!("Prussian Blue"), tr!("Sumi Black"), tr!("Dark Indigo"), tr!("Vermilion"), tr!("Moss Green")];
+                        let now = ink(self.style);
+                        crate::widgets::combo("render ink").selected_text(names[INKS.iter().position(|i| i.0 == now).unwrap_or(0)]).show_ui(ui, |ui| {
+                            for ((k, _), name) in INKS.iter().zip(names) {
+                                if ui.selectable_label(*k == now, name).clicked() {
+                                    set.ink = *k;
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+            if set != was {
+                doc.world.meta.render_style = set;
+                doc.mark_changed();
+                self.style = style_of(doc);
+            }
+        });
         title(ui, tr!("Grass"));
         well(ui, |ui| {
             row(ui, tr!("Grass"), |ui| {
@@ -1745,7 +2146,7 @@ impl RenderSide {
             row(ui, tr!("Viewport samples"), |ui| {
                 ui.add(Field::new(&mut self.most_samples, 16..=16384).logarithmic(true)).on_hover_text(tr!("The view stops adding samples there"));
             });
-            row(ui, tr!("Denoise"), |ui| {
+            row(ui, tr!("Denoise the viewport"), |ui| {
                 crate::widgets::switch(ui, &mut self.denoise).on_hover_text(tr!("Smooth the grain of the first samples away while they add up, the textures kept sharp"));
             });
             row(ui, tr!("Clamp indirect"), |ui| {
@@ -1802,73 +2203,6 @@ impl RenderSide {
                 ui.add(Field::new(&mut light.gamma, 0.1..=5.0).max_decimals(2));
             });
         });
-        title(ui, tr!("Output: image"));
-        let mut start = false;
-        well(ui, |ui| {
-            row(ui, tr!("Size"), |ui| {
-                let (name, size) = STILL_SIZES[self.still_size.min(STILL_SIZES.len() - 1)];
-                let text = size.map_or_else(|| crate::i18n::tr_name(name).to_owned(), |[w, h]| format!("{name} · {w} × {h}"));
-                crate::widgets::combo("render still size").selected_text(text).show_ui(ui, |ui| {
-                    for (k, (name, size)) in STILL_SIZES.iter().enumerate() {
-                        let text = size.map_or_else(|| crate::i18n::tr_name(name).to_owned(), |[w, h]| format!("{name} · {w} × {h}"));
-                        ui.selectable_value(&mut self.still_size, k, text);
-                    }
-                });
-            });
-            row(ui, tr!("Samples a pixel"), |ui| {
-                ui.add(Field::new(&mut self.still_samples, 16..=4096).logarithmic(true));
-            });
-            row(ui, tr!("Denoise"), |ui| {
-                crate::widgets::switch(ui, &mut self.still_denoise).on_hover_text(tr!("Denoise the image before it is saved"));
-            });
-        });
-        let ready = self.scene.is_some() && self.orbit.is_some() && self.view_px != [0; 2];
-        if let (Some(s), Some(scene)) = (&self.still, &self.scene) {
-            let done = (scene.renderer.samples as f32 + s.row as f32 / s.size[1].max(1) as f32) / s.samples.max(1) as f32;
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                crate::widgets::progress(ui, Some(done), ui.available_width() - 90.0);
-                cancel = ui.button(tr!("Cancel")).clicked();
-            });
-            if cancel {
-                self.still = None;
-                if let Some(scene) = &mut self.scene {
-                    scene.renderer.restart();
-                }
-            }
-        } else if ui
-            .add_enabled(ready && self.writing.is_none(), theme::primary_button(ui, theme::with_icon(Icon::Camera, tr!("Save image…"))))
-            .on_hover_text(tr!("Render the view at full quality and save it as a PNG, or as an OpenEXR of its linear light"))
-            .on_disabled_hover_text(tr!("Show the Render Viewport first"))
-            .clicked()
-        {
-            start = true;
-        }
-        match &self.saved {
-            Some(Ok(name)) => {
-                ui.label(RichText::new(tr!("Saved {name}", name)).size(11.5).color(pal.weak));
-            }
-            Some(Err(e)) => {
-                ui.label(RichText::new(e.as_str()).size(11.5).color(pal.danger));
-            }
-            None => {}
-        }
-        if start
-            && let (Some(orbit), true) = (self.shot(), self.scene.is_some())
-            && let Some(scene) = &mut self.scene
-        {
-            let size = STILL_SIZES[self.still_size.min(STILL_SIZES.len() - 1)].1.unwrap_or(self.view_px);
-            if !scene.renderer.fits(size[0], size[1]) {
-                self.saved = Some(Err(tr!("This size is larger than the graphics card can draw").to_owned()));
-            } else if let Some(path) = crate::file_names::dialog(crate::file_names::Export { name: &doc.title(), kind: tr!("Render"), size: Some(size) }, "png").add_filter(tr!("PNG image"), &["png"]).add_filter(tr!("OpenEXR, linear light with depth, normal and albedo"), &["exr"]).save_file().map(crate::file_names::saved) {
-                self.saved = None;
-                self.still = Some(Still { path, size, samples: self.still_samples, camera: orbit.camera(self.fov), light: self.light, denoise: self.still_denoise, row: 0, started: Instant::now() });
-                scene.renderer.restart();
-            }
-        }
-        if keys.hovered {
-            self.key_hover = ui.ctx().cumulative_pass_nr();
-        }
         keys.apply(doc);
         self.movie_ui(ui, doc);
         let Some(scene) = &self.scene else { return };
@@ -1970,6 +2304,7 @@ impl RenderSide {
     /// Ask where, then draw `anim`'s frames, written on a thread of their
     /// own as they come.
     fn start_movie(&mut self, doc: &Document, anim: Animation) {
+        self.style = style_of(doc);
         let stem = doc.title();
         let target = match self.movie_format {
             MovieFormat::Mp4 => {
@@ -2019,10 +2354,12 @@ impl RenderSide {
             self.movie_saved = Some(Ok(name));
             return;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, FrameData)>(2);
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, FrameData)>();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let written = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count = written.clone();
+        #[cfg(test)]
+        let hold = self.hold_writer.clone();
         let started = Instant::now();
         std::thread::Builder::new()
             .name("massif animation writer".into())
@@ -2030,6 +2367,15 @@ impl RenderSide {
                 let mut sink = sink;
                 let mut failed = None;
                 for (index, data) in rx {
+                    // (A writer that takes its time, for the tests; not for
+                    // ever.)
+                    #[cfg(test)]
+                    for _ in 0..3000 {
+                        if !hold.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     let (w, h, rgba) = match data {
                         FrameData::Image(w, h, rgba) => (w, h, rgba),
                         FrameData::Samples(mut s) => {
@@ -2053,7 +2399,7 @@ impl RenderSide {
                 let _ = done_tx.send(result);
             })
             .expect("a thread for the animation");
-        let movie = Movie { anim, frames, first, frame: first, size, samples: self.movie_samples, denoise: self.denoise, light: self.light, time: self.time, tx: Some(tx), written, result: done_rx, started };
+        let movie = Movie { anim, frames, first, frame: first, size, samples: self.movie_samples, denoise: self.denoise, style: self.style, light: self.light, time: self.time, tx: Some(tx), written, result: done_rx, stopped: None, started };
         self.still = movie.still(first);
         self.movie = Some(movie);
         self.movie_saved = None;
@@ -2409,6 +2755,17 @@ impl RenderSide {
     }
 }
 
+/// The style the map is drawn in, in its ink (see `massif_render::style`).
+fn style_of(doc: &Document) -> u32 {
+    use massif_render::style::{INKS, NATURAL, UKIYO_E, in_ink, known};
+    let s = doc.world.meta.render_style;
+    match s.style {
+        UKIYO_E if s.monochrome => in_ink(UKIYO_E, if INKS.iter().any(|i| i.0 == s.ink) { s.ink } else { INKS[0].0 }),
+        style if style < 256 => known(style),
+        _ => NATURAL,
+    }
+}
+
 /// A scene of the part `extent` of `map` (around a point, `around`), its
 /// tiles built nearest `near` first.
 #[allow(clippy::too_many_arguments)]
@@ -2418,8 +2775,11 @@ fn new_scene(doc: &Document, catalogue: Option<&Arc<massif_assets::Catalogue>>, 
     let tiles = wanted(doc, &extent, near);
     let count = tiles.len();
     let builder = MapBuilder::start(doc.world.copy_unfrozen(), doc.dim, target, materials.clone(), tiles);
+    let making = Instant::now();
+    let renderer = Renderer::new(device, queue, extent);
+    crate::startup::note(&format!("the Render side's shaders made in {} ms", making.elapsed().as_millis()));
     Scene {
-        renderer: Renderer::new(device, queue, extent),
+        renderer,
         materials,
         builder: Some(builder),
         built: HashSet::new(),
@@ -2461,14 +2821,6 @@ fn framing(map: &Extent, reach: Option<f64>, sea: f64) -> Orbit {
     Orbit { target: [c[0], sea, c[2]], yaw: 0.65, pitch: -0.55, distance: span * 0.8 }
 }
 
-/// How fast to walk with something `depth` blocks ahead (or below): a
-/// share of that distance a second, so that two blocks over the grass and
-/// two kilometres over the map are both in hand; times `factor` (the wheel
-/// while walking), Shift four times, Alt a quarter.
-fn walk_speed(depth: f64, factor: f64, fast: bool, slow: bool) -> f64 {
-    depth.clamp(2.0, 6000.0) * 0.8 * factor * if fast { 4.0 } else { 1.0 } * if slow { 0.25 } else { 1.0 }
-}
-
 #[cfg(test)]
 mod nav_tests {
     use super::*;
@@ -2479,6 +2831,12 @@ mod nav_tests {
 
     /// Orbiting about a point keeps it as far and in the same place on the
     /// screen (the direction to it from the eye, in the view's own frame).
+    /// Here, not in massif-render, whose tests run on a Mac alone.
+    #[test]
+    fn the_looks_shaders_are_kept_for_the_check() {
+        massif_render::gpu::keep_looks_for_the_check();
+    }
+
     #[test]
     fn orbiting_about_a_point_keeps_it_in_place() {
         let mut o = Orbit { target: [100.0, 70.0, -40.0], yaw: 0.7, pitch: -0.4, distance: 80.0 };
@@ -2517,47 +2875,16 @@ mod nav_tests {
         assert!((near.distance - 1.6).abs() < 1e-9);
     }
 
-    /// Sliding by pixels at a depth moves the view by that many pixels'
-    /// worth of blocks across it.
-    #[test]
-    fn sliding_follows_the_pointer() {
-        let mut o = Orbit { target: [0.0, 64.0, 0.0], yaw: 0.3, pitch: -0.6, distance: 50.0 };
-        let eye = o.eye();
-        o.pan(10.0, 0.0, 0.5);
-        let moved = o.eye();
-        let d = ((moved[0] - eye[0]).powi(2) + (moved[1] - eye[1]).powi(2) + (moved[2] - eye[2]).powi(2)).sqrt();
-        assert!((d - 5.0).abs() < 1e-6, "{d}");
-    }
+}
 
-    /// Walking goes a share of the distance ahead a second: slow over the
-    /// grass, fast over the map; Shift and Alt as in Blender.
-    #[test]
-    fn the_land_held_stays_under_the_pointer() {
-        let mut orbit = Orbit { target: [100.0, 64.0, 100.0], yaw: 0.7, pitch: -0.6, distance: 300.0 };
-        let view = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
-        let (from, to) = (egui::pos2(300.0, 400.0), egui::pos2(520.0, 330.0));
-        let (eye, dir) = orbit.ray(50.0, view, from);
-        let t = (64.0 - eye[1]) / dir[1];
-        let held = [eye[0] + dir[0] * t, 64.0, eye[2] + dir[2] * t];
-        let was = orbit;
-        orbit.grab(held, 50.0, view, to);
-        assert_eq!((orbit.yaw, orbit.pitch, orbit.distance, orbit.target[1]), (was.yaw, was.pitch, was.distance, was.target[1]), "level, the view's way kept");
-        let (eye, dir) = orbit.ray(50.0, view, to);
-        let t = (64.0 - eye[1]) / dir[1];
-        let under = [eye[0] + dir[0] * t, eye[2] + dir[2] * t];
-        assert!((under[0] - held[0]).abs() < 1e-6 && (under[1] - held[2]).abs() < 1e-6, "{under:?} against {held:?}");
-        // Above the horizon: nothing.
-        orbit.pitch = -0.1;
-        let was = orbit;
-        orbit.grab(held, 50.0, view, egui::pos2(400.0, 25.0));
-        assert_eq!(orbit, was);
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    /// The frames of an animation waiting to be written fit in half a
+    /// gigabyte, a larger one waiting alone.
     #[test]
-    fn walking_speed_follows_the_distance() {
-        assert!(walk_speed(2.0, 1.0, false, false) < 2.0);
-        assert!(walk_speed(2000.0, 1.0, false, false) > 1000.0);
-        assert_eq!(walk_speed(100.0, 1.0, true, false), walk_speed(100.0, 1.0, false, false) * 4.0);
-        assert_eq!(walk_speed(100.0, 1.0, false, true), walk_speed(100.0, 1.0, false, false) / 4.0);
+    fn large_frames_wait_one_at_a_time() {
+        assert_eq!([[160, 96], [1920, 1080], [2560, 1440], [3840, 2160], [7680, 4320]].map(frames_waiting), [3, 3, 3, 1, 1]);
     }
 }

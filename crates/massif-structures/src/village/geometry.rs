@@ -96,7 +96,7 @@ pub fn roads_from(splines: &Splines) -> Roads {
             Some(super::roads::Road { points: l.points.iter().map(|p| [p[0].round() as i32, p[2].round() as i32]).collect(), kind, width: (l.width.round() as i32).max(1) })
         })
         .collect();
-    Roads { lines, extra: Vec::new() }
+    Roads { lines, extra: Vec::new(), drawn: 0, joined: false, rounded: 0 }
 }
 
 /// The walls: their line, closed, and their towers and gates as points.
@@ -135,7 +135,7 @@ pub fn plots_from(f: &Footprints) -> Vec<Plot> {
         .iter()
         .filter_map(|p| {
             let a = |k: &str| p.attrs.get(k).copied().unwrap_or(0.0);
-            Some(Plot { door: p.door?, side: side_of(p.facing?).opposite(), size: class_of(&p.kind), district: a("district") as u16, from_centre: a("from_centre") as f32, main: a("main") > 0.5 })
+            Some(Plot { door: p.door?, side: side_of(p.facing?).opposite(), size: class_of(&p.kind), district: a("district") as u16, from_centre: a("from_centre") as f32, main: a("main") > 0.5, kind: None })
         })
         .collect()
 }

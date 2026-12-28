@@ -69,7 +69,7 @@ pub struct Sky {
 
 impl Sky {
     pub fn new(device: &wgpu::Device) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("massif render sky"), source: wgpu::ShaderSource::Wgsl(format!("{ATMOSPHERE}\n{PASSES}").into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("massif render sky"), source: wgpu::ShaderSource::Wgsl(massif_core::shader_texts::made("massif render sky", crate::shaders::source(&[("atmosphere.wgsl", ATMOSPHERE), ("sky.wgsl", PASSES)])).into()) });
         let pipeline = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
         };
@@ -118,6 +118,11 @@ impl Sky {
             }),
         ];
         Self { params, sampler, transmittance, multi, sky_view, pipelines, groups, state: None }
+    }
+
+    /// Whether the tables hold `state`.
+    pub fn holds(&self, state: SkyState) -> bool {
+        self.state == Some(state)
     }
 
     /// Fill the tables again if `state` differs from what they hold: the

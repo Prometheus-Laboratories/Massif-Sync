@@ -14,6 +14,7 @@ use crate::geom::{BBox, turn_xz};
 use crate::ground::Ground;
 use crate::jigsaw::Placed;
 use crate::library::Library;
+use crate::pool::Projection;
 use crate::rng::Rng;
 use crate::vanilla;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,17 @@ pub struct Placement {
 }
 
 impl Placement {
+    /// The first column out of its box in front of its door: where its
+    /// path starts.
+    pub fn front(&self) -> [i32; 2] {
+        let s = self.facing.step();
+        let mut c = [self.door[0] + s[0], self.door[2] + s[1]];
+        while c[0] >= self.min[0] && c[0] <= self.max[0] && c[1] >= self.min[2] && c[1] <= self.max[2] {
+            c = [c[0] + s[0], c[1] + s[1]];
+        }
+        c
+    }
+
     pub fn bbox(&self) -> BBox {
         BBox { min: self.min, max: self.max }
     }
@@ -94,7 +106,9 @@ pub struct Jigsaw {
 }
 
 /// The game's village `kind` (`village_plains`) assembled at each square
-/// of `site`, within the area.
+/// of `site`, within the area: its houses off the paths of the Path tool,
+/// its streets on to them. (The first piece, its square, stands where the
+/// village was asked for all the same.)
 pub fn game_districts(lib: &Library, ground: &dyn Ground, area: &Area, site: &Site, kind: &str, seed: u64) -> Result<Jigsaw, String> {
     let mut rng = Rng::new(seed ^ 0x7669_6c6c);
     let kind = vanilla::kind(kind).ok_or("an unknown village")?;
@@ -103,7 +117,12 @@ pub fn game_districts(lib: &Library, ground: &dyn Ground, area: &Area, site: &Si
     let mut boxes: Vec<BBox> = Vec::new();
     let mut pieces = Vec::new();
     for &c in &site.centres {
-        let within = |b: &BBox| [(b.min[0], b.min[2]), (b.max[0], b.min[2]), (b.min[0], b.max[2]), (b.max[0], b.max[2])].iter().all(|&(x, z)| area.contains(x, z)) && !boxes.iter().any(|o: &BBox| o.overlaps(b));
+        let start = std::cell::Cell::new(true);
+        let within = |b: &BBox, how: Projection| {
+            let square = start.replace(false);
+            let clear = square || how == Projection::TerrainMatching || !area.paths.under(b.min, b.max);
+            clear && [(b.min[0], b.min[2]), (b.max[0], b.min[2]), (b.min[0], b.max[2]), (b.max[0], b.max[2])].iter().all(|&(x, z)| area.contains(x, z)) && !boxes.iter().any(|o: &BBox| o.overlaps(b))
+        };
         let mut sub = rng.fork();
         let p = crate::jigsaw::assemble_within(lib, &spec, [c[0], game_height, c[1]], None, &mut sub, ground, &within);
         boxes.extend(p.iter().map(|p| p.bbox));
@@ -114,7 +133,7 @@ pub fn game_districts(lib: &Library, ground: &dyn Ground, area: &Area, site: &Si
     let mut taken = Cells::new();
     let mut streets = Vec::new();
     for p in &all {
-        let street = p.element.projection() == crate::pool::Projection::TerrainMatching;
+        let street = p.element.projection() == Projection::TerrainMatching;
         for z in p.bbox.min[2]..=p.bbox.max[2] {
             for x in p.bbox.min[0]..=p.bbox.max[0] {
                 if street {
@@ -206,6 +225,31 @@ fn draw<T>(rng: &mut Rng, items: &[(T, f32)]) -> Option<usize> {
     Some(items.len() - 1)
 }
 
+/// How well a variant suits a plot of `wealth` (0 poor to 1 rich, the
+/// village's Wealth leaned richer by the square and poorer at the edge):
+/// its tier from the pack's manifest, else from its file's name (poor,
+/// middle, medium, rich, w1–w3, bois, chaux, colombages split on `_` or
+/// `-`); untagged variants suit every plot, the size bias alone weighing
+/// them.
+fn prosperity(v: &Variant, wealth: f32) -> f32 {
+    let rank = match v.wealth {
+        Some(w) => (w.clamp(-1, 1) as f32 + 1.0) / 2.0,
+        None => {
+            let name = v.file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let Some(rank) = name.split(['_', '-']).find_map(|token| match token {
+                "poor" | "w1" | "bois" => Some(0.0),
+                "middle" | "medium" | "w2" | "chaux" => Some(0.5),
+                "rich" | "w3" | "colombages" => Some(1.0),
+                _ => None,
+            }) else {
+                return 1.0;
+            };
+            rank
+        }
+    };
+    (-7.0 * (rank - wealth).powi(2)).exp()
+}
+
 /// Stage 5: the buildings of a pack's theme on `plots`. `reserved`: what
 /// they keep out of (the walls), `blocked`: what is built already.
 #[allow(clippy::too_many_arguments)]
@@ -220,10 +264,38 @@ pub fn buildings(ground: &dyn Ground, area: &Area, site: &Site, roads: &Roads, r
     let mut counts: HashMap<(u16, String), u32> = HashMap::new();
     // Village-wide, against the counts asked for.
     let mut totals: HashMap<String, u32> = HashMap::new();
-    let wanted = |name: &str| params.counts.iter().find(|(k, _)| k == name).map(|c| c.1);
+    // The counts asked for: the user's, else those the pack's rules draw
+    // for this village, its size the plots it has room for.
+    let mut drawn = Rng::new(seed ^ 0x636f_756e);
+    // The released village nodes keep the spacing they were made with.
+    let legacy = params.spacing == 0;
+    // A curb sample is a candidate, not an extra house for count rules
+    // (the released nodes: a plot is one).
+    let frontage = roads.lines.iter().filter(|l| l.kind != super::roads::RoadKind::Square).map(|l| l.points.len()).sum::<usize>();
+    let size = if legacy { plots.len() as u32 } else { params.houses.unwrap_or_else(|| (frontage as f32 * (0.05 + params.density.clamp(0.0, 1.0) * 0.12)).round() as u32) };
+    let targets: HashMap<String, u32> = theme
+        .types
+        .iter()
+        .filter(|t| !t.rules.is_empty())
+        .map(|t| {
+            let mut n = 0u32;
+            for r in &t.rules {
+                if size < r.min_village_size || r.max_village_size.is_some_and(|m| size > m) || !drawn.chance(r.chance) {
+                    continue;
+                }
+                n += drawn.between(r.count[0] as i32, r.count[1] as i32) as u32 + r.per.map_or(0, |m| size / m);
+            }
+            (t.name.clone(), t.max_village.map_or(n, |m| n.min(m)))
+        })
+        .collect();
+    let wanted = |name: &str| params.counts.iter().find(|(k, _)| k == name).map(|c| c.1).or_else(|| targets.get(name).copied());
+    // The schematics built once at most, built already.
+    let mut used: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     let mut dwellings = 0u32;
+    // The centre's buildings, which come first.
+    let centre = plots.iter().filter(|p| p.kind.is_some()).count();
     let want = params.houses.map(|n| n.clamp(3, 120));
-    let bias = params.size_bias.clamp(-1.0, 1.0);
+    let bias = (params.size_bias + (params.wealth - 0.5) * 0.6).clamp(-1.0, 1.0);
     let total_share: f32 = theme.types.iter().map(|t| t.share).sum::<f32>().max(0.001);
     let villagers = params.villagers.unwrap_or(theme.villagers);
     // The median height of the squares: what "high ground" is above.
@@ -233,17 +305,77 @@ pub fn buildings(ground: &dyn Ground, area: &Area, site: &Site, roads: &Roads, r
         h[h.len() / 2]
     };
     let edge_from = (site.reach as f32 * 0.45).max(24.0);
-    for plot in plots {
+    // A type for the middle of the square, if the rules ask for it: its
+    // first variant centred on it, at the land's height there.
+    for t in theme.types.iter().filter(|t| t.middle && wanted(&t.name).is_some_and(|n| n > 0)) {
+        let (Some(v), Some(&c)) = (t.variants.first(), site.centres.first()) else { continue };
+        let floor = ground.floor(c[0], c[1]);
+        let (origin, turn, b) = fit(v, c, floor, Side::South);
+        let mid = [(b.min[0] + b.max[0]) / 2, (b.min[2] + b.max[2]) / 2];
+        let d = [c[0] - mid[0], 0, c[1] - mid[1]];
+        let (origin, b) = ([origin[0] + d[0], origin[1], origin[2] + d[2]], BBox { min: [b.min[0] + d[0], b.min[1], b.min[2] + d[2]], max: [b.max[0] + d[0], b.max[1], b.max[2] + d[2]] });
+        if !legacy && (b.min[2]..=b.max[2]).any(|z| (b.min[0]..=b.max[0]).any(|x| !area.contains(x, z) || height(ground, x, z).1 || taken.contains(&(x, z)) || area.paths.has((x, z)))) {
+            continue;
+        }
+        for z in b.min[2] - 1..=b.max[2] + 1 {
+            for x in b.min[0] - 1..=b.max[0] + 1 {
+                taken.insert((x, z));
+            }
+        }
+        *totals.entry(t.name.clone()).or_default() += 1;
+        let door = crate::geom::place(v.door, origin, turn);
+        out.placed.push(Placement { kind: t.name.clone(), file: v.file.clone(), origin, turn, min: b.min, max: b.max, door, facing: Side::South, size: v.class, villagers: 0, key: None });
+    }
+    'plots: for plot in plots {
         if want.is_some_and(|n| dwellings >= n) && theme.types.iter().all(|t| t.is_dwelling() || t.max.is_none()) {
             break;
         }
         let (floor, wet) = height(ground, plot.door[0], plot.door[1]);
+        // A village laid from its steps: the door at the level of the path
+        // beside it.
+        let floor = if params.plan.is_some() {
+            [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].iter().map(|(dx, dz)| (plot.door[0] + dx, plot.door[1] + dz)).find(|c| road_cells.contains_key(c)).map_or(floor, |c| ground.floor(c.0, c.1))
+        } else {
+            floor
+        };
         if wet {
             continue;
         }
+        // The zone painted where the building would stand: its types and
+        // its variants there, and the variants of zones only in theirs.
+        let into = plot.side.step();
+        let zone = params.plan.as_ref().and_then(|pl| pl.zone_at(plot.door[0] + into[0] * 4, plot.door[1] + into[1] * 4));
+        let radius = params.plan.as_ref().map_or(site.reach, |p| p.reach).max(1) as f32;
+        let edge = (plot.from_centre / radius).clamp(0.0, 1.0);
+        let wealth = (params.wealth + 0.65 * (0.5 - edge) + if plot.main { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
+        let density = zone.and_then(|z| z.density).unwrap_or(params.density).clamp(0.0, 1.0);
+        if plot.kind.is_none() && !legacy && taken.contains(&(plot.door[0], plot.door[1])) {
+            continue;
+        }
+        let zoned = params.plan.is_some();
+        let suits = |v: &Variant| !zoned || v.zones.is_empty() || zone.is_some_and(|z| v.zones.contains(&z.tag));
+        let owed: u32 = params.counts.iter().filter(|(k, _)| theme.kind(k).is_some_and(|t| t.is_dwelling()))
+            .map(|(k, n)| n.saturating_sub(totals.get(k).copied().unwrap_or(0))).sum();
         // A type, by share, among those this plot suits.
         let mut weights: Vec<(usize, f32)> = Vec::new();
         for (i, t) in theme.types.iter().enumerate() {
+            if !t.variants.iter().any(suits) {
+                continue;
+            }
+            if t.middle {
+                continue;
+            }
+            // A plot kept for one of the centre's buildings takes it alone.
+            if let Some(k) = &plot.kind {
+                if &t.name == k {
+                    weights.push((i, 1.0));
+                }
+                continue;
+            }
+            let zone_weight = zone.filter(|z| !z.types.is_empty()).map(|z| z.types.iter().find(|(n, _)| *n == t.name).map_or(0.0, |w| w.1));
+            if zone_weight == Some(0.0) {
+                continue;
+            }
             let n = counts.get(&(plot.district, t.name.clone())).copied().unwrap_or(0);
             // Market stalls round the squares are the props' (a market with
             // no share of its own).
@@ -252,10 +384,11 @@ pub fn buildings(ground: &dyn Ground, area: &Area, site: &Site, roads: &Roads, r
             }
             let asked = wanted(&t.name);
             let so_far = totals.get(&t.name).copied().unwrap_or(0);
-            if asked.is_some_and(|a| so_far >= a) || (asked.is_none() && t.max.is_some_and(|m| n >= m)) || (t.centre && plot.from_centre > 48.0) || (t.edge && plot.from_centre < edge_from) {
+            if asked.is_some_and(|a| so_far >= a) || t.max_village.is_some_and(|m| so_far >= m) || (asked.is_none() && t.max.is_some_and(|m| n >= m)) || (t.centre && (plot.from_centre > 48.0 || (!legacy && plot.district != 0 && matches!(t.name.as_str(), "well" | "church")))) || (t.edge && plot.from_centre < edge_from) {
                 continue;
             }
-            if t.is_dwelling() && want.is_some_and(|w| dwellings >= w) {
+            // (A type asked for so many, farms say, has them all the same.)
+            if t.is_dwelling() && want.is_some_and(|w| dwellings >= w || (dwellings.saturating_add(owed) >= w && !params.counts.iter().any(|(k, _)| k == &t.name))) && !asked.is_some_and(|a| so_far < a) {
                 continue;
             }
             if let Some(near) = &t.near
@@ -290,64 +423,180 @@ pub fn buildings(ground: &dyn Ground, area: &Area, site: &Site, roads: &Roads, r
             if t.high_ground {
                 w *= 1.0 + ((floor - median) as f32 / 6.0).clamp(0.0, 3.0);
             }
+            // In a zone, its weights rather than the village's shares.
+            if let Some(zw) = zone_weight {
+                w = zw;
+            }
             if w > 0.0 {
                 weights.push((i, w));
             }
         }
-        let Some(k) = draw(&mut rng, &weights) else { continue };
-        let t: &BuildingType = &theme.types[weights[k].0];
-        // A variant: the plot's size first, then as the bias weighs.
-        let water = water_near(ground, plot.door[0], plot.door[1], 10);
-        let variants: Vec<(&Variant, f32)> = t
-            .variants
-            .iter()
-            .filter(|v| {
-                t.name != "mill"
-                    || match params.mill {
-                        MillMode::Water => v.water && water,
-                        MillMode::Wind => !v.water,
-                        _ => !v.water || water,
-                    }
-            })
-            .map(|v| (v, v.weight * class_weight(v.class, bias) * if v.class == plot.size { 3.0 } else { 1.0 }))
-            .collect();
-        let Some(k) = draw(&mut rng, &variants) else { continue };
-        // The variant drawn, else the type's smaller ones in turn: a plot
-        // too tight for one may hold another.
-        let mut tries: Vec<&Variant> = vec![variants[k].0];
-        let mut smaller: Vec<&Variant> = variants.iter().map(|w| w.0).filter(|w| !std::ptr::eq(*w, variants[k].0)).collect();
-        smaller.sort_by_key(|w| w.size[0] * w.size[2]);
-        tries.extend(smaller.into_iter().take(3));
-        let facing = plot.side.opposite();
-        let margin = params.margin.clamp(0, 8) + rng.between(0, 2);
-        // On free land of the area, apart from the others, not too steep.
-        let free = |b: &BBox| -> bool {
-            let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-            for z in b.min[2] - margin..=b.max[2] + margin {
-                for x in b.min[0] - margin..=b.max[0] + margin {
-                    let inner = x >= b.min[0] && x <= b.max[0] && z >= b.min[2] && z <= b.max[2];
-                    if taken.contains(&(x, z)) || (inner && (!area.contains(x, z) || road_cells.contains_key(&(x, z)))) {
-                        return false;
-                    }
-                    if inner {
-                        let (h, wet) = height(ground, x, z);
-                        if wet {
-                            return false;
-                        }
-                        (lo, hi) = (lo.min(h), hi.max(h));
-                    }
+        let mut skip_owed = false;
+        let (t, v, origin, turn, b, facing, margin) = loop {
+            // A type the pack's rules still ask for comes before the others.
+            // (Never at the houses' cost: one building of the rules for each
+            // house at most, outside the centre.)
+            let others = out.placed.iter().filter(|p| theme.kind(&p.kind).is_some_and(|t| !t.is_dwelling())).count().saturating_sub(centre) as u32;
+            let all = weights.clone();
+            let mut weights = all.clone();
+            let mut owing = false;
+            if !skip_owed && !targets.is_empty() && params.counts.is_empty() && (plot.kind.is_some() || others <= dwellings) {
+                let owed: Vec<(usize, f32)> = weights.iter().copied().filter(|(i, _)| {
+                    let t = &theme.types[*i];
+                    targets.get(&t.name).is_some_and(|a| totals.get(&t.name).copied().unwrap_or(0) < *a)
+                }).collect();
+                if !owed.is_empty() {
+                    weights = owed;
+                    owing = true;
                 }
             }
-            hi - lo <= params.max_slope.max(1)
+            let Some(k) = draw(&mut rng, &weights) else { continue 'plots };
+            let t: &BuildingType = &theme.types[weights[k].0];
+            // A variant: the plot's size first, then as the bias weighs.
+            let water = water_near(ground, plot.door[0], plot.door[1], 10);
+            // Penalise an immediately repeated facade, including fallback
+            // choices in tight plots. No extra random draws.
+            let recent = |v: &Variant| !legacy && t.name == "house" && out.placed.iter().rev().take(7).any(|p| {
+                p.file == v.file && dist2([p.door[0], p.door[2]], plot.door) < 30 * 30
+            });
+            // Never the same house twice in a row.
+            let last_house = out.placed.iter().rev().find(|p| p.kind == "house").map(|p| p.file.clone());
+            let variants: Vec<(&Variant, f32)> = t
+                .variants
+                .iter()
+                .filter(|v| suits(v))
+                // In a zone with variants of its own for this type, only those.
+                .filter(|v| !zone.is_some_and(|z| t.variants.iter().any(|w| w.zones.contains(&z.tag)) && !v.zones.contains(&z.tag)))
+                .filter(|v| {
+                    t.name != "mill"
+                        || match params.mill {
+                            MillMode::Water => v.water && water,
+                            MillMode::Wind => !v.water,
+                            _ => !v.water || water,
+                        }
+                })
+                .filter(|v| !(v.unique && used.contains(&v.file)))
+                .map(|v| (v, v.weight * (if !legacy && t.name == "house" && last_house.as_ref() == Some(&v.file) { 0.0 } else if recent(v) { 0.06 } else { 1.0 }) * (if legacy { 1.0 } else { prosperity(v, wealth) }) * class_weight(v.class, bias) * (if v.class == plot.size { 3.0 } else { 1.0 }) * (if zone.is_some_and(|z| v.zones.contains(&z.tag)) { 8.0 } else { 1.0 })))
+                .collect();
+            let Some(k) = draw(&mut rng, &variants) else { continue 'plots };
+            // The variant drawn, else the type's smaller ones in turn: a plot
+            // too tight for one may hold another.
+            let mut tries: Vec<&Variant> = vec![variants[k].0];
+            let mut smaller: Vec<&Variant> = variants.iter().map(|w| w.0).filter(|w| !std::ptr::eq(*w, variants[k].0)).collect();
+            // In a zone, its own variants first.
+            smaller.sort_by_key(|w| (!zone.is_some_and(|z| w.zones.contains(&z.tag)), recent(w), w.size[0] * w.size[2]));
+            // With a strong size preference wait for the next frontage
+            // instead of filling the street with tiny fallback variants.
+            tries.extend(smaller.into_iter().filter(|v| bias < 0.6 || v.class >= variants[k].0.class).take(3));
+            let facing = plot.side.opposite();
+            // The gap to the next: wider where the village is airier and
+            // out at its edge.
+            let gap = if legacy { rng.between(0, 2) } else { ((1.0 - density).powi(2) * 6.0 + edge * edge * 0.94 + rng.float()) as i32 };
+            let margin = params.margin.clamp(0, 8) + if plot.kind.is_some() && !legacy { 0 } else { gap };
+            // On free land of the area, apart from the others, not too steep.
+            // Never over a road drawn by hand, a path of the Path tool or
+            // what stands beside it.
+            let drawn_cells: std::collections::HashSet<(i32, i32)> = if plot.kind.is_some() { super::roads::Roads { lines: roads.lines[..roads.drawn.min(roads.lines.len())].to_vec(), extra: Vec::new(), drawn: 0, joined: roads.joined, rounded: roads.rounded }.cells(area).into_keys().collect() } else { Default::default() };
+            let free = |b: &BBox| -> bool {
+                let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+                for z in b.min[2] - margin..=b.max[2] + margin {
+                    for x in b.min[0] - margin..=b.max[0] + margin {
+                        let inner = x >= b.min[0] && x <= b.max[0] && z >= b.min[2] && z <= b.max[2];
+                        // The centre's buildings stand over a lane (which then
+                        // goes round them), never over the square.
+                        let road = road_cells.get(&(x, z)).is_some_and(|k| plot.kind.is_none() || *k == super::roads::RoadKind::Square) || (plot.kind.is_some() && drawn_cells.contains(&(x, z)));
+                        if taken.contains(&(x, z)) || (inner && (!area.contains(x, z) || road || area.paths.has((x, z)))) {
+                            return false;
+                        }
+                        if inner {
+                            let (h, wet) = height(ground, x, z);
+                            if wet {
+                                return false;
+                            }
+                            (lo, hi) = (lo.min(h), hi.max(h));
+                        }
+                    }
+                }
+                // The centre's buildings stand on steeper land, levelled under
+                // them, rather than not at all.
+                hi - lo <= params.max_slope.max(1) + if plot.kind.is_some() { 6 } else { 0 }
+            };
+            // Along a road drawn by hand, which runs at any angle, a building
+            // may stand back from it a few blocks rather than across its edge.
+            let back = if plot.kind.is_some() { 10 } else if zoned { 4 } else { 0 };
+            // A house of a village laid out from a plan stands on the street
+            // line or a block back from it, at random, for a less even row.
+            let first = if params.plan.is_some() && plot.kind.is_none() && !zoned { Rng::at(seed, [plot.door[0], 37, plot.door[1]]).below(2) as i32 } else { 0 };
+            let back = back.max(first);
+            let step = plot.side.step();
+            // Reserve a straight approach to the original curb. Reject
+            // blocked or wet thresholds before choosing a variant.
+            let clear = |d: i32| {
+                let (x, z) = (plot.door[0] + step[0] * d, plot.door[1] + step[1] * d);
+                area.contains(x, z) && !taken.contains(&(x, z)) && !height(ground, x, z).1
+            };
+            // (Nor a lamp, a hedge of a path before the door.)
+            let open = |d: i32| !area.paths.stands_at((plot.door[0] + step[0] * d, plot.door[1] + step[1] * d));
+            let Some((v, (origin, turn, b))) = tries.iter().flat_map(|v| (first..=back).map(move |k| (*v, [plot.door[0] + step[0] * k, plot.door[1] + step[1] * k]))).map(|(v, door)| (v, fit(v, door, floor, facing))).find(|(_, f)| {
+                let b = &f.2;
+                let d = match plot.side {
+                    Side::North => plot.door[1] - b.max[2],
+                    Side::East => b.min[0] - plot.door[0],
+                    Side::South => b.min[2] - plot.door[1],
+                    Side::West => plot.door[0] - b.max[0],
+                };
+                (legacy || plot.kind.is_some() || (0..d).all(clear)) && (-1..d).all(open) && free(b)
+            }) else {
+                // A building the rules ask for that does not fit leaves the plot
+                // to the others.
+                if owing {
+                    skip_owed = true;
+                    continue;
+                }
+                continue 'plots;
+            };
+            break (t, v, origin, turn, b, facing, margin);
         };
-        let Some((v, (origin, turn, b))) = tries.into_iter().map(|v| (v, fit(v, plot.door, floor, facing))).find(|(_, f)| free(&f.2)) else { continue };
-        for z in b.min[2] - margin..=b.max[2] + margin {
-            for x in b.min[0] - margin..=b.max[0] + margin {
+        // The next candidate checks its own margin: storing this one's
+        // halo too would charge the empty frontage twice (the released
+        // nodes keep it).
+        if plot.kind.is_none() && !legacy {
+            for k in 0..=4 {
+                let (x, z) = (plot.door[0] + into[0] * k, plot.door[1] + into[1] * k);
+                if x >= b.min[0] && x <= b.max[0] && z >= b.min[2] && z <= b.max[2] {
+                    break;
+                }
                 taken.insert((x, z));
             }
         }
-        // A farm's field, behind it (away from the road), on free dry land.
-        if let Some(spec) = &t.field
+        let kept = if legacy { margin } else { 0 };
+        for z in b.min[2] - kept..=b.max[2] + kept {
+            for x in b.min[0] - kept..=b.max[0] + kept {
+                taken.insert((x, z));
+            }
+        }
+        // A house of a village laid out from a plan keeps its plot behind
+        // it, 6 blocks deep, for its garden: no other building stands there.
+        if params.plan.is_some() && !legacy && t.has_garden() {
+            let s = plot.side.step();
+            let (lo, hi, start) = match plot.side {
+                Side::North => (b.min[0], b.max[0], b.min[2] - 1),
+                Side::South => (b.min[0], b.max[0], b.max[2] + 1),
+                Side::West => (b.min[2], b.max[2], b.min[0] - 1),
+                Side::East => (b.min[2], b.max[2], b.max[0] + 1),
+            };
+            let at = |d: i32, a: i32| if s[0] == 0 { (a, start + s[1] * d) } else { (start + s[0] * d, a) };
+            for d in 0..6 {
+                let row: Vec<(i32, i32)> = (lo..=hi).map(|a| at(d, a)).collect();
+                if row.iter().any(|&(x, z)| !area.contains(x, z) || taken.contains(&(x, z)) || area.paths.has((x, z)) || height(ground, x, z).1) {
+                    break;
+                }
+                taken.extend(row);
+            }
+        }
+        // A farm's field, behind it (away from the road), on free dry land
+        // (but in a village that has fields of its own, see `land`).
+        if let Some(spec) = t.field.as_ref().filter(|_| params.plan.is_none() || theme.land.is_none())
             && rng.chance(params.fields.clamp(0.0, 1.0))
         {
             let (lo_s, hi_s) = (spec.size[0].clamp(4, 64), spec.size[1].clamp(4, 64).max(spec.size[0].clamp(4, 64)));
@@ -371,7 +620,7 @@ pub fn buildings(ground: &dyn Ground, area: &Area, site: &Site, roads: &Roads, r
                 for z in rect[1] - 1..=rect[3] + 1 {
                     for x in rect[0] - 1..=rect[2] + 1 {
                         let (h, wet) = height(ground, x, z);
-                        if !area.contains(x, z) || taken.contains(&(x, z)) || road_cells.contains_key(&(x, z)) || wet {
+                        if !area.contains(x, z) || taken.contains(&(x, z)) || road_cells.contains_key(&(x, z)) || area.paths.has((x, z)) || wet {
                             return None;
                         }
                         hs.push(h);
@@ -396,6 +645,9 @@ pub fn buildings(ground: &dyn Ground, area: &Area, site: &Site, roads: &Roads, r
         }
         *counts.entry((plot.district, t.name.clone())).or_default() += 1;
         *totals.entry(t.name.clone()).or_default() += 1;
+        if v.unique {
+            used.insert(v.file.clone());
+        }
         if t.is_dwelling() {
             dwellings += 1;
         }
@@ -426,7 +678,10 @@ pub fn buildings(ground: &dyn Ground, area: &Area, site: &Site, roads: &Roads, r
 /// The land under each of `placed`, to its floor (its door's), and under
 /// `fields` to theirs: each column's new height, in order.
 pub fn levelled(placed: &[Placement], fields: &[Field], ground: &dyn Ground) -> Vec<([i32; 2], i32)> {
-    let mut heights = level_under(placed.iter().map(|p| (p.bbox(), p.door[1])), ground, 4);
+    // The fields flat to a block round them, sloping to the land over 8
+    // more; the buildings' slopes of 4 winning where they meet.
+    let mut heights = level_under(fields.iter().map(|f| (BBox { min: [f.rect[0] - 1, f.floor, f.rect[1] - 1], max: [f.rect[2] + 1, f.floor, f.rect[3] + 1] }, f.floor)), ground, 8);
+    heights.extend(level_under(placed.iter().map(|p| (p.bbox(), p.door[1])), ground, 4));
     for f in fields {
         for z in f.rect[1] - 1..=f.rect[3] + 1 {
             for x in f.rect[0] - 1..=f.rect[2] + 1 {

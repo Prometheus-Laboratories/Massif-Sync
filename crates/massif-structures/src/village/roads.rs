@@ -37,27 +37,94 @@ pub struct Roads {
     pub lines: Vec<Road>,
     /// Streets that are not lines: those of the game's villages.
     pub extra: Vec<(i32, i32)>,
+    /// How many of `lines`, the first, were drawn by hand.
+    #[serde(default)]
+    pub drawn: usize,
+    /// Its diagonal steps joined by the column beside them (see
+    /// [`Roads::cells`]); off for the graph's released village nodes.
+    #[serde(default)]
+    pub joined: bool,
+    /// How many of `lines`, the first, are drawn with their corners rounded
+    /// (the village's Curves): three blocks wide or more, they are laid a
+    /// disc along their line, as wide in their bends as along their sides.
+    #[serde(default)]
+    pub rounded: usize,
 }
 
 impl Roads {
     /// Every column of road, with its kind (the main one where two meet),
-    /// within the area.
+    /// within the area: the paths of the Path tool across it too, which
+    /// they join, and none where something stands beside one of those.
     pub fn cells(&self, area: &Area) -> HashMap<(i32, i32), RoadKind> {
         let mut out: HashMap<(i32, i32), RoadKind> = HashMap::new();
         for c in &self.extra {
             out.entry(*c).or_insert(RoadKind::Side);
         }
-        for r in &self.lines {
+        for (k, r) in self.lines.iter().enumerate() {
             let (lo, hi) = (-(r.width - 1) / 2, r.width / 2);
-            for &[x, z] in &r.points {
+            // (A square laid along a slant is up to two fifths wider
+            // across it.)
+            let disc = k < self.rounded && r.width >= 3 && r.kind != RoadKind::Square;
+            let off = |dx: i32, dz: i32| (2 * dx - lo - hi).pow(2) + (2 * dz - lo - hi).pow(2) > r.width * r.width;
+            // A square's corners rounded, a third of its width across, and
+            // its rim ragged: a block of it left out here and there.
+            let round = |dx: i32, dz: i32, x: i32, z: i32| -> bool {
+                if r.kind != RoadKind::Square || r.width < 7 {
+                    return true;
+                }
+                let h = hi.min(-lo);
+                let rad = r.width / 3;
+                let (ax, az) = ((dx.abs() - (h - rad)).max(0), (dz.abs() - (h - rad)).max(0));
+                let rim = dx.abs() == h || dz.abs() == h || ax * ax + az * az > (rad - 1) * (rad - 1);
+                ax * ax + az * az <= rad * rad && !(rim && (x.wrapping_mul(73_856_093) ^ z.wrapping_mul(19_349_663)).rem_euclid(3) == 0)
+            };
+            // A step across its line walked round both its sides: its
+            // columns side by side, never corner to corner, a diagonal run
+            // two wide at least, with no step of a single block.
+            let corners = r.points.windows(2).filter(|w| self.joined && !disc && w[0][0] != w[1][0] && w[0][1] != w[1][1]).flat_map(|w| [[w[1][0], w[0][1]], [w[0][0], w[1][1]]]);
+            let points: Vec<[i32; 2]> = r.points.iter().copied().chain(corners).collect();
+            for &[x, z] in &points {
                 for dz in lo..=hi {
                     for dx in lo..=hi {
+                        if !round(dx, dz, x + dx, z + dz) || disc && off(dx, dz) {
+                            continue;
+                        }
                         let c = (x + dx, z + dz);
                         if area.contains(c.0, c.1) {
                             let e = out.entry(c).or_insert(r.kind);
                             *e = (*e).max(r.kind);
                         }
                     }
+                }
+            }
+        }
+        let paths = &area.paths;
+        if !paths.is_empty() {
+            out.retain(|c, _| !paths.stands_at(*c));
+            out.extend(paths.ways().filter(|c| area.contains(c.0, c.1)).map(|c| (c, RoadKind::Side)));
+        }
+        if self.joined {
+            // Where two of its blocks meet corner to corner only (a lane
+            // joining another road on the slant), both corners between
+            // them too, of the lesser road. (Not along the ragged edge of a
+            // path of the Path tool.)
+            let mut add = Vec::new();
+            for (&(x, z), &k) in &out {
+                for dz in [-1, 1] {
+                    if let Some(&j) = out.get(&(x + 1, z + dz))
+                        && !out.contains_key(&(x + 1, z))
+                        && !out.contains_key(&(x, z + dz))
+                        && !(paths.is_way((x, z)) && paths.is_way((x + 1, z + dz)))
+                    {
+                        add.push(((x + 1, z), k.min(j)));
+                        add.push(((x, z + dz), k.min(j)));
+                    }
+                }
+            }
+            for (c, k) in add {
+                if area.contains(c.0, c.1) && !paths.stands_at(c) {
+                    let e = out.entry(c).or_insert(k);
+                    *e = (*e).min(k);
                 }
             }
         }
@@ -69,6 +136,13 @@ impl Roads {
 /// blocks: gentle slopes and dry land preferred, never out of the area, nor
 /// through `blocked` cells. Its columns block by block, or none.
 pub fn route(ground: &dyn Ground, area: &Area, blocked: &Cells, from: [i32; 2], to: [i32; 2], step: i32) -> Vec<[i32; 2]> {
+    route_as(ground, area, blocked, from, to, step, false)
+}
+
+/// [`route`], or with `legacy` as the graph's released village nodes find
+/// it: guessed by the straight distance, a way on the coarse grid kept
+/// even where it clips the area's edge.
+fn route_as(ground: &dyn Ground, area: &Area, blocked: &Cells, from: [i32; 2], to: [i32; 2], step: i32, legacy: bool) -> Vec<[i32; 2]> {
     let snap = |p: [i32; 2]| (p[0].div_euclid(step), p[1].div_euclid(step));
     let (a, b) = (snap(from), snap(to));
     let centre = |c: (i32, i32)| (c.0 * step + step / 2, c.1 * step + step / 2);
@@ -104,7 +178,9 @@ pub fn route(ground: &dyn Ground, area: &Area, blocked: &Cells, from: [i32; 2], 
             if cost.get(&n).is_none_or(|&k| total < k) {
                 cost.insert(n, total);
                 came.insert(n, c);
-                let guess = (((n.0 - b.0).abs() + (n.1 - b.1).abs()) * 10) as i64;
+                // Octile lower bound, including the 14-cost diagonals.
+                let (x, z) = ((n.0 - b.0).abs(), (n.1 - b.1).abs());
+                let guess = i64::from(if legacy { (x + z) * 10 } else { 10 * x.max(z) + 4 * x.min(z) });
                 heap.push(Reverse((total + guess, n)));
             }
         }
@@ -134,6 +210,9 @@ pub fn route(ground: &dyn Ground, area: &Area, blocked: &Cells, from: [i32; 2], 
         }
     }
     out.push(to);
+    if step > 1 && !legacy && out.iter().any(|&[x, z]| !area.contains(x, z) || blocked.contains(&(x, z))) {
+        return route(ground, area, blocked, from, to, 1);
+    }
     out
 }
 
@@ -142,7 +221,6 @@ pub fn route(ground: &dyn Ground, area: &Area, blocked: &Cells, from: [i32; 2], 
 /// roads off the main ones, longer as `params.spread` grows. `blocked`:
 /// what roads keep out of (the game's buildings).
 pub fn roads(ground: &dyn Ground, area: &Area, site: &Site, blocked: &Cells, theme: &Theme, params: &Params, seed: u64) -> Roads {
-    let mut rng = Rng::new(seed ^ 0x726f_6164);
     let centres = &site.centres;
     let main_w = params.street_width.unwrap_or(theme.main.width).clamp(1, 9);
     let side_w = theme.side.width.min(main_w);
@@ -151,7 +229,7 @@ pub fn roads(ground: &dyn Ground, area: &Area, site: &Site, blocked: &Cells, the
     let mut joined = vec![centres[0]];
     for &c in centres.iter().skip(1) {
         let near = *joined.iter().min_by_key(|j| dist2(**j, c)).expect("one");
-        let line = route(ground, area, blocked, c, near, 4);
+        let line = route_as(ground, area, blocked, c, near, 4, params.spacing == 0);
         if !line.is_empty() {
             lines.push(Road { points: line, kind: RoadKind::Main, width: main_w });
         }
@@ -171,7 +249,7 @@ pub fn roads(ground: &dyn Ground, area: &Area, site: &Site, blocked: &Cells, the
             gone += 8;
         }
         if gone > 24 {
-            let line = route(ground, area, blocked, centres[0], p, 4);
+            let line = route_as(ground, area, blocked, centres[0], p, 4, params.spacing == 0);
             if !line.is_empty() {
                 lines.push(Road { points: line, kind: RoadKind::Main, width: main_w });
             }
@@ -182,41 +260,51 @@ pub fn roads(ground: &dyn Ground, area: &Area, site: &Site, blocked: &Cells, the
         for &c in centres {
             lines.push(Road { points: vec![c], kind: RoadKind::Square, width: 9 });
         }
-        // Side roads every 26–42 blocks along the main ones, 20–46 long
-        // (more and longer as the village spreads), on dry land.
-        let mains: Vec<Vec<[i32; 2]>> = lines.iter().filter(|r| r.kind == RoadKind::Main).map(|r| r.points.clone()).collect();
-        let (lo, hi) = ((14.0 + 12.0 * spread) as i32, (30.0 + 32.0 * spread) as i32);
-        for line in &mains {
-            let mut k = rng.between(14, 24) as usize;
-            while k < line.len() {
-                let p = line[k];
-                let q = line[(k + 1).min(line.len() - 1)];
-                let along_x = (q[0] - p[0]).abs() >= (q[1] - p[1]).abs();
-                for side in [-1, 1] {
-                    if rng.chance(0.25) {
-                        continue;
-                    }
-                    let n = if along_x { [0, side] } else { [side, 0] };
-                    let len = rng.between(lo, hi);
-                    let mut end = p;
-                    for s in 1..=len {
-                        let c = [p[0] + n[0] * s, p[1] + n[1] * s];
-                        if !area.contains(c[0], c[1]) || blocked.contains(&(c[0], c[1])) || height(ground, c[0], c[1]).1 {
-                            break;
-                        }
-                        end = c;
-                    }
-                    if (end[0] - p[0]).abs() + (end[1] - p[1]).abs() >= 10 {
-                        let steps = (end[0] - p[0]).abs().max((end[1] - p[1]).abs());
-                        let l = (0..=steps).map(|s| [p[0] + n[0] * s, p[1] + n[1] * s]).collect();
-                        lines.push(Road { points: l, kind: RoadKind::Side, width: side_w });
-                    }
+        // Side roads every 26–42 blocks along the main ones.
+        let lanes = side_roads(ground, area, blocked, &lines, spread, side_w, seed);
+        lines.extend(lanes);
+    }
+    Roads { lines, extra: Vec::new(), drawn: 0, joined: false, rounded: 0 }
+}
+
+/// Side roads every 26–42 blocks along the main roads of `lines`, 20–46
+/// long (more and longer as the village spreads, `spread` 0–1), on dry
+/// land, `side_w` wide.
+pub fn side_roads(ground: &dyn Ground, area: &Area, blocked: &Cells, lines: &[Road], spread: f32, side_w: i32, seed: u64) -> Vec<Road> {
+    let mut rng = Rng::new(seed ^ 0x726f_6164);
+    let mut out: Vec<Road> = Vec::new();
+    let mains: Vec<Vec<[i32; 2]>> = lines.iter().filter(|r| r.kind == RoadKind::Main).map(|r| r.points.clone()).collect();
+    let (lo, hi) = ((14.0 + 12.0 * spread) as i32, (30.0 + 32.0 * spread) as i32);
+    for line in &mains {
+        let mut k = rng.between(14, 24) as usize;
+        while k < line.len() {
+            let p = line[k];
+            let q = line[(k + 1).min(line.len() - 1)];
+            let along_x = (q[0] - p[0]).abs() >= (q[1] - p[1]).abs();
+            for side in [-1, 1] {
+                if rng.chance(0.25) {
+                    continue;
                 }
-                k += rng.between(26, 42) as usize;
+                let n = if along_x { [0, side] } else { [side, 0] };
+                let len = rng.between(lo, hi);
+                let mut end = p;
+                for s in 1..=len {
+                    let c = [p[0] + n[0] * s, p[1] + n[1] * s];
+                    if !area.contains(c[0], c[1]) || blocked.contains(&(c[0], c[1])) || height(ground, c[0], c[1]).1 {
+                        break;
+                    }
+                    end = c;
+                }
+                if (end[0] - p[0]).abs() + (end[1] - p[1]).abs() >= 10 {
+                    let steps = (end[0] - p[0]).abs().max((end[1] - p[1]).abs());
+                    let l = (0..=steps).map(|s| [p[0] + n[0] * s, p[1] + n[1] * s]).collect();
+                    out.push(Road { points: l, kind: RoadKind::Side, width: side_w });
+                }
             }
+            k += rng.between(26, 42) as usize;
         }
     }
-    Roads { lines, extra: Vec::new() }
+    out
 }
 
 /// The side roads cut after their last building: a side road no door
@@ -233,3 +321,86 @@ pub fn prune(roads: &mut Roads, doors: &[[i32; 2]]) {
     }
     roads.lines.retain(|r| !r.points.is_empty());
 }
+
+/// The heights a village's paths are laid at: the land's, smoothed. Each
+/// cell takes the middle height of the path round it, then no path cell
+/// stands above all its path neighbours, and two cells side by side differ
+/// by a block at most (a step, a slab on it); the `pins` (the path at a
+/// door) keep their height. Only the cells it changes.
+pub fn path_heights(ground: &dyn Ground, cells: &HashMap<(i32, i32), RoadKind>, pins: &HashMap<(i32, i32), i32>) -> HashMap<(i32, i32), i32> {
+    let natural: HashMap<(i32, i32), i32> = cells.keys().map(|&(x, z)| ((x, z), height(ground, x, z).0)).collect();
+    let mut h = natural.clone();
+    let near = |c: (i32, i32), r: i32| (-r..=r).flat_map(move |dz| (-r..=r).map(move |dx| (c.0 + dx, c.1 + dz)));
+    for _ in 0..2 {
+        let before = h.clone();
+        for (c, v) in h.iter_mut() {
+            let mut around: Vec<i32> = near(*c, 1).filter_map(|n| before.get(&n).copied()).collect();
+            around.sort_unstable();
+            *v = pins.get(c).copied().unwrap_or(around[around.len() / 2]);
+        }
+    }
+    let four = |c: (i32, i32)| [(c.0 + 1, c.1), (c.0 - 1, c.1), (c.0, c.1 + 1), (c.0, c.1 - 1)];
+    for _ in 0..12 {
+        let before = h.clone();
+        let mut changed = false;
+        for (c, v) in h.iter_mut() {
+            if pins.contains_key(c) {
+                continue;
+            }
+            let n: Vec<i32> = four(*c).iter().filter_map(|n| before.get(n).copied()).collect();
+            let (Some(&lo), Some(&hi)) = (n.iter().min(), n.iter().max()) else { continue };
+            let mut w = *v;
+            // Never above all its neighbours, nor below them all.
+            w = w.min(hi).max(lo);
+            // A block at most from each.
+            if hi - 1 <= lo + 1 {
+                w = w.clamp(hi - 1, lo + 1);
+            }
+            if w != *v {
+                *v = w;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A one-cell cul-de-sac can oscillate against its neighbour in
+    // synchronous passes. Only lower isolated peaks here, never a pin.
+    let mut peaks: Vec<_> = h.keys().copied().collect();
+    peaks.sort_unstable();
+    for c in peaks {
+        if !pins.contains_key(&c)
+            && let Some(top) = four(c).iter().filter_map(|n| h.get(n).copied()).max()
+            && h[&c] > top
+        {
+            h.insert(c, top);
+        }
+    }
+    h.into_iter().filter(|(c, v)| natural.get(c) != Some(v)).collect()
+}
+
+/// `lines` without the stretches that run beside a road before them,
+/// within `gap` blocks: a lane meeting another ends where it meets it
+/// (past its first six blocks, out of the square); one left shorter than
+/// ten blocks goes. The roads drawn (`kept` first) stay whole.
+pub fn merge_side_by_side(lines: &mut Vec<Road>, kept: usize, gap: i32) {
+    let mut out: Vec<Road> = lines.drain(..kept.min(lines.len())).collect();
+    for mut r in std::mem::take(lines) {
+        if r.kind == RoadKind::Square {
+            out.push(r);
+            continue;
+        }
+        let near = |p: &[i32; 2], out: &[Road]| out.iter().filter(|o| o.kind != RoadKind::Square).any(|o| o.points.iter().any(|q| (p[0] - q[0]).abs().max((p[1] - q[1]).abs()) <= gap));
+        let n = r.points.len();
+        let cut = (6..n).find(|&i| (i..(i + 6).min(n)).all(|j| near(&r.points[j], &out)) && i + 6 <= n);
+        if let Some(i) = cut {
+            r.points.truncate(i + 1);
+        }
+        if r.points.len() >= 10 {
+            out.push(r);
+        }
+    }
+    *lines = out;
+}
+

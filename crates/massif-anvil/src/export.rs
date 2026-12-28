@@ -3,10 +3,11 @@
 use crate::chunk::{ExportContext, Scratch, build_chunk, tile_placements};
 use crate::level_dat::{Difficulty, GameMode, LevelSettings, Surroundings, WorldBorder, world_files};
 use crate::region::{Compressor, RegionBuilder};
+use crate::replace::Replacement;
 use crate::version::{Era, Target};
 use massif_core::TilePos;
 use massif_core::compose::TileStack;
-use massif_core::world::World;
+use massif_core::world::{Dimension, World};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -33,6 +34,9 @@ pub enum ExportError {
     Unsupported(String),
     #[error("the map is empty: there is nothing to export")]
     Empty,
+    /// An export over a world failed, and that world is as it was.
+    #[error("{0}; the world already there was not changed")]
+    Kept(Box<ExportError>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,9 +48,17 @@ pub struct ExportOptions {
     pub game_mode: GameMode,
     pub allow_commands: bool,
     pub surroundings: Surroundings,
+    /// Have the land the game generates around the map rise or sink to the
+    /// map's edge, over about seven chunks, instead of meeting it at a cliff:
+    /// every chunk is marked as one of an older world, which the game blends
+    /// its new chunks with (see [`crate::chunk`]). Only for 1.18 and later,
+    /// with [`Surroundings::Vanilla`]; without effect otherwise.
+    pub blend_surroundings: bool,
     pub generate_structures: bool,
-    /// Replace an existing export in the target folder. Region files already
-    /// there are deleted first; everything else is left alone.
+    /// Replace an existing export in the target folder: its region files go,
+    /// everything else is left alone. The world there stays as it is until
+    /// the new one is whole, so that an export cancelled or failed loses
+    /// nothing: the disk needs room for both.
     pub overwrite: bool,
     /// zlib level for chunk data (1 = fastest, 9 = smallest).
     pub compression: u32,
@@ -67,15 +79,15 @@ pub struct ExportOptions {
     /// Only export these region files, by their coordinates (`r.x.z.mca`),
     /// for testing whole regions.
     pub regions: Option<std::collections::BTreeSet<(i32, i32)>>,
-    /// Only export these tiles: what changed of a map, sent again
-    /// (Minecraft's live link). Each is written as an export of the whole
+    /// Only export these tiles: what changed of a map, sent again to the
+    /// game it is linked with. Each is written as an export of the whole
     /// map writes it, the objects of its neighbours included, when the
     /// water is not settled.
     pub tiles: Option<std::collections::BTreeSet<TilePos>>,
     /// Settle the water so that the game leaves it as it is (see
     /// [`massif_core::water::steady_of`]): off, it is written as the map
     /// holds it, and a part of the map is written without reading the
-    /// tiles around it, ten times as fast.
+    /// tiles around it.
     pub settle_water: bool,
     /// The version of Minecraft the world is written for.
     pub target: Target,
@@ -99,6 +111,7 @@ impl Default for ExportOptions {
             game_mode: GameMode::Creative,
             allow_commands: true,
             surroundings: Surroundings::Vanilla,
+            blend_surroundings: false,
             generate_structures: true,
             overwrite: false,
             compression: 3,
@@ -148,7 +161,7 @@ pub struct ExportStats {
     pub chunks: usize,
     pub bytes: u64,
     pub elapsed: Duration,
-    /// The tiles written.
+    /// The tiles written, by row.
     pub tiles: Vec<TilePos>,
 }
 
@@ -172,6 +185,50 @@ pub fn export(
     progress: &Progress,
 ) -> Result<ExportStats, ExportError> {
     let started = Instant::now();
+    if dir_is_empty(dir)? {
+        return write_world(world, dir, options, progress, started, None);
+    }
+    if !options.overwrite {
+        return Err(ExportError::Exists(dir.to_owned()));
+    }
+    // Over a world: written whole beside it, then put in its place.
+    let kept = |e: ExportError| match e {
+        ExportError::Cancelled => ExportError::Cancelled,
+        e => ExportError::Kept(Box::new(e)),
+    };
+    let replacement = Replacement::new(dir)?;
+    let new = replacement.new_world();
+    let stats = write_world(world, &new, options, progress, started, None).map_err(kept)?;
+    // The entities of the export before stood on its land.
+    let folders = [options.target.region_dir().into(), entity_dir(&options.target).into()];
+    replacement.finish(&folders).map_err(|f| if f.kept { kept(f.error.into()) } else { f.error.into() })?;
+    strip_apple_double(dir)?;
+    Ok(ExportStats { elapsed: started.elapsed(), ..stats })
+}
+
+/// The tiles an export of `dim` writes, by region file.
+pub(crate) fn tiles_by_region(dim: &Dimension, options: &ExportOptions) -> HashMap<(i32, i32), Vec<TilePos>> {
+    let mut regions: HashMap<(i32, i32), Vec<TilePos>> = HashMap::new();
+    let in_area = |p: TilePos| options.area.is_none_or(|(lo, hi)| p.x >= lo.x && p.x <= hi.x && p.z >= lo.z && p.z <= hi.z);
+    let selected = options.selection_only.then_some(dim.selection.as_deref()).flatten();
+    let in_selection = |p: TilePos| selected.is_none_or(|s| s.tile(p).is_some());
+    let in_tiles = |p: TilePos| options.tiles.as_ref().is_none_or(|t| t.contains(&p));
+    for pos in dim.ground().positions().filter(|p| in_area(*p) && in_selection(*p) && in_tiles(*p)) {
+        let key = (
+            pos.x.div_euclid(TILES_PER_REGION),
+            pos.z.div_euclid(TILES_PER_REGION),
+        );
+        if options.regions.as_ref().is_none_or(|only| only.contains(&key)) {
+            regions.entry(key).or_default().push(pos);
+        }
+    }
+    regions
+}
+
+/// Write the world to `dir`, new or empty. With a `sample`, only those of its
+/// tiles, their water worked out on its own: to measure the export (see
+/// [`crate::estimate`]), not to play in.
+pub(crate) fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Progress, started: Instant, sample: Option<&HashSet<TilePos>>) -> Result<ExportStats, ExportError> {
     // The streams painted are made into the land, its water and its bed's
     // terrain on a copy: the map keeps only their layer.
     let baked;
@@ -190,24 +247,19 @@ pub fn export(
     let mut ctx = ExportContext::with_mods(world, dim, &options.target, &options.mod_blocks, &options.families).map_err(ExportError::Unsupported)?;
     let hooks = !options.hooks.is_empty() && options.target.era() == Era::Modern;
     ctx.round_water_up = hooks && options.hooks.round_water_up();
+    ctx.blended = options.blend_surroundings && options.surroundings == Surroundings::Vanilla;
 
-    // Group the map's tiles by region file.
-    let mut regions: HashMap<(i32, i32), Vec<TilePos>> = HashMap::new();
-    let in_area = |p: TilePos| options.area.is_none_or(|(lo, hi)| p.x >= lo.x && p.x <= hi.x && p.z >= lo.z && p.z <= hi.z);
-    let selected = options.selection_only.then_some(dim.selection.as_deref()).flatten();
-    let in_selection = |p: TilePos| selected.is_none_or(|s| s.tile(p).is_some());
-    let in_tiles = |p: TilePos| options.tiles.as_ref().is_none_or(|t| t.contains(&p));
-    for pos in dim.ground().positions().filter(|p| in_area(*p) && in_selection(*p) && in_tiles(*p)) {
-        let key = (
-            pos.x.div_euclid(TILES_PER_REGION),
-            pos.z.div_euclid(TILES_PER_REGION),
-        );
-        if options.regions.as_ref().is_none_or(|only| only.contains(&key)) {
-            regions.entry(key).or_default().push(pos);
-        }
+    // The map's tiles by region file.
+    let mut regions = tiles_by_region(dim, options);
+    if let Some(sample) = sample {
+        regions.values_mut().for_each(|tiles| tiles.retain(|p| sample.contains(p)));
+        regions.retain(|_, tiles| !tiles.is_empty());
     }
     if regions.is_empty() {
         return Err(ExportError::Empty);
+    }
+    if ctx.blended {
+        ctx.written = regions.values().flatten().copied().collect();
     }
     let total: usize = regions.values().map(Vec::len).sum();
     // The water of the tiles that need it settled, so that the game leaves
@@ -216,9 +268,12 @@ pub fn export(
     // that their water depends on (a test of a few tiles of a huge map
     // starts at once, and writes them as the whole map's export would).
     let steady = options.settle_water && !world.meta.lava && std::env::var_os("MASSIF_NO_STEADY").is_none();
-    let part = options.area.is_some() || options.regions.is_some() || selected.is_some() || options.tiles.is_some();
+    let selected = options.selection_only && dim.selection.is_some();
+    let part = options.area.is_some() || options.regions.is_some() || selected || options.tiles.is_some() || sample.is_some();
     let around: Vec<TilePos> = if !steady {
         Vec::new()
+    } else if sample.is_some() {
+        regions.values().flatten().copied().collect()
     } else if part {
         let reach = massif_core::water::SEAM_ROUNDS;
         let ground = dim.ground();
@@ -232,28 +287,8 @@ pub fn export(
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(total + around.len(), Ordering::Relaxed);
 
-    if !dir_is_empty(dir)? && !options.overwrite {
-        return Err(ExportError::Exists(dir.to_owned()));
-    }
     let region_dir = dir.join(options.target.region_dir());
     std::fs::create_dir_all(&region_dir)?;
-    if options.overwrite {
-        for entry in std::fs::read_dir(&region_dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "mca") {
-                std::fs::remove_file(path)?;
-            }
-        }
-        // The entities of the export before, which stood on its land.
-        if let Ok(read) = std::fs::read_dir(dir.join(entity_dir(&options.target))) {
-            for entry in read {
-                let path = entry?.path();
-                if path.extension().is_some_and(|e| e == "mca") {
-                    std::fs::remove_file(path)?;
-                }
-            }
-        }
-    }
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -350,9 +385,8 @@ pub fn export(
                 region.put_record(x, z, record);
             }
             let path = region_dir.join(format!("r.{rx}.{rz}.mca"));
-            // Whole or not at all: a full disk leaves a region file of the
-            // export before, never half of one. Not synced, as the
-            // export can be made again.
+            // Whole or not at all: a full disk never leaves half of one. Not
+            // synced, as the export can be made again.
             let written = massif_core::atomic::write_with(&path, false, |out| region.write(out, timestamp))?;
             bytes.fetch_add(written, Ordering::Relaxed);
             chunks.fetch_add(region.chunk_count(), Ordering::Relaxed);
@@ -388,10 +422,11 @@ pub fn export(
     if !options.datapacks.is_empty() {
         let target = dir.join("datapacks");
         std::fs::create_dir_all(&target)?;
-        for pack in &options.datapacks {
-            let Some(name) = pack.file_name() else { continue };
-            copy_recursively(pack, &target.join(name))?;
-            packs.push(format!("file/{}", name.to_string_lossy()));
+        for (k, pack) in options.datapacks.iter().enumerate() {
+            let Some(name) = pack.file_name().filter(|_| !options.datapacks[..k].contains(pack)) else { continue };
+            let name = free_pack_name(&name.to_string_lossy(), &packs);
+            copy_recursively(pack, &target.join(&name))?;
+            packs.push(format!("file/{name}"));
         }
     }
     // Build limits past the game's own: a data pack gives the world that
@@ -575,6 +610,14 @@ pub fn strip_apple_double(dir: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
+/// The name data pack `name` takes beside `packs` (`file/…`): its own, or
+/// `name (2).zip` when a pack of another folder has it already.
+fn free_pack_name(name: &str, packs: &[String]) -> String {
+    let taken = |n: &str| packs.iter().any(|p| p.strip_prefix("file/").is_some_and(|p| p.to_lowercase() == n.to_lowercase()));
+    let (stem, ext) = if name.to_lowercase().ends_with(".zip") { name.split_at(name.len() - 4) } else { (name, "") };
+    std::iter::once(name.to_owned()).chain((2..).map(|k| format!("{stem} ({k}){ext}"))).find(|n| !taken(n)).expect("a name not taken")
+}
+
 /// Copy a file, or a folder and everything in it.
 fn copy_recursively(from: &Path, to: &Path) -> io::Result<()> {
     if from.is_dir() {
@@ -589,15 +632,33 @@ fn copy_recursively(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// The name of a world made one its folder can have on this system: no
+/// separators, and on Windows none of the characters it refuses (`Where?`),
+/// no space or dot at the end, no name it keeps for a device (`Aux`).
+pub fn folder_name(name: &str) -> String {
+    folder_name_on(name, cfg!(windows))
+}
+
+fn folder_name_on(name: &str, windows: bool) -> String {
+    let refused = |c: char| matches!(c, '/' | '\\' | ':' | '\0') || windows && (c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'));
+    let clean: String = name.chars().map(|c| if refused(c) { '_' } else { c }).collect();
+    let mut clean = clean.trim().trim_matches('.');
+    if windows {
+        clean = clean.trim_matches([' ', '.']);
+    }
+    let device = clean.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| c.is_ascii_digit());
+    match clean {
+        "" => "World".into(),
+        _ if windows && device => format!("_{clean}"),
+        _ => clean.into(),
+    }
+}
+
 /// A folder name inside `parent` that does not exist yet: `name`, or
 /// `name (2)`, `name (3)`, ...
 pub fn unique_dir(parent: &Path, name: &str) -> PathBuf {
-    let clean: String = name
-        .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
-        .collect();
-    let clean = clean.trim().trim_matches('.');
-    let base = if clean.is_empty() { "World" } else { clean };
+    let base = &folder_name(name);
     let mut candidate = parent.join(base);
     let mut n = 2;
     while candidate.exists() {
@@ -620,4 +681,38 @@ pub fn default_saves_dir() -> Option<PathBuf> {
         home.join(".minecraft/saves"),
     ];
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worlds_names_make_folders() {
+        for (name, unix, windows) in [
+            ("Île d'été 日本", "Île d'été 日本", "Île d'été 日本"),
+            ("a/b\\c:d", "a_b_c_d", "a_b_c_d"),
+            ("Where? <here> \"now\"|*", "Where? <here> \"now\"|*", "Where_ _here_ _now___"),
+            (" The end . ", "The end ", "The end"),
+            ("..", "World", "World"),
+            ("", "World", "World"),
+            ("aux", "aux", "_aux"),
+            ("COM1.old", "COM1.old", "_COM1.old"),
+            ("Auxerre", "Auxerre", "Auxerre"),
+            ("Comté", "Comté", "Comté"),
+        ] {
+            assert_eq!(folder_name_on(name, false), unix, "{name:?}");
+            assert_eq!(folder_name_on(name, true), windows, "{name:?} on Windows");
+        }
+        // The system takes them.
+        let dir = std::env::temp_dir().join(format!("massif-folder-names-{}", std::process::id()));
+        for name in ["Where? <here> \"now\"|*", "The end . ", "aux", "a:b"] {
+            let folder = unique_dir(&dir, name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("level.dat"), b"x").unwrap();
+            assert_ne!(unique_dir(&dir, name), folder, "{name:?} is taken");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -35,13 +35,14 @@ Every type of node a terrain graph of Massif can use, with its inputs, outputs, 
 | `splines` | Lines through the terrain: roads, rivers, walls, each with a width and a kind. | `splines` |
 | `footprints` | The ground things take: rectangles of columns, with the side they face and their entrance. | `footprints` |
 | `instances` | What stands there: a pack's building, a structure of the game, an object, each placed and turned. | `instances` |
+| `mesh` | Geometry shaped by hand: a sheet of vertices over the relief, moved in 3D to make overhangs and arches. | `mesh` |
 | `density` | A field over the volume, negative inside matter: caves, arches, overhangs. | `density` |
 
 ## Inputs
 
-### Map — `input.map`
+### Map — `input.map@2`
 
-The map as it is: its ground, its water, its terrains, biomes and painted layers, read again whenever the map changes. Start from the map you painted or imported: run erosion over it, put rivers in its valleys, colour it from its relief, keep its terrains where a mask says. Water is 1 where water lies over the ground, Level the water's surface. The levels the graph writes itself are left out. Applied to a graph area, it reads the map under the area as it was before the area's first Apply, and Area is the area's own mask: 1 inside, fading to 0 across its border. Layer is the layer named in its setting (a ground cover or an object layer) as a mask. Border is 1 across the area's border, 0 at its outline and where the area is whole: where to carve or roughen the land the area meets.
+The map as it is: its ground, its water, its terrains, biomes and painted layers, read again whenever the map changes. Start from the map you painted or imported: run erosion over it, put rivers in its valleys, colour it from its relief, keep its terrains where a mask says. Water is 1 where water lies over the ground, Level the water's surface. The levels the graph writes itself are left out. Applied to a graph area, it reads the map under the area as it was before the area's first Apply, and Area is the area's own mask: 1 inside, fading to 0 across its border. Layer is the layer named in its setting (a ground cover or an object layer) as a mask. Border is 1 across the area's border, 0 at its outline and where the area is whole: where to carve or roughen the land the area meets. A terrain is a square: past the edges of a map longer than wide, and where the map has no land, Beyond the map says what is read. A column of the map is read for each sample, one a block at most: a preview finer than that shows the map's blocks larger, not more of them.
 
 It reads the map as it is, and follows it when it changes.
 
@@ -60,11 +61,12 @@ Outputs:
 | Setting | Kind | Default | Range | What it does |
 |---|---|---|---|---|
 | `layer` | text | `` |  | The layer the Layer output reads, by its name: a ground cover or an object layer of the map. |
+| `beyond` | choice | `edge` | `edge`, `flat` | What is read past the map's edges and where it has no land. `edge`: The land and the water of the map's edge go on: no step where the map ends. `flat`: Flat, dry ground at the sea level, as the first Map node gave it. |
 
 ```json
 {
   "nodes": {
-    "map": { "type": "input.map" },
+    "map": { "type": "input.map@2" },
     "out": { "type": "output.map", "inputs": { "height": "map" } }
   }
 }
@@ -349,7 +351,7 @@ Outputs:
   "nodes": {
     "out": { "type": "output.map", "inputs": { "height": "relief", "mask.mask": "shape" } },
     "relief": { "type": "noise.fbm", "params": { "height": 250, "scale": 1500 } },
-    "shape": { "type": "pattern.shape", "params": { "center": [{ "x": 0.35, "z": 0.4 }, { "x": 0.65, "z": 0.6 }] } }
+    "shape": { "type": "pattern.shape", "params": { "center": [{ "x": 0.5, "z": 0.5 }] } }
   }
 }
 ```
@@ -874,7 +876,7 @@ Outputs:
 ```json
 {
   "nodes": {
-    "island": { "type": "coast.island", "params": { "center": [{ "x": 0.35, "z": 0.4 }, { "x": 0.65, "z": 0.6 }] } },
+    "island": { "type": "coast.island", "params": { "center": [{ "x": 0.5, "z": 0.5 }] } },
     "out": { "type": "output.map", "inputs": { "height": "island" } }
   }
 }
@@ -1133,6 +1135,34 @@ Outputs:
     "out": { "type": "output.map", "inputs": { "height": "stratify" } },
     "relief": { "type": "noise.fbm", "params": { "height": 250, "scale": 1500 } },
     "stratify": { "type": "adjust.stratify", "inputs": { "in": "relief" } }
+  }
+}
+```
+
+### Height scale — `adjust.height_scale`
+
+Makes a relief taller or flatter around a height that stays where it is. Every height is moved away from Base, or towards it, by Scale: at 2 a summit 100 blocks over the base stands 200 over it, at 0.5 only 50, and what lies at the base does not move. Base is the sea level to begin with, so the coast stays in its place; Side keeps the sea floor, or the land, as it was. A Scale under 0 turns the relief upside down around the base.
+
+Inputs:
+
+- `in` (height) — The relief (or mask) to adjust.
+
+Outputs:
+
+- `out` (height) — The relief adjusted.
+
+| Setting | Kind | Default | Range | What it does |
+|---|---|---|---|---|
+| `scale` | number | 1.5 | -16 to 16 | How many times as far from the base each height lies: 1 leaves the relief as it is. Usually 0 to 4. |
+| `base` | number | 62 | -4096 to 4096 blocks | The height that stays where it is, in blocks (0 for a mask). Usually -64 to 320. |
+| `side` | choice | `both` | `both`, `above`, `below` | What is scaled: all of the relief, or only what lies over or under the base. `both`: The land over the base and the land under it. `above`: The land over the base only: the sea floor stays as it is. `below`: The land under the base only: the land over it stays as it is. |
+
+```json
+{
+  "nodes": {
+    "height_scale": { "type": "adjust.height_scale", "inputs": { "in": "relief" } },
+    "out": { "type": "output.map", "inputs": { "height": "height_scale" } },
+    "relief": { "type": "noise.fbm", "params": { "height": 250, "scale": 1500 } }
   }
 }
 ```
@@ -2663,6 +2693,7 @@ Outputs:
 | `rock` | gradient | `[{"at":0.0,"color":"#5c5850"},{"at":0.5,"color":"#74716a"},{"at":0.8,"color":"#8a8883"},{"at":1.0,"color":"#b4b7bb"}]` |  | The rock's colours over the height, when Palette is Custom. |
 | `sediment` | colour | `#8b8170` |  | The colour of deposits, when Palette is Custom. |
 | `gully` | colour | `#36332e` |  | The colour hollows and the water's paths darken toward, when Palette is Custom. |
+| `look` | choice | `output` | `output`, `realistic`, `minecraft` | How the colours are previewed: as the Map Output says, as satellite pictures show the ground, or as the blocks Apply lays. `output`: As the Map Output's Preview says. `realistic`: The colours as satellite pictures show the ground. `minecraft`: The colours of the blocks Apply lays: what the map will look like. |
 | `blocks` | choice | `colours` | `colours`, `alpine`, `olive`, `ochre`, `desert`, `badlands`, `highlands`, `tundra`, `volcanic`, `stone`, `tropical`, `ice`, `ultra_ice`, `martian`, `moon`, `canyon`, `iceland`, `autumn`, `savanna`, `rainforest`, `chalk`, `salt_flats`, `dolomites` | The blocks Apply lays when Palette is Custom: those nearest to its colours, or those of one of Massif's palettes. `colours`: The blocks whose colours are nearest to the palette's. `alpine`: The blocks Alpine lays. `olive`: The blocks Olive ridge lays. `ochre`: The blocks Ochre lays. `desert`: The blocks Desert lays. `badlands`: The blocks Badlands lays. `highlands`: The blocks Highlands lays. `tundra`: The blocks Tundra lays. `volcanic`: The blocks Volcanic lays. `stone`: The blocks Stone lays. `tropical`: The blocks Tropical lays. `ice`: The blocks Ice lays. `ultra_ice`: The blocks Ultra ice lays. `martian`: The blocks Martian lays. `moon`: The blocks Moon lays. `canyon`: The blocks Red rock canyon lays. `iceland`: The blocks Icelandic moss lays. `autumn`: The blocks Autumn forest lays. `savanna`: The blocks Savanna lays. `rainforest`: The blocks Mossy rainforest lays. `chalk`: The blocks Chalk cliffs lays. `salt_flats`: The blocks Salt flats lays. `dolomites`: The blocks Dolomites lays. |
 
 ```json
@@ -3016,6 +3047,85 @@ Outputs:
     "out": { "type": "output.map", "inputs": { "height": "relief", "mask.mask": "mask" } },
     "places": { "type": "points.scatter", "inputs": { "height": "relief" }, "params": { "spacing": 256 } },
     "relief": { "type": "noise.fbm", "params": { "height": 250, "scale": 1500 } }
+  }
+}
+```
+
+### Mesh from Height — `mesh.from_height`
+
+The relief as a mesh: a sheet of vertices over it, to sculpt by hand. Turns a height into a mesh a Mesh Sculpt can shape: grab a cliff's top and pull it out into an overhang, smooth a ridge. The sheet has a vertex every few blocks (at most 1024 a side), whatever the map's size; Mesh to Height brings the change back onto the full relief.
+
+It makes geometry over the whole terrain at once, reading reliefs and masks at the simulations' resolution.
+
+Inputs:
+
+- `height` (height) — The relief the sheet rests on.
+
+Outputs:
+
+- `mesh` (mesh) — The sheet, resting on the relief.
+
+```json
+{
+  "nodes": {
+    "from_height": { "type": "mesh.from_height", "inputs": { "height": "relief" } },
+    "out": { "type": "output.map", "inputs": { "height": "relief" } },
+    "relief": { "type": "noise.fbm", "params": { "height": 250, "scale": 1500 } }
+  }
+}
+```
+
+### Mesh Sculpt — `mesh.sculpt`
+
+A mesh shaped by hand in the Graph Viewport: grab, smooth, inflate. Select it and sculpt on the Graph Viewport: Grab pulls the surface under the pointer where you drag it (sideways off a cliff, an overhang), Smooth evens it out. Each stroke is kept in the node and played again over the mesh coming in, so changing the nodes before it keeps your strokes where you made them.
+
+It makes geometry over the whole terrain at once, reading reliefs and masks at the simulations' resolution.
+
+Inputs:
+
+- `mesh` (mesh) — The mesh to shape.
+
+Outputs:
+
+- `mesh` (mesh) — The mesh, shaped.
+
+| Setting | Kind | Default | Range | What it does |
+|---|---|---|---|---|
+| `strokes` | points | none | up to 20000; each `x`, `z`, `tool`, `radius`, `dx`, `dy`, `dz`, `strength` | The strokes made on the viewer, played in order. |
+
+```json
+{
+  "nodes": {
+    "out": { "type": "output.map", "inputs": { "height": "relief" } },
+    "relief": { "type": "noise.fbm", "params": { "height": 250, "scale": 1500 } },
+    "sculpt": { "type": "mesh.sculpt", "inputs": { "mesh": "sheet" }, "params": { "strokes": [{ "x": 0.35, "z": 0.4 }, { "x": 0.65, "z": 0.6 }] } },
+    "sheet": { "type": "mesh.from_height", "inputs": { "height": "relief" } }
+  }
+}
+```
+
+### Mesh to Height — `mesh.to_height`
+
+A mesh back as heights: the ground, and the rock it holds over the ground. The ground is the mesh's lowest surface; where the mesh folds over itself (an overhang, an arch) the rock above the void comes out as Level top and Level bottom, for the Map Output's levels. Give it Detail, the full relief the mesh came from, to keep every block of its detail: the mesh's change is added to it.
+
+Inputs:
+
+- `mesh` (mesh) — The mesh.
+- `detail` (height, optional) — The full relief the mesh came from: the mesh's change is added to it. Left empty: the mesh's own heights.
+
+Outputs:
+
+- `height` (height) — The ground: the mesh's lowest surface.
+- `top` (height) — The top of the rock the mesh holds over the ground (the ground where there is none).
+- `bottom` (height) — Its underside: the void lies between it and the ground.
+
+```json
+{
+  "nodes": {
+    "out": { "type": "output.map", "inputs": { "height": "to_height" } },
+    "relief": { "type": "noise.fbm", "params": { "height": 250, "scale": 1500 } },
+    "sheet": { "type": "mesh.from_height", "inputs": { "height": "relief" } },
+    "to_height": { "type": "mesh.to_height", "inputs": { "mesh": "sheet" } }
   }
 }
 ```
@@ -3794,6 +3904,7 @@ Inputs:
 | Setting | Kind | Default | Range | What it does |
 |---|---|---|---|---|
 | `active` | boolean | true |  | Whether the map takes this output, when the graph has several. |
+| `look` | choice | `realistic` | `realistic`, `minecraft` | How the colours are previewed: as satellite pictures show the ground, or as the blocks Apply lays. SatMaps follow it. `realistic`: The colours as satellite pictures show the ground. `minecraft`: The colours of the blocks Apply lays: what the map will look like. |
 | `albedo_palette` | choice | `natural` | `natural`, `rock`, `desert`, `snowy`, `every` | The blocks Albedo and the levels' colours turn into. `natural`: Soils, stone, sand, snow: the blocks of a natural landscape. `rock`: Stones only. `desert`: Sands, sandstones, terracottas. `snowy`: Snow, ice, pale stone. `every`: Every full block of the game. |
 | `paint_biomes` | boolean | false |  | Paints the ground to suit the biomes: sand in the deserts, snow in the tundra. |
 | `heights` | choice | `proportions` | `proportions`, `range` | How the graph's heights stand in the world. Its heights are shares of the terrain's height range, its lengths of its side, so that it keeps its look whatever the map's size. `proportions`: The terrain's heights shrunk about the sea level as much as its width when Apply lays it over a smaller map, so that its slopes stay as steep and what stood over the sea still does; never stretched taller than its own (a world stops at 320). `range`: The terrain's height range from Ground from to Ground to, whatever the map's size (graphs made before 1.5.2: 0 to 320, a unit a block). |

@@ -188,7 +188,7 @@ fn ores_follow_the_density() {
 #[test]
 fn preview_agrees_with_the_pass() {
     let world = sample();
-    let p = preview(&world.dims[0], &world.registry, &AutoRules::default(), 62, &Settings::default(), None, 64);
+    let p = preview(&world.dims[0], world.meta.seed as u64, &world.registry, &AutoRules::default(), 62, &Settings::default(), None, 64);
     assert!(p.columns > 3000);
     assert!(p.trees > 0.15 && p.trees < 0.5, "{p:?}");
     assert!(p.layers.iter().any(|l| l == "Oak and birch forest"), "{p:?}");
@@ -370,4 +370,162 @@ fn a_group_is_reused_across_families() {
     assert!(plain > 0, "{plain}");
     assert!(petals > 1000, "{petals}");
     assert_eq!(world.registry.object_layers.iter().filter(|l| l.name == "Cherry grove").count(), 1);
+}
+
+/// Ground plants at their most cover nearly every grass block of the
+/// forest's floor with a plant: the covers' own plants as dense as the
+/// slider asks past the game's amount, and back at 1.
+#[test]
+fn ground_plants_at_their_most_cover_the_grass() {
+    let grown = |density: f32| {
+        let mut world = sample();
+        let settings = Settings { plants: Family { on: true, density }, ..Settings::default() };
+        run(&mut world, &settings, None);
+        let reg = &world.registry;
+        let seed = world.meta.seed as u64;
+        let pos = TilePos::new(1, 0);
+        let tile = world.dims[0].ground().view(pos).unwrap();
+        let (mut painted, mut growing) = (0, 0);
+        for (x, z) in (0..128).flat_map(|z| (0..128).map(move |x| (x, z))) {
+            let c = tile.cover.get(local_index(x, z));
+            let Some(def) = reg.cover(c).filter(|d| d.name == "Grass") else { continue };
+            painted += 1;
+            let (x, z) = (pos.x * 128 + x, pos.z * 128 + z);
+            growing += def.growth(x, z, seed).is_some() as usize;
+        }
+        (painted, growing as f32 / painted.max(1) as f32)
+    };
+    let (painted, at_one) = grown(1.0);
+    let (_, at_most) = grown(2.0);
+    assert!(painted > 1000, "Grass painted: {painted}");
+    assert!((at_one - 0.5).abs() < 0.05, "the game's half at 1: {at_one}");
+    assert!(at_most > 0.95, "nearly all at 2: {at_most}");
+}
+
+/// Ground plants grow on moss as on grass: a forest half of grass, half of
+/// moss blocks, populated, has as many of them on either half.
+#[test]
+fn ground_plants_grow_on_moss_as_on_grass() {
+    let mut world = sample();
+    let reg = world.registry.clone();
+    let moss = reg.terrain_by_name("Moss").unwrap().0;
+    let pos = TilePos::new(1, 0);
+    {
+        let tile = world.dims[0].ground_mut().tile_mut(pos).unwrap();
+        for z in 0..128 {
+            for x in 64..128 {
+                tile.terrain.set(local_index(x, z), moss);
+            }
+        }
+    }
+    run(&mut world, &Settings::default(), None);
+    let reg = &world.registry;
+    let seed = world.meta.seed as u64;
+    let tile = world.dims[0].ground().view(pos).unwrap();
+    let mut grown = [0usize; 2];
+    for (x, z) in (0..128).flat_map(|z| (0..128).map(move |x| (x, z))) {
+        let c = tile.cover.get(local_index(x, z));
+        let Some(def) = reg.cover(c) else { continue };
+        if !def.underwater && def.growth(pos.x * 128 + x, pos.z * 128 + z, seed).is_some() {
+            grown[(x >= 64) as usize] += 1;
+        }
+    }
+    eprintln!("plants on grass {}, on moss {}", grown[0], grown[1]);
+    assert!(grown[0] > 500, "plants on the grass: {grown:?}");
+    assert!(grown[1] as f32 > grown[0] as f32 * 0.6, "as many on the moss: {grown:?}");
+}
+
+/// A terrain mostly of rock with moss and grass in it (a mossy rock) gets
+/// ground plants, which the export lays on its moss and grass alone.
+#[test]
+fn a_mossy_rock_gets_ground_plants() {
+    let count = |mossy: bool| {
+        let mut world = sample();
+        let (stone, moss) = (world.registry.terrain_by_name("Stone").unwrap().0, world.registry.intern_block("minecraft:moss_block", [89, 109, 45]));
+        if mossy {
+            let t = &mut world.registry.terrains[stone as usize];
+            t.strata[0].blocks = vec![(t.strata[0].blocks[0].0, 60), (moss, 40)];
+        }
+        let pos = TilePos::new(1, 0);
+        {
+            let tile = world.dims[0].ground_mut().tile_mut(pos).unwrap();
+            for i in 0..128 * 128 {
+                tile.terrain.set(i, stone);
+            }
+        }
+        run(&mut world, &Settings::default(), None);
+        let tile = world.dims[0].ground().view(pos).unwrap();
+        (0..128 * 128).filter(|&i| world.registry.cover(tile.cover.get(i)).is_some_and(|d| d.soil_only && !d.underwater)).count()
+    };
+    let (bare, mossy) = (count(false), count(true));
+    eprintln!("plants painted on stone {bare}, on mossy stone {mossy}");
+    assert!(mossy > 2000 && mossy > bare * 4 + 1000, "{bare} on stone, {mossy} on mossy stone");
+}
+
+/// What the game keeps in few places is laid where it stays: sugar cane
+/// with water beside the block it stands on, cacti on sand with their four
+/// sides free, mushrooms on podzol and mycelium; other plants take the
+/// place of those left out, and the ground is as thick with them.
+#[test]
+fn picky_plants_are_laid_where_the_game_keeps_them() {
+    let mut world = World::new(WorldMeta::default());
+    let reg = world.registry.clone();
+    let t = |name: &str| reg.terrain_by_name(name).unwrap().0;
+    let b = |id: &str| reg.biome_by_id(id).unwrap().0;
+    let podzol = reg.terrains.iter().position(|t| !t.strata.is_empty() && t.strata[0].blocks.iter().all(|b| reg.block(b.0).state.starts_with("minecraft:podzol"))).expect("a terrain of podzol") as u16;
+    let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320);
+    for tx in 0..3 {
+        // A forest of grass and one of podzol, with ponds whose water is
+        // level with the land or a block lower; a desert of steps.
+        let mut tile = Tile::ground(66.0, [t("Grass"), podzol, t("Sand")][tx as usize], NO_FLUID);
+        for i in 0..TILE_AREA {
+            let (x, z) = ((i % 128) as i32, (i / 128) as i32);
+            tile.biome.set(i, b(["minecraft:forest", "minecraft:forest", "minecraft:desert"][tx as usize]));
+            if tx < 2 && x % 16 < 5 && z % 16 < 5 {
+                tile.top.set(i, 62.0);
+                tile.fluid.set(i, if z < 64 { 66 } else { 65 });
+            } else if tx == 2 {
+                tile.top.set(i, 66.0 + (x / 6 % 3) as f32);
+            }
+        }
+        dim.ground_mut().insert(TilePos::new(tx, 0), tile);
+    }
+    world.dims = vec![dim];
+    let mut settings = Settings::default();
+    settings.plants.density = 1.5;
+    settings.trees.on = false;
+    run(&mut world, &settings, None);
+    let seed = world.meta.seed as u64;
+    let level = world.dims[0].ground();
+    let column = |x: i32, z: i32| level.view(TilePos::containing(x, z)).map(|t| (crate::compose::block_top(t.top.get(local_index(x, z))), t.fluid.get(local_index(x, z)), t.cover.get(local_index(x, z)), t.terrain.get(local_index(x, z))));
+    let grown = |x: i32, z: i32| {
+        let (top, _, cover, _) = column(x, z)?;
+        let def = world.registry.cover(cover)?;
+        def.growth_at(x, top, z, seed).map(|g| def.plants[g.plant].0.clone())
+    };
+    let (mut canes, mut cacti, mut mushrooms, mut bare) = (0, 0, [0; 3], [0; 3]);
+    for z in 0..128 {
+        for x in 0..384 {
+            let (top, water, cover, _) = column(x, z).unwrap();
+            let k = (x / 128) as usize;
+            bare[k] += (cover == 0 && water == NO_FLUID) as usize;
+            let beside: Vec<_> = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().filter_map(|(dx, dz)| Some(((x + dx, z + dz), column(x + dx, z + dz)?))).collect();
+            match grown(x, z).as_deref() {
+                Some("minecraft:sugar_cane") => {
+                    assert!(beside.iter().any(|(_, n)| n.1 != NO_FLUID && n.0 < top && n.1 as i32 >= top), "a cane far from water at {x}, {z}");
+                    canes += 1;
+                }
+                Some("minecraft:cactus") => {
+                    assert!(beside.iter().all(|(p, n)| n.0 <= top && grown(p.0, p.1).as_deref() != Some("minecraft:cactus")), "a cactus against something at {x}, {z}");
+                    cacti += 1;
+                }
+                Some("minecraft:brown_mushroom" | "minecraft:red_mushroom") => mushrooms[k] += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(canes > 20 && cacti > 20, "{canes} canes, {cacti} cacti");
+    assert!(mushrooms[0] == 0 && mushrooms[1] > 20 && mushrooms[2] == 0, "{mushrooms:?} mushrooms");
+    // (The grass one as thick as the podzol one, which has them all.)
+    assert!((bare[0] as i32 - bare[1] as i32).abs() < 200, "bare columns: {bare:?}");
 }

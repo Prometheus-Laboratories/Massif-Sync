@@ -374,6 +374,8 @@ pub struct CustomMaterial {
     /// How its blocks are laid out: WorldPainter's noise (each block on
     /// its own), blobs (patches) or layers (by height).
     pub mix: Mix,
+    /// WorldPainter's own blobs, when it mixes them so.
+    pub blobs: Option<massif_core::wp_blobs::WpBlobs>,
 }
 
 /// Maps WorldPainter terrain ordinals and biome numbers to Massif ids,
@@ -567,7 +569,12 @@ impl Mapper {
             let def = &mut self.registry.terrains[id as usize];
             def.name = name;
             def.color = own;
+            let of: Vec<BlockId> = blocks.iter().map(|b| b.0).collect();
             def.strata = vec![Stratum { blocks, depth: (3, 7), mix: m.mix }];
+            // Its blobs, as WorldPainter lays them (their seed is the
+            // dimension's, known once that is read).
+            let blobs = m.blobs.clone().map(|b| massif_core::wp_blobs::WpTerrain::new(id, b, of, &def.strata[0], true));
+            self.registry.wp_terrains.extend(blobs);
             // The colour the map gave it in WorldPainter, set as the user
             // sets one: kept when the blocks' real colours are read, and
             // Auto goes back to its blocks'.
@@ -756,8 +763,9 @@ mod tests {
                 rows: vec![("minecraft:gray_concrete_powder".into(), 750), ("minecraft:basalt[axis=y]".into(), 250)],
                 colour: Some([70, 70, 74]),
                 mix: Mix::Grain,
+                blobs: None,
             }),
-            Some(CustomMaterial { name: "Sandy stone".into(), rows: vec![("minecraft:sand".into(), 1), ("minecraft:stone".into(), 3)], colour: None, mix: Mix::Grain }),
+            Some(CustomMaterial { name: "Sandy stone".into(), rows: vec![("minecraft:sand".into(), 1), ("minecraft:stone".into(), 3)], colour: None, mix: Mix::Grain, blobs: None }),
         ];
         assert_eq!(m.finish_custom(&materials), 2);
         let def = m.registry.terrain(TerrainId(id));

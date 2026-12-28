@@ -43,7 +43,7 @@ top left.
 | Import ▸ Existing Minecraft map | **Import Minecraft World…**: see [Importing a Minecraft world](import-minecraft.md) | File menu, home screen |
 | Height (`⌥H`), Raise Mountain (`⌥M`), Raise Pyramid | **Raise / Lower**; the brush gives the shape | Tools ▸ Sculpt terrain; shapes in Brushes |
 | Smooth (`⌥S`), Flatten (`⌥A`) | **Smooth**, **Flatten** | Tools ▸ Sculpt terrain |
-| Path | **Road** | Tools ▸ Sculpt terrain |
+| Path | **Path** | Tools ▸ Sculpt terrain |
 | Pencil (`⌥P`), Spray Paint (`⌥R`) with a terrain | **Paint terrain** | Tools ▸ Paint; terrain in the Terrain panel, every block in Blocks |
 | Fill | Select the area, then paint it; or **Auto paint** for the whole map by rules | Tools ▸ Select, Edit menu |
 | Paint a biome; Automatic Biomes | **Paint biome**; **Auto biome** | Tools ▸ Paint; Biomes panel |
@@ -80,8 +80,29 @@ becomes a layer of the Layers panel, painted where it was:
   they are thick. One that takes the place of the top of the land lies on
   the ground lowered under it. A cover set **Smooth** in WorldPainter is
   exported as WorldPainter does: its thickness over the ground's precise
-  height, its blocks of layers ending in that height's eighths (other
-  blocks of its mix stay whole), so slopes are ramps rather than steps.
+  height, its blocks of layers and slabs ending in that height's eighths
+  (other blocks of its mix stay whole), in the water too, so slopes are
+  ramps rather than steps. A mix of **blobs** lays each of its blocks where
+  WorldPainter's export lays it, to the block, and grass under an opaque
+  layer becomes dirt as there. So does a **custom terrain** of blobs, and a
+  cover of blobs made the ground's own, until you change its blocks or its
+  mix in Massif.
+- **Ground covers of water** become the map's water, which the 2D map, Flood
+  and the water tools know. One that takes the place of the ground (a river)
+  is dug as deep as WorldPainter digs it, shallower towards its banks where
+  its edge says so. One that stands over the ground is the map's water where
+  it holds; where it would run off (a stream painted down a hillside) it
+  stays a ground cover of water blocks, laid as WorldPainter lays them. As in
+  WorldPainter's worlds, the game may let those run once a block beside them
+  changes.
+- **Smooth covers of plants** that sit on layers (Conquest Reforged's
+  grasses, alone or mixed with leaves, branches and bare ground, as an
+  undergrowth is) stand on the covers of layers laid with them, each plant
+  as high as the layers under it. WorldPainter lays its plants before its
+  layers, so that maps made for the mod have these covers two blocks thick,
+  the layers taking the lower one: Massif takes that block off their
+  thickness. See [How close the export is to
+  WorldPainter's](#how-close-the-export-is-to-worldpainters).
 - **Every layer of a block stays on it**, with its own intensity, as
   WorldPainter keeps them: a block with a forest at 50 %, bushes at 15 %
   and three ground covers keeps all of them. Covers lie over each other as
@@ -133,6 +154,46 @@ becomes a layer of the Layers panel, painted where it was:
 - **Plant layers, Frost, Lava, Void, Annotations, pockets, combined
   layers, caves, tunnels and River** come as described in
   [Layers](layers.md).
+
+### How close the export is to WorldPainter's
+
+Massif's export of an imported map is checked block by block against the
+export WorldPainter itself makes of it, on pieces of a real map made for
+Conquest Reforged and on a small one at every test. For the layers of the
+ground and the plants on them to come out block for block where
+WorldPainter puts them, untick **Make covers of layers the ground's own**
+as you import: ticked, the same layers and plants stand a block lower, in
+the land itself. What still differs, and why:
+
+- a mix of **noise** is drawn anew at every WorldPainter export, so that
+  two of its own exports differ too: the same blocks in the same shares,
+  as finely mixed, not at the same places.
+  Massif's own exports are the same each time;
+- where a cover of plants two blocks thick has **no layers under it**,
+  WorldPainter piles two plants, the upper one in the air: Massif stands
+  one, on the ground;
+- a cover or a custom terrain of **blobs painted in several dimensions** has
+  the surface's blobs in the others too, where WorldPainter gives each
+  dimension its own;
+- a **custom terrain** is three to seven blocks deep, where WorldPainter's is
+  about four: the rock starts a little lower;
+- the **grass blocks buried** in such a terrain become dirt in WorldPainter;
+  Massif lays them as the terrain says;
+- WorldPainter writes on a few blocks of mods a **property of its own**
+  (`data_value`, on Conquest's mud), which Massif leaves out;
+- the **edges of ground covers** that grow thinner towards them are followed
+  for water laid into the ground, to the block for a linear edge five blocks
+  wide on a river two to four blocks deep, within about a block for the
+  other shapes and sizes. Covers of other blocks are as thick up to their
+  edge;
+- a **river dug on a slope** has its banks or its level put right where its
+  water would run out;
+- **trees and objects** are about as many as in WorldPainter, not the same
+  ones at the same places. As there, a custom object layer stands none where
+  one of its solid blocks would take the place of a layer or a plant of a
+  smooth cover: trees raised by a block stand on layers one block high, not
+  where the layers are higher or a plant grows on them. Such a map imported
+  before 1.6 keeps its trees until it is imported again.
 
 Your **overlay images** (View ▸ Overlays) become reference images, at the
 same place, scale and opacity. Their files are looked for where WorldPainter

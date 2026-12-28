@@ -14,7 +14,7 @@
 use crate::coords::TilePos;
 use crate::fingerprint::{self, Print};
 use crate::level::{Blob, Level, LevelId};
-use crate::patch::Patch;
+use crate::patch::{LevelChange, Patch};
 use crate::tile::Tile;
 use crate::world::{Dimension, World, WorldMeta};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -100,7 +100,7 @@ impl SettingChange {
 
 /// The settings a contribution may change; the map's name, identifier and
 /// version are the owner's.
-const SETTINGS: [&str; 10] = ["seed", "spawn", "sea_level", "lava", "graph", "ores", "gradients", "fill", "palette", "smooth"];
+const SETTINGS: [&str; 11] = ["seed", "spawn", "sea_level", "lava", "graph", "ores", "gradients", "path_styles", "fill", "palette", "smooth"];
 
 /// A contribution classified against the map.
 #[derive(Debug, Clone, Default)]
@@ -145,13 +145,48 @@ fn status(base: Option<Print>, mine: Option<&Blob>, theirs: Option<&Blob>) -> St
     }
 }
 
+/// The levels of `dim` (the map's dimension `d`) that the contribution's
+/// `changes` are to, one each. A level of the version the contribution
+/// starts from is known by its number. One the contributor added since has
+/// the next number free in their copy, which the owner may have given to
+/// another since: it is known by its name, among those added to the map too.
+fn levels_of(map: &World, dim: &Dimension, patch: &Patch, d: usize, changes: &[LevelChange]) -> Vec<Option<usize>> {
+    let base = map.points.iter().find(|p| p.id == patch.manifest.base.id);
+    let in_base = |id: LevelId| base.map(|b| b.world.dims.get(d).is_some_and(|b| b.kind == dim.kind && b.level_index(id).is_some()));
+    let mut taken = HashSet::new();
+    changes
+        .iter()
+        .map(|c| {
+            let same = dim.levels.iter().position(|l| l.id == c.id && l.kind == c.kind);
+            // (With the version gone from the map, one with nothing of it
+            // under another name.)
+            let added = match in_base(c.id) {
+                Some(known) => !known,
+                None => c.kind.has_bottom() && c.tiles.iter().all(|t| t.base.is_none()) && same.is_none_or(|i| dim.levels[i].name != c.name),
+            };
+            let found = if added {
+                let named = |i: &usize| {
+                    let l = &dim.levels[*i];
+                    l.name == c.name && l.kind == c.kind && in_base(l.id) != Some(true) && !taken.contains(i)
+                };
+                same.filter(named).or_else(|| (0..dim.levels.len()).find(named))
+            } else {
+                same
+            };
+            taken.extend(found);
+            found
+        })
+        .collect()
+}
+
 /// Classify `patch` against `map` (cold, see [`World::snapshot`]).
 pub fn classify(map: &World, patch: &Patch) -> Review {
     let mut items = Vec::new();
     for (d, change) in patch.dims.iter().enumerate() {
         let dim = map.dims.get(d).filter(|m| m.kind == change.kind);
-        for level in &change.levels {
-            let mine_level = dim.and_then(|m| m.levels.iter().find(|l| l.id == level.id && l.kind == level.kind));
+        let indices = dim.map(|m| levels_of(map, m, patch, d, &change.levels)).unwrap_or_else(|| vec![None; change.levels.len()]);
+        for (level, index) in change.levels.iter().zip(indices) {
+            let mine_level = dim.zip(index).map(|(m, i)| &m.levels[i]);
             let mine: HashMap<TilePos, Blob> = mine_level.and_then(Level::blobs).unwrap_or_default().into_iter().collect();
             for t in &level.tiles {
                 items.push(Item {
@@ -278,22 +313,18 @@ pub fn apply(map: &World, patch: &Patch, decision: &Decision) -> (WorldMeta, cra
             dims.push(Dimension::new(change.kind, change.min_y, change.max_y));
         }
         let dim = &mut dims[d];
-        for level in &change.levels {
+        let indices = levels_of(map, dim, patch, d, &change.levels);
+        for (level, index) in change.levels.iter().zip(indices) {
             if !level.tiles.iter().any(|t| wanted(t.pos)) {
                 continue;
             }
-            let index = match dim.levels.iter().position(|l| l.id == level.id) {
-                Some(i) if dim.levels[i].kind == level.kind => i,
-                Some(_) => continue,
-                None => {
-                    let mut levels = std::mem::take(&mut dim.levels);
-                    levels.push(Level::new(level.id, level.name.clone(), level.kind));
-                    let (voxels, selection) = (std::mem::take(&mut dim.voxels), dim.selection.take());
-                    *dim = Dimension::from_levels(dim.kind, dim.min_y, dim.max_y, levels);
-                    dim.voxels = voxels;
-                    dim.selection = selection;
-                    dim.levels.len() - 1
-                }
+            let index = match index {
+                Some(i) => i,
+                // The ground is always there: never a second one.
+                None if !level.kind.has_bottom() => continue,
+                // Its number is another level's: it takes a new one.
+                None if dim.level_index(level.id).is_some() => dim.add_level(level.name.clone(), level.kind),
+                None => dim.push_level(Level::new(level.id, level.name.clone(), level.kind)),
             };
             let target = &mut dim.levels[index];
             for t in level.tiles.iter().filter(|t| wanted(t.pos)) {
@@ -450,5 +481,87 @@ mod tests {
         assert_eq!(top(&ground, 5, 6), Some(Some(75.0)));
         assert_eq!(top(&ground, 12, 0), None);
         assert_eq!(top(&ground, 7, 7), Some(Some(64.0)));
+    }
+
+    /// The owner and the contributor each added a level since the version
+    /// they share, both of the same number: the contributor's comes beside
+    /// the owner's, which stays as it was, and a second contribution to it
+    /// goes there.
+    #[test]
+    fn two_levels_added_with_one_number_stay_two() {
+        use crate::level::LevelKind;
+        for version_kept in [true, false] {
+            let mut owner = flat(2);
+            let base = SavePoint::new(&mut owner, "base", 1);
+            if version_kept {
+                owner.points.push(base.clone());
+            }
+            let mut theirs = owner.snapshot();
+            let bridges = theirs.dims[0].add_level("Bridges", LevelKind::Solid);
+            theirs.dims[0].levels[bridges].insert(TilePos::new(1, 1), Tile::ground(90.0, 1, -1));
+            let patch = Patch::since(&base, &theirs.snapshot(), Kind::Contribution, "Jack", "", 2).unwrap();
+            let island = owner.dims[0].add_level("Island", LevelKind::Solid);
+            owner.dims[0].levels[island].insert(TilePos::new(1, 1), Tile::ground(200.0, 1, -1));
+            assert_eq!(owner.dims[0].levels[1].id, theirs.dims[0].levels[1].id);
+
+            let map = owner.snapshot();
+            let review = classify(&map, &patch);
+            assert_eq!(review.items.iter().map(|i| i.status).collect::<Vec<_>>(), [Status::New]);
+            let decision = Decision { take: [(0, TilePos::new(1, 1))].into(), ..Default::default() };
+            let (_, _, dims) = apply(&map, &patch, &decision);
+            let names: Vec<&str> = dims[0].levels.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(names, ["Ground", "Island", "Bridges"]);
+            let top = |i: usize| dims[0].levels[i].view(TilePos::new(1, 1)).unwrap().top.get(0);
+            assert_eq!((top(1), top(2)), (200.0, 90.0));
+            assert_ne!(dims[0].levels[1].id, dims[0].levels[2].id);
+
+            // Taken, it is the map's.
+            owner.dims = dims;
+            let review = classify(&owner.snapshot(), &patch);
+            assert_eq!(review.items.iter().map(|i| i.status).collect::<Vec<_>>(), [Status::Same]);
+        }
+    }
+
+    /// A level the contributor added comes with its tiles alone: what the
+    /// owner's dimension holds beside its levels stays as it was.
+    #[test]
+    fn a_level_added_leaves_the_rest_of_the_dimension() {
+        use crate::settlements::{Building, BuildingSource, Item, structure_of};
+        use crate::level::{LevelId, LevelKind};
+        use std::sync::Arc;
+        let mut owner = flat(2);
+        let base = SavePoint::new(&mut owner, "base", 1);
+        let mut theirs = owner.snapshot();
+        let bridges = theirs.dims[0].add_level("Bridges", LevelKind::Solid);
+        theirs.dims[0].levels[bridges].insert(TilePos::new(1, 1), Tile::ground(90.0, 1, -1));
+        let patch = Patch::since(&base, &theirs.snapshot(), Kind::Contribution, "Jack", "", 2).unwrap();
+        // The owner's map: a structure, a building, caves, a graph's area,
+        // a forest and a selection.
+        let dim = &mut owner.dims[0];
+        dim.structures.push(Arc::new(structure_of(1, "Tower", Item::Building(1), &[([3, 70, 3], "minecraft:stone")])));
+        let mut town = crate::settlements::Settlements::default();
+        town.buildings.push(Building::new(1, [3, 70, 3], BuildingSource::Structure { asset: "tower".into() }));
+        dim.settlements = Arc::new(town);
+        dim.caves = crate::caves::CaveLayers::new(vec![crate::caves::CaveDef::vanilla("Deep", 1, -64, 320, 62)]);
+        dim.areas.push(Arc::new(crate::areas::GraphArea::new(1, "Hills", crate::areas::AreaShape::Rect(crate::coords::BlockRect::new(0, 0, 64, 64)))));
+        dim.forest = Arc::new(crate::forest::Forest::new([crate::forest::Tree { x: 5, z: 5, object: 0, layer: 0, turn: 0, mirror: false }]));
+        dim.selection = Some(Arc::new(crate::selection::Selection::shape(&crate::selection::Shape::Rect(crate::coords::BlockRect::new(0, 0, 64, 64)))));
+        let map = owner.snapshot();
+        let decision = Decision { take: [(0, TilePos::new(1, 1))].into(), ..Default::default() };
+        let (_, _, dims) = apply(&map, &patch, &decision);
+        assert_eq!(dims[0].levels.len(), 2);
+        assert_eq!(dims[0].levels[1].name, "Bridges");
+        assert!(dims[0].levels[1].view(TilePos::new(1, 1)).is_some());
+        // Every field but the levels, those a later version adds included.
+        let rest = |d: &Dimension| {
+            let mut d = d.clone();
+            d.replace_levels(vec![Level::new(LevelId(1), "Ground", LevelKind::Ground)]);
+            format!("{d:?}")
+        };
+        assert_eq!(rest(&dims[0]), rest(&map.dims[0]));
+        // The number of the level taken is never given again.
+        let mut dim = dims[0].clone();
+        let next = dim.add_level("Next", LevelKind::Solid);
+        assert_ne!(dim.levels[next].id, dim.levels[1].id);
     }
 }

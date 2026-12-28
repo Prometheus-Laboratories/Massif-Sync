@@ -47,6 +47,9 @@ pub struct BlockLibrary {
     /// The groups of blocks the Terrain panel offers, for the catalogue and
     /// the choice of every block they were made for.
     ground: Option<(usize, bool, GroundGroups)>,
+    /// The resource pack the blocks' textures are read from over the
+    /// game's and the mods' (Settings ▸ Graphics ▸ Texture pack).
+    pub texture_pack: Option<PathBuf>,
 }
 
 /// Blocks by source and category, as indices into the catalogue's blocks.
@@ -80,6 +83,14 @@ impl BlockLibrary {
         self.pending.is_some()
     }
 
+    /// As if the blocks were being read, until the sender goes.
+    #[cfg(test)]
+    pub fn hold_loading(&mut self) -> std::sync::mpsc::Sender<Loaded> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending = Some(rx);
+        tx
+    }
+
     /// The namespaces of the mods whose blocks are read.
     pub fn namespaces(&self) -> Vec<String> {
         self.catalogue.as_deref().map(|c| read_namespaces(c).into_iter().map(str::to_owned).collect()).unwrap_or_default()
@@ -109,6 +120,8 @@ impl BlockLibrary {
     pub fn load(&mut self, ctx: &egui::Context, jar: Option<PathBuf>, mods: Vec<PathBuf>) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        // The texture pack read last, over every mod and pack.
+        let pack = self.texture_pack.clone().filter(|p| p.exists());
         std::thread::spawn(move || {
             // The instances installed here, and the game beside each of
             // them and beside the mods chosen: a launcher kept elsewhere
@@ -140,7 +153,14 @@ impl BlockLibrary {
             let result = match chosen {
                 // Its textures decoded in the threads kept for loads, not in
                 // the pool the interface draws with (see `in_loading_pool`).
-                Some(j) => crate::jobs::in_loading_pool(|| massif_assets::load_with_mods(&j.path, &j.version, &mods)).map_err(|e| format!("{}: {e}", j.path.display())),
+                Some(j) => crate::jobs::in_loading_pool(|| {
+                    let mut read = mods.clone();
+                    if let Some(p) = &pack {
+                        read.retain(|m| m != p);
+                        read.push(p.clone());
+                    }
+                    massif_assets::load_with_mods(&j.path, &j.version, &read)
+                }).map_err(|e| format!("{}: {e}", j.path.display())),
                 None => Err(tr!("No Minecraft installation was found. Choose the game's jar (versions/<version>/<version>.jar).").to_owned()),
             };
             // The instances installed here with block mods not read yet,

@@ -20,6 +20,7 @@ pub mod place;
 pub mod region;
 pub mod props;
 pub mod script;
+pub mod sculpt;
 pub mod shape;
 pub mod shade;
 pub mod sockets;
@@ -29,4 +30,12 @@ pub mod viewer_prefs;
 pub use panel::TerrainPanel;
 
 #[cfg(test)]
+mod map_node_live_tests;
+#[cfg(test)]
+mod map_node_tests;
+#[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod passage_tests;
+#[cfg(test)]
+mod steepness_tests;

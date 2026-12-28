@@ -127,6 +127,13 @@ pub fn surface_covers(reg: &Registry, known: &Known) -> Vec<SurfaceCover> {
     out
 }
 
+/// Whether `state` is a block of layers, or a slab, of ground (not of
+/// leaves or branches, which lie among plants).
+pub fn is_ground_layer(state: &str) -> bool {
+    let name = state.split('[').next().unwrap_or(state);
+    name == "minecraft:snow" || crate::block_families::shape_of(name).is_some_and(|(shape, stem)| matches!(shape, Shape::Layers | Shape::Slab) && lies_as_ground(stem))
+}
+
 /// What [`to_ground`] made.
 #[derive(Debug)]
 pub struct Grounded {
@@ -166,7 +173,7 @@ pub fn to_ground(dimension: &Dimension, meta: &WorldMeta, registry: &Registry, c
         let under = if stacked { tile.stacked.covers_under(i) } else { Vec::new() };
         for c in under.into_iter().chain(std::iter::once(plane)) {
             if let Some(cover) = by_cover.get(&c) {
-                let layers = reg.cover(cover.cover).and_then(|d| d.growth(x, z, seed)).is_some_and(|g| matches!(cover.plants.get(g.plant), Some(Some(_))));
+                let layers = reg.cover(cover.cover).and_then(|d| d.growth_at(x, crate::compose::block_top(tile.top.get(i)), z, seed)).is_some_and(|g| matches!(cover.plants.get(g.plant), Some(Some(_))));
                 out.push((cover.cover, layers));
             }
         }
@@ -219,6 +226,8 @@ pub fn to_ground(dimension: &Dimension, meta: &WorldMeta, registry: &Registry, c
         let Some(def) = reg.cover(cover.cover) else { continue };
         let color = def.color;
         let weights: Vec<u32> = def.plants.iter().map(|p| p.1 as u32).collect();
+        // A cover mixed in WorldPainter's blobs keeps them, a block lower.
+        let blobs = def.blobs.clone().filter(|b| b.counts.len() == cover.plants.len());
         // The cover's full blocks, weighed as its plants.
         let mut mix: Vec<(String, u32)> = Vec::new();
         for ((full, _), w) in cover.plants.iter().zip(&weights).filter_map(|(p, w)| p.as_ref().map(|p| (p, *w))) {
@@ -228,12 +237,21 @@ pub fn to_ground(dimension: &Dimension, meta: &WorldMeta, registry: &Registry, c
             }
         }
         let below = reg.terrain(TerrainId(most)).clone();
-        let blocks = mix.iter().map(|(b, w)| (reg.intern_block(b, color), (*w).min(u16::MAX as u32) as u16)).collect();
-        let mut strata = vec![Stratum { blocks, depth: (1, 1), mix: Default::default() }];
+        let blocks: Vec<_> = mix.iter().map(|(b, w)| (reg.intern_block(b, color), (*w).min(u16::MAX as u32) as u16)).collect();
+        let mut strata = vec![Stratum { blocks, depth: (1, 1), mix: blobs.as_ref().map_or(Default::default(), |b| b.mix()) }];
         strata.extend(below.strata.iter().skip(1).cloned());
         let name = unique_name(&reg, &cover.name);
         reg.terrains.push(TerrainDef { name, group: below.group.clone(), color, strata, submerged_top: None, biome_hint: below.biome_hint });
-        made.insert(cover.cover, (reg.terrains.len() - 1) as u16);
+        let number = (reg.terrains.len() - 1) as u16;
+        if let Some(mut blobs) = blobs {
+            blobs.lowered += 1;
+            // (Where the mix has something else than layers, the cover
+            // stays: that block is never asked for.)
+            let of: Vec<_> = cover.plants.iter().map(|p| p.as_ref().and_then(|(full, _)| mix.iter().position(|(b, _)| b == full)).unwrap_or(0)).map(|k| reg.terrains[number as usize].strata[0].blocks[k].0).collect();
+            let blobs = crate::wp_blobs::WpTerrain::new(number, blobs, of, &reg.terrains[number as usize].strata[0], false);
+            reg.wp_terrains.push(blobs);
+        }
+        made.insert(cover.cover, number);
     }
     // Each cover's terrain over each terrain, worked out once.
     let terrain_of: HashMap<(u16, u16), u16> = under.keys().map(|&(c, base)| ((c, base), if tops_with(&reg, by_cover[&c], base) { base } else { made[&c] })).collect();
@@ -312,6 +330,13 @@ pub fn to_ground(dimension: &Dimension, meta: &WorldMeta, registry: &Registry, c
         }
     }
     meta.smooth.on = true;
+    // The plants that stood on them stand a block lower than WorldPainter's:
+    // their blobs keep the plants they had.
+    for def in reg.covers.iter_mut().filter(|d| d.perches()) {
+        if let Some(blobs) = &mut def.blobs {
+            blobs.lowered = 1;
+        }
+    }
     // A cover all of layers is gone; one with other plants stays where
     // those grow.
     for c in chosen.iter().filter(|c| c.all_layers()) {

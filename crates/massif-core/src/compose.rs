@@ -866,6 +866,11 @@ impl<'a> Materializer<'a> {
         self.layered.get(span.terrain.index()).copied().unwrap_or(false) && ((span.top - (span.y1 - 1) as f32) * 8.0).round() <= 8.0
     }
 
+    /// Whether Smooth terrain lays the top of `span` in layers.
+    pub fn lays_layers(&self, span: &Span) -> bool {
+        self.layered.get(span.terrain.index()).copied().unwrap_or(false)
+    }
+
     /// Natural rock at a position: bedrock floor, deepslate below zero with a
     /// dithered transition up to Y = 8, stone above.
     #[inline]
@@ -929,8 +934,9 @@ impl<'a> Materializer<'a> {
 
     /// Whether the floor of the world takes the place of `span`'s terrain at
     /// `y`: its bottom layer always, the ragged bedrock over it only deeper
-    /// than the six blocks an import keeps as the column's terrain, or it
-    /// came up through the ground of a flat world.
+    /// than the six blocks an import keeps as the column's terrain. In them,
+    /// it came up through the ground of a flat world.
+    #[inline]
     pub fn floor_shows(&self, span: &Span, x: i32, y: i32, z: i32) -> bool {
         y - self.min_y < 5 && span.y0 == self.min_y && (y <= self.min_y || span.y1 - y > 6) && self.substrate(x, y, z) == self.reg.well_known.bedrock
     }
@@ -949,6 +955,7 @@ impl<'a> Materializer<'a> {
         let column = hash3_column(x, z, self.seed);
         let last = def.strata.iter().enumerate().next_back();
         let mut strata = def.strata.iter().enumerate();
+        let blobs = def.strata.first().and_then(|s| self.reg.wp_blobs(span.terrain, s));
         // The stratum the depth is in, and the depth where it ends.
         let mut current = None;
         let mut end = 0u32;
@@ -984,6 +991,8 @@ impl<'a> Materializer<'a> {
                         s.blocks[0].0
                     } else if s.mix.is_grain() {
                         pick(&s.blocks, hash3_at(column, y))
+                    } else if let Some(blobs) = blobs.filter(|_| i == 0) {
+                        blobs.at(x, y, z, (depth == 0).then_some(span.top))
                     } else {
                         stratum_block(s, x, y, z, self.seed)
                     }
@@ -1015,7 +1024,10 @@ impl<'a> Materializer<'a> {
                 if self.floor_shows(span, x, y, z) {
                     return self.reg.well_known.bedrock;
                 }
-                return stratum_block(s, x, y, z, self.seed);
+                return match self.reg.wp_blobs(span.terrain, s).filter(|_| i == 0) {
+                    Some(blobs) => blobs.at(x, y, z, (depth == 0).then_some(span.top)),
+                    None => stratum_block(s, x, y, z, self.seed),
+                };
             }
         }
         self.substrate(x, y, z)

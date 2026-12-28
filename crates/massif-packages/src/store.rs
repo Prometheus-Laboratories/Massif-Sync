@@ -257,10 +257,11 @@ impl Store {
         let result = self.unpack_and_check(id, v, bytes, &partial).and_then(|files| {
             let dest = self.root.join(id.as_str()).join(&v.version);
             if dest.exists() {
-                std::fs::remove_dir_all(&dest).map_err(|e| io(e, &dest))?;
+                massif_core::atomic::remove_dir_all(&dest).map_err(|e| io(e, &dest))?;
             }
             std::fs::create_dir_all(dest.parent().expect("a version's folder has a parent")).map_err(|e| io(e, &dest))?;
-            std::fs::rename(&partial, &dest).map_err(|e| io(e, &dest))?;
+            // An antivirus reads the files just written: waited for.
+            massif_core::atomic::replace(&partial, &dest).map_err(|e| io(e, &dest))?;
             let manifest = Manifest::parse(&std::fs::read(dest.join(package::MANIFEST)).map_err(|e| io(e, &dest))?)?;
             let record = Record { version: v.version.clone(), origin: Origin::Index { url: v.url.clone(), sha256: sha.clone() }, permissions: manifest.permissions().to_vec(), installed: crate::now_secs(), files };
             let old = self.entries.insert(id.clone(), Entry { manifest, dir: dest, record });
@@ -306,6 +307,11 @@ impl Store {
         let m = rep.manifest.expect("a package that passes has a manifest");
         if m.id != *id || m.version != v.version {
             return Err(format!("{name}: the package inside is {} {}", m.id, m.version));
+        }
+        // What it may do is what the index says, which was shown before it
+        // was downloaded.
+        if let Some(p) = m.permissions().iter().find(|p| !v.permissions.contains(p)) {
+            return Err(format!("{name}: it asks for more than the Workshop says ({})", p.describe()));
         }
         Ok(files)
     }
@@ -475,6 +481,38 @@ mod tests {
         store.remove(&base, None).unwrap();
         assert!(!root.join("ann.winter").exists());
         assert_eq!(Store::open(root.clone()).unwrap().entries().count(), 0);
+        let _ = std::fs::remove_dir_all(site);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An extension whose package asks for a permission the index does not
+    /// name, so never shown, is not installed; named there, it is.
+    #[test]
+    fn permissions_the_index_does_not_name_are_refused() {
+        let site = temp("perm-site");
+        let root = temp("perm-root");
+        let mut z = massif_core::zip::Writer::default();
+        let m = manifest("ann.hook", "1.0.0", "").replace("graph-template", "extension").replace(r#""dependencies""#, r#""entry":"main.lua","permissions":["export.hooks"],"dependencies""#);
+        z.add("massif-package.json", m.as_bytes());
+        z.add("README.md", b"# Test");
+        z.add("main.lua", b"massif.on_export_chunk(function(chunk) end)");
+        let bytes = z.finish();
+        let mut v = publish(&site, "ann.hook", "1.0.0", "");
+        std::fs::write(site.join(&v.url), &bytes).unwrap();
+        v.sha256 = crate::sha256_hex(&bytes);
+        v.size = bytes.len() as u64;
+        let id = Id::parse("ann.hook").unwrap();
+        let mut store = Store::open(root.clone()).unwrap();
+        let (idx, loc) = index(&site, vec![("ann.hook", vec![v.clone()])]);
+        let plan = store.plan(&idx, &id, None, &running()).unwrap();
+        let e = store.install(&plan, &loc, &mut |_| {}).unwrap_err();
+        assert!(e.contains("asks for more"), "{e}");
+        assert!(store.get(&id).is_none());
+        v.permissions = vec![Permission::ExportHooks];
+        let (idx, loc) = index(&site, vec![("ann.hook", vec![v])]);
+        let plan = store.plan(&idx, &id, None, &running()).unwrap();
+        store.install(&plan, &loc, &mut |_| {}).unwrap();
+        assert_eq!(store.get(&id).unwrap().record.permissions, [Permission::ExportHooks]);
         let _ = std::fs::remove_dir_all(site);
         let _ = std::fs::remove_dir_all(root);
     }

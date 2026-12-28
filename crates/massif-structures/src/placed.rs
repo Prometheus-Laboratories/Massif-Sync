@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 /// What was placed, where, and how.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "what", rename_all = "snake_case")]
+// A village's parameters are much larger than the others' fields; a
+// recipe is made once per placement, so it is not boxed.
+#[allow(clippy::large_enum_variant)]
 pub enum Recipe {
     /// A village of a theme (`pack` empty for the game's own) over a
     /// rectangle round `centre`.
@@ -76,6 +79,16 @@ impl Recipe {
         match &mut r {
             Recipe::Village { centre, .. } => *centre = [centre[0] + dx, centre[1] + dz],
             Recipe::Game { at, .. } | Recipe::Schematic { at, .. } => *at = [at[0] + dx, at[1], at[2] + dz],
+        }
+        r
+    }
+
+    /// A game structure or schematic turned `turns` quarters further
+    /// (`now`: the turn it was laid at); a village stays as it is.
+    pub fn turned(&self, now: u8, turns: u8) -> Recipe {
+        let mut r = self.clone();
+        if let Recipe::Game { turn, .. } | Recipe::Schematic { turn, .. } = &mut r {
+            *turn = Some((now + turns) % 4);
         }
         r
     }

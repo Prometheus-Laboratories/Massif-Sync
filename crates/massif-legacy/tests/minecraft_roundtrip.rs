@@ -129,7 +129,7 @@ fn round_trip_keeps_everything_on_1_21() {
 
 #[test]
 fn round_trip_of_every_era() {
-    for target in ["26.3", "1.18.2", "1.16.5", "1.14.4"] {
+    for target in ["26.4", "26.3", "1.18.2", "1.16.5", "1.14.4"] {
         assert_eq!(round_trip(target, Above::Keep).2, 0, "{target}: what stands on the ground the same");
     }
     // Before 1.13 the export writes blocks by number without their states:
@@ -164,7 +164,7 @@ fn the_underground_comes_back_whole() {
     export(&w.snapshot(), &a, &ExportOptions { target: Target::release("1.21.11").unwrap(), ..ExportOptions::default() }, &Progress::default()).unwrap();
     let world = scan(std::slice::from_ref(&a)).unwrap();
     let mut opts = Options::new(&world, DimensionKind::Overworld);
-    opts.caves = true;
+    (opts.caves, opts.whole) = (true, true);
     let (imported, _) = massif_legacy::minecraft::import(&world, &opts, None).unwrap();
     std::fs::remove_dir_all(&a).ok();
     let dim = &imported.dims[0];

@@ -291,18 +291,25 @@ pub fn input_labels(p: &TerrainPanel, id: &str) -> Vec<String> {
 }
 
 /// The inputs of a node whose inputs grow (a Combine, Mix colours): every
-/// letter from A up to the last one connected, each after A with its mask,
-/// then an empty one, the next letter, for the next wire. A letter left
-/// unconnected between them keeps its row, so that A is always first and
-/// every row after it has its mask.
+/// letter from A, the base, up to the last one connected, each after A with
+/// its mask, then an empty one, the next letter, for the next wire; B and
+/// its mask from the start, so that a new node says what it takes. A letter
+/// left unconnected between them keeps its row, so that A is always first
+/// and every row after it has its mask.
 fn growing_rows(spec: &'static NodeSpec, node: &massif_terrain::model::Node) -> Vec<Row> {
     let (Some(open), true) = (spec.open_inputs, spec.grows()) else { return Vec::new() };
-    let last = node.inputs.keys().filter(|k| k.starts_with(open.name) && spec.open_input(k).is_some()).filter_map(|k| k[open.name.len()..].parse::<u64>().ok()).max().unwrap_or(0);
+    // A mask wired alone keeps its row, and its input's, in sight.
+    let numbered = |prefix: &str| node.inputs.keys().filter_map(|k| k.strip_prefix(prefix)?.parse::<u64>().ok()).max().unwrap_or(0);
+    let last = numbered(open.name).max(spec.open_masks.map_or(0, |m| numbered(m.name)));
     let mut out = Vec::new();
-    for n in 1..=last + 1 {
+    for n in 1..=(last + 1).max(if spec.open_masks.is_some() { 2 } else { 1 }) {
         let tail = n.to_string();
-        out.push(Row::Input { name: format!("{}{tail}", open.name), label: registry::open_label(spec, super::text::name(open.label), &tail), kind: open.kind, form: sockets::shape(open.kind), default: String::new() });
-        if let (Some(mask), true) = (spec.open_masks, n > 1 && n <= last) {
+        let mut label = registry::open_label(spec, super::text::name(open.label), &tail);
+        if n == 1 && spec.open_masks.is_some() && spec.open_letters {
+            label = format!("{label} · {}", t!("Base"));
+        }
+        out.push(Row::Input { name: format!("{}{tail}", open.name), label, kind: open.kind, form: sockets::shape(open.kind), default: String::new() });
+        if let (Some(mask), true) = (spec.open_masks, n == 2 || (n > 1 && n <= last)) {
             let label = if spec.open_letters { format!("{} {}", super::text::name(mask.label), registry::open_label(spec, "", &tail)) } else { format!("{} {tail}", super::text::name(mask.label)) };
             out.push(Row::Input { name: format!("{}{tail}", mask.name), label, kind: mask.kind, form: sockets::shape(mask.kind), default: "none".to_owned() });
         }
@@ -439,6 +446,135 @@ fn wire_points(a: Pos2, b: Pos2, via: &[Pos2], zoom: f32) -> Vec<[Pos2; 4]> {
         .collect()
 }
 
+/// Room a wire keeps from the nodes it passes.
+const CLEAR: f32 = 5.0;
+
+/// The reroute points of the wires `keys` as few as keep them off the nodes
+/// between their ends: none, one, two or three, the shortest of those, beside the
+/// nodes in the way or at the points they have; a wire that needs more keeps
+/// those of its own it cannot do without. Wires of other sources do not meet at a point.
+pub fn fewest_bends(p: &mut TerrainPanel, keys: &std::collections::BTreeSet<String>) -> Vec<(String, Vec<[f32; 2]>)> {
+    // Placed on the graph itself, not on its view.
+    let view = std::mem::replace(&mut p.view, super::panel::View { offset: Vec2::ZERO, zoom: 1.0 });
+    let placed = place(p, Pos2::ZERO);
+    p.view = view;
+    let at: HashMap<&str, &Placed> = placed.iter().map(|n| (n.id.as_str(), n)).collect();
+    let folded: Vec<Rect> = p.graph.frames.iter().filter(|(id, f)| f.collapsed && !p.frame_hidden(id)).map(|(id, _)| p.frame_rect(id)).map(|r| Rect::from_min_size(pos2(r[0], r[1]), vec2(r[2], r[3]))).collect();
+    let mut wires = Vec::new();
+    for (to, n) in &p.graph.nodes {
+        for (input, src) in &n.inputs {
+            let key = p.lkey(&format!("{to}.{input}"));
+            let s = Source::parse(src);
+            let port = p.shape(s.node).and_then(|sh| s.output.map_or(Some(0), |o| sh.output(o))).unwrap_or(0);
+            let ends = at.get(s.node).and_then(|n| n.output_at(port)).zip(at.get(to.as_str()).and_then(|n| n.input_at(input)));
+            let (true, Some((a, b))) = (keys.contains(&key), ends) else { continue };
+            if b.x <= a.x {
+                continue;
+            }
+            let own: Vec<Pos2> = p.layout.reroutes.get(&key).map(|v| v.iter().map(|q| pos2(q[0], q[1])).collect()).unwrap_or_default();
+            wires.push((key, src.clone(), s.node.to_owned(), to.clone(), a, b, own));
+        }
+    }
+    // The shortest first: a long one goes round them.
+    wires.sort_by(|a, b| (a.5.x - a.4.x).total_cmp(&(b.5.x - b.4.x)));
+    let mut used: Vec<(String, Pos2)> = Vec::new();
+    let mut out = Vec::new();
+    for (key, src, from, to, a, b, own) in wires {
+        let area = Rect::from_two_pos(a, b).expand2(vec2(0.0, 400.0));
+        // Its own nodes are in the way too, but for its sockets' edges.
+        let blocks: Vec<Rect> = placed.iter().map(|n| if n.id == from || n.id == to { n.rect.shrink2(vec2(CLEAR + 1.0, 0.0)) } else { n.rect }).chain(folded.iter().copied()).filter(|r| r.intersects(area)).collect();
+        let clear = |s: Pos2, e: Pos2| {
+            let c = wire_points(s, e, &[], 1.0)[0];
+            let steps = ((e - s).length() / 16.0).clamp(12.0, 160.0) as usize;
+            (0..=steps).map(|k| bezier(c, k as f32 / steps as f32)).all(|q| !blocks.iter().any(|r| r.expand(CLEAR).contains(q)))
+        };
+        let via = if clear(a, b) {
+            Vec::new()
+        } else {
+            let mut stops: Vec<Pos2> = own.clone();
+            for r in &blocks {
+                for d in [12.0, 24.0, 36.0] {
+                    for x in [r.left() - 12.0, r.center().x, r.right() + 12.0] {
+                        stops.extend([pos2(x, r.top() - d), pos2(x, r.bottom() + d)]);
+                    }
+                }
+            }
+            stops.retain(|q| q.x > a.x + 16.0 && q.x < b.x - 16.0 && !blocks.iter().any(|r| r.expand(CLEAR).contains(*q)) && !used.iter().any(|(s, u)| *s != src && u.distance(*q) < 9.0));
+            let first: Vec<Pos2> = stops.iter().copied().filter(|q| clear(a, *q)).collect();
+            let last: Vec<Pos2> = stops.iter().copied().filter(|q| clear(*q, b)).collect();
+            let far = |q: Pos2| a.distance(q) + q.distance(b);
+            if let Some(q) = first.iter().copied().filter(|q| last.contains(q)).min_by(|x, y| far(*x).total_cmp(&far(*y))) {
+                vec![q]
+            } else {
+                let mut pairs: Vec<(f32, Pos2, Pos2)> = first.iter().flat_map(|q| last.iter().filter(move |r| r.x > q.x + 24.0).map(move |r| (a.distance(*q) + q.distance(*r) + r.distance(b), *q, *r))).collect();
+                pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+                pairs.truncate(1500);
+                match pairs.into_iter().find(|(_, q, r)| clear(*q, *r)) {
+                    Some((_, q, r)) => vec![q, r],
+                    None => {
+                        let own = fewest_of(a, b, &own, clear);
+                        if own.len() > 3 { three_bends(a, b, &first, &stops, &last, clear).unwrap_or(own) } else { own }
+                    }
+                }
+            }
+        };
+        used.extend(via.iter().map(|q| (src.clone(), *q)));
+        out.push((key, via.iter().map(|q| [q.x, q.y]).collect()));
+    }
+    out
+}
+
+/// The shortest way from `a` to `b` by one of the points `first`, one of
+/// `stops` and one of `last`, each way between them `clear`; forty or so of
+/// `first` and of `last` are tried, from the highest to the lowest.
+fn three_bends(a: Pos2, b: Pos2, first: &[Pos2], stops: &[Pos2], last: &[Pos2], clear: impl Fn(Pos2, Pos2) -> bool) -> Option<Vec<Pos2>> {
+    let some = |of: &[Pos2]| {
+        let mut of = of.to_vec();
+        of.sort_by(|p, q| p.y.total_cmp(&q.y));
+        let step = of.len().div_ceil(40).max(1);
+        of.into_iter().step_by(step).collect::<Vec<_>>()
+    };
+    let (first, last) = (some(first), some(last));
+    stops
+        .iter()
+        .filter_map(|m| {
+            // The nearest on each side that leads to it.
+            let way = |q: &Pos2, end: Pos2| end.distance(*q) + q.distance(*m);
+            let q = first.iter().filter(|q| m.x > q.x + 24.0 && clear(**q, *m)).min_by(|x, y| way(x, a).total_cmp(&way(y, a)))?;
+            let r = last.iter().filter(|r| r.x > m.x + 24.0 && clear(*m, **r)).min_by(|x, y| way(x, b).total_cmp(&way(y, b)))?;
+            Some((way(q, a) + way(r, b), vec![*q, *m, *r]))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|w| w.1)
+}
+
+/// The fewest of `own`, in their order, that lead from `a` to `b` by ways
+/// that are `clear`; a way between two that follow counts as clear, being
+/// the one the wire has.
+fn fewest_of(a: Pos2, b: Pos2, own: &[Pos2], clear: impl Fn(Pos2, Pos2) -> bool) -> Vec<Pos2> {
+    let mut stops = vec![a];
+    stops.extend_from_slice(own);
+    stops.push(b);
+    // The points from the start to each, and the one before it.
+    let mut best = vec![(0usize, 0usize); stops.len()];
+    for j in 1..stops.len() {
+        best[j] = (best[j - 1].0 + 1, j - 1);
+        for i in 0..j - 1 {
+            if best[i].0 + 1 < best[j].0 && stops[j].x > stops[i].x && clear(stops[i], stops[j]) {
+                best[j] = (best[i].0 + 1, i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut at = best[stops.len() - 1].1;
+    while at > 0 {
+        out.push(stops[at]);
+        at = best[at].1;
+    }
+    out.reverse();
+    out
+}
+
 fn bezier(p: [Pos2; 4], t: f32) -> Pos2 {
     let u = 1.0 - t;
     let v = p[0].to_vec2() * u * u * u + p[1].to_vec2() * 3.0 * u * u * t + p[2].to_vec2() * 3.0 * u * t * t + p[3].to_vec2() * t * t * t;
@@ -558,6 +694,9 @@ enum Act {
     Duplicate,
     Remove,
     RemoveReconnecting,
+    /// Wire every output of one of the two nodes selected to the input of
+    /// the other of the same name and type.
+    ConnectMatching,
     EndEdit,
     Copy,
     Arrange,
@@ -1034,6 +1173,7 @@ fn keys(p: &mut TerrainPanel, ui: &mut Ui, pointer: Option<Pos2>, canvas: Rect, 
     let mut k = ui.input_mut(|i| Keys {
         del: take(i, false, false, false, Key::Delete) || take(i, false, false, false, Key::Backspace) || take(i, false, false, false, Key::X),
         reconnect: take(i, true, false, false, Key::X),
+        connect: take(i, false, true, false, Key::F),
         dup: take(i, true, false, false, Key::D),
         dup_grab: take(i, false, true, false, Key::D),
         grab: take(i, false, false, false, Key::G),
@@ -1098,6 +1238,9 @@ fn keys(p: &mut TerrainPanel, ui: &mut Ui, pointer: Option<Pos2>, canvas: Rect, 
     }
     if (k.reconnect || cut) && !k.del {
         acts.push(Act::RemoveReconnecting);
+    }
+    if k.connect && !read_only {
+        acts.push(Act::ConnectMatching);
     }
     if k.dup {
         acts.push(Act::Duplicate);
@@ -1196,6 +1339,7 @@ fn keys(p: &mut TerrainPanel, ui: &mut Ui, pointer: Option<Pos2>, canvas: Rect, 
 struct Keys {
     del: bool,
     reconnect: bool,
+    connect: bool,
     dup: bool,
     dup_grab: bool,
     grab: bool,
@@ -1984,6 +2128,10 @@ fn node_menu(p: &TerrainPanel, handle: &egui::Response, n: &Placed, is_output: b
             acts.push(Act::Bake(n.id.clone()));
             ui.close();
         }
+        if !p.read_only() && p.selected.len() == 2 && p.selected.contains(&n.id) && ui.button(t!("Connect matching (⇧F)")).on_hover_text(t!("Wires each output of one node to the input of the other of the same name and type.")).clicked() {
+            acts.push(Act::ConnectMatching);
+            ui.close();
+        }
         if ui.button(t!("Duplicate (⌘D)")).clicked() {
             if !many {
                 acts.push(Act::Select(n.id.clone(), false));
@@ -2414,6 +2562,18 @@ fn apply(p: &mut TerrainPanel, ui: &Ui, acts: Vec<Act>, origin: Pos2, now: f64) 
                 let ids = p.selected.clone();
                 p.remove_reconnecting(&ids);
             }
+            Act::ConnectMatching => {
+                let ids = p.selected.clone();
+                let r = match ids.as_slice() {
+                    [a, b] => p.connect_matching(a, b),
+                    _ => Err(t!("Select two nodes to connect.").to_owned()),
+                };
+                match r {
+                    Ok(1) => p.say(t!("1 wire connected."), now),
+                    Ok(n) => p.say(t!("{n} wires connected.", n = n), now),
+                    Err(e) => p.say(e, now),
+                }
+            }
             Act::Copy => {
                 if let Some(text) = p.copy_text() {
                     ui.ctx().copy_text(text);
@@ -2670,7 +2830,8 @@ impl Entry {
         if let Some(o) = s.open_inputs {
             takes.push(o.kind);
         }
-        Entry { id: s.id.to_owned(), label: super::text::name(s.label).to_owned(), summary: super::text::name(s.summary).to_owned(), family: s.family, keywords: s.keywords.iter().map(|k| (*k).to_owned()).collect(), spec: Some(s), takes, category: String::new(), custom: false }
+        let label = if s.experimental { format!("{} · {}", super::text::name(s.label), t!("Experimental")) } else { super::text::name(s.label).to_owned() };
+        Entry { id: s.id.to_owned(), label, summary: super::text::name(s.summary).to_owned(), family: s.family, keywords: s.keywords.iter().map(|k| (*k).to_owned()).collect(), spec: Some(s), takes, category: String::new(), custom: false }
     }
 
     fn composite(doc: &massif_terrain::model::Graph, kind: &str) -> Option<Self> {
@@ -2733,6 +2894,8 @@ pub fn find_in(doc: &massif_terrain::model::Graph, query: &str, takes: Option<Po
             }
             let label = e.label.to_lowercase();
             let english = e.spec.map_or_else(|| label.clone(), |s| s.label.to_lowercase());
+            // Of two names as close to a word mistyped, the shorter first.
+            let long = (english.split(' ').count() as i32 - 1).min(3);
             let score = if label.starts_with(&q) || english.starts_with(&q) {
                 100
             } else if label.split(' ').any(|w| w.starts_with(&q)) || english.split(' ').any(|w| w.starts_with(&q)) {
@@ -2741,6 +2904,10 @@ pub fn find_in(doc: &massif_terrain::model::Graph, query: &str, takes: Option<Po
                 60
             } else if e.keywords.iter().any(|k| k.starts_with(&q)) {
                 50
+            } else if let Some(faults) = near(&q, [english.as_str(), label.as_str()]) {
+                (44 - 4 * faults as i32 - long).max(31)
+            } else if let Some(faults) = near(&q, e.keywords.iter().map(String::as_str).chain([english.as_str(), label.as_str()])) {
+                (30 - faults as i32 - long).max(21)
             } else if fuzzy(&q, &english) || fuzzy(&q, &label) {
                 20
             } else {
@@ -2751,6 +2918,81 @@ pub fn find_in(doc: &massif_terrain::model::Graph, query: &str, takes: Option<Po
         .collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.family.cmp(&b.1.family)).then(a.1.is_composite().cmp(&b.1.is_composite())));
     hits.into_iter().map(|h| h.1).collect()
+}
+
+/// Under this many results, a search suggests what is close to them.
+pub const FEW: usize = 3;
+
+/// What a search shows: the types matching it, and, when they are fewer
+/// than [`FEW`], some close to what was typed or to what it found: those
+/// whose name it resembles, then those of the best result's family.
+pub fn search_in(doc: &massif_terrain::model::Graph, query: &str, takes: Option<PortKind>) -> (Vec<Entry>, Vec<Entry>) {
+    let hits = find_in(doc, query, takes);
+    let q = query.trim().to_lowercase();
+    if hits.len() >= FEW || q.chars().count() < 2 {
+        return (hits, Vec::new());
+    }
+    let family = hits.first().map(|e| e.family);
+    let mut close: Vec<(f32, Entry)> = entries(doc)
+        .into_iter()
+        .filter(|e| !hits.iter().any(|h| h.id == e.id) && takes.is_none_or(|k| e.takes.iter().any(|t| k.conversion(*t).is_some())))
+        .filter_map(|e| {
+            let english = e.spec.map_or("", |s| s.label);
+            let s = e.label.split(' ').chain(english.split(' ')).chain(e.keywords.iter().map(String::as_str)).map(|w| alike(&q, &w.to_lowercase())).fold(0.0, f32::max);
+            let s = if s >= 0.5 { s } else { 0.0 } + if family == Some(e.family) { 0.6 } else { 0.0 };
+            (s > 0.0).then_some((s, e))
+        })
+        .collect();
+    close.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.is_composite().cmp(&b.1.is_composite())));
+    close.truncate(5);
+    (hits, close.into_iter().map(|c| c.1).collect())
+}
+
+/// How alike two words are, 1 the same, 0 nothing in common.
+fn alike(a: &str, b: &str) -> f32 {
+    let most = a.chars().count().max(b.chars().count()).max(1);
+    1.0 - faults(a, b, false) as f32 / most as f32
+}
+
+/// The typing faults with which every word of `q` starts a word of `names`,
+/// at most one in a word of three to five letters and two in a longer one;
+/// `None` when a word of it starts none.
+fn near<'a>(q: &str, names: impl IntoIterator<Item = &'a str> + Clone) -> Option<usize> {
+    let mut sum = 0;
+    for w in q.split_whitespace() {
+        let most = match w.chars().count() {
+            0..=2 => 0,
+            3..=5 => 1,
+            _ => 2,
+        };
+        let split = |c: char| !c.is_alphanumeric();
+        let best = names.clone().into_iter().flat_map(|n| n.split(split)).filter(|n| !n.is_empty()).map(|n| faults(w, &n.to_lowercase(), true)).min()?;
+        if best > most {
+            return None;
+        }
+        sum += best;
+    }
+    Some(sum)
+}
+
+/// How many typing faults (a letter wrong, missing, too many, or two
+/// swapped) stand between `typed` and `word`, or, with `start`, the
+/// beginning of `word` closest to it.
+fn faults(typed: &str, word: &str, start: bool) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (typed.chars().collect(), word.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (j, v) in d[0].iter_mut().enumerate() {
+        *v = j;
+    }
+    for i in 1..=a.len() {
+        d[i][0] = i;
+        for j in 1..=b.len() {
+            let swap = if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { d[i - 2][j - 2] + 1 } else { usize::MAX };
+            d[i][j] = (d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1])).min(d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(swap);
+        }
+    }
+    let last = &d[a.len()];
+    if start { last.iter().copied().min().unwrap_or(0) } else { last[b.len()] }
 }
 
 /// Types of node of the registry matching a search, best first.
@@ -2775,7 +3017,10 @@ const SEARCH_ROW_H: f32 = 26.0;
 
 fn search_ui(p: &mut TerrainPanel, ui: &mut Ui, pal: &Palette) {
     let Some(mut s) = p.search.take() else { return };
-    let hits = find_in(&p.graph, &s.query, s.takes);
+    // What matches, then what is close to it, under a title.
+    let (mut hits, close) = search_in(&p.graph, &s.query, s.takes);
+    let (found, suggested) = (hits.len(), !close.is_empty());
+    hits.extend(close);
     // As wide as a name and its family need; as tall as its list (a dozen
     // rows at most, the rest scrolled), below the pointer, or above it
     // where the window has more room there. In the window, not the canvas:
@@ -2783,7 +3028,7 @@ fn search_ui(p: &mut TerrainPanel, ui: &mut Ui, pal: &Palette) {
     let window = ui.ctx().content_rect().shrink(8.0);
     let width = 380.0_f32.min(window.width());
     let families = if s.query.is_empty() { hits.iter().take(80).map(|e| e.family).collect::<std::collections::BTreeSet<_>>().len() } else { 0 };
-    let list_h = (hits.len().min(80) as f32 * SEARCH_ROW_H + families as f32 * 22.0).clamp(SEARCH_ROW_H, 12.0 * SEARCH_ROW_H + 2.0 * 22.0);
+    let list_h = (hits.len().min(80) as f32 * SEARCH_ROW_H + families as f32 * 22.0 + if suggested { 24.0 + if found == 0 { 22.0 } else { 0.0 } } else { 0.0 }).clamp(SEARCH_ROW_H, 12.0 * SEARCH_ROW_H + 2.0 * 22.0);
     let head_h = 16.0 + 28.0 + 4.0 + if s.takes.is_some() { 20.0 } else { 0.0 };
     let (below, above) = (window.bottom() - s.screen.y, s.screen.y - window.top());
     let room = below.max(above);
@@ -2826,7 +3071,14 @@ fn search_ui(p: &mut TerrainPanel, ui: &mut Ui, pal: &Palette) {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).show(ui, |ui| {
                 let mut last_family = None;
+                if found == 0 {
+                    ui.label(egui::RichText::new(t!("No node matches.")).color(pal.weak));
+                }
                 for (k, e) in hits.iter().enumerate().take(80) {
+                    if suggested && k == found {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(t!("Suggestions").to_uppercase()).size(10.0).color(pal.weak));
+                    }
                     if s.query.is_empty() && last_family != Some(e.family) {
                         last_family = Some(e.family);
                         ui.add_space(if k == 0 { 0.0 } else { 6.0 });
@@ -2862,9 +3114,6 @@ fn search_ui(p: &mut TerrainPanel, ui: &mut Ui, pal: &Palette) {
                     if r.clicked() {
                         chosen = Some(e.clone());
                     }
-                }
-                if hits.is_empty() {
-                    ui.label(egui::RichText::new(t!("No node matches.")).color(pal.weak));
                 }
             });
         });

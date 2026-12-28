@@ -190,6 +190,49 @@ impl Chord {
     }
 }
 
+/// A text of the interface with its keys as this system writes them: they
+/// are written as on a Mac (`Save (⌘S)`), and read `Save (Ctrl+S)` elsewhere,
+/// where few know the signs and few fonts have them.
+pub fn on_this_system(text: &'static str) -> &'static str {
+    if MAC || !text.contains(['⌃', '⌥', '⇧', '⌘']) {
+        return text;
+    }
+    static SAID: std::sync::Mutex<std::collections::BTreeMap<&str, &str>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    // Each text once: they are the program's own, some thirty of them.
+    said.entry(text).or_insert_with(|| Box::leak(without_signs(text).into_boxed_str()))
+}
+
+/// `text` with the Mac's signs spelled out: `⇧⌘Z` is `Ctrl+Shift+Z`, and
+/// `⌘+wheel` is `Ctrl+wheel`.
+fn without_signs(text: &str) -> String {
+    let mut out = String::new();
+    // Where both are said, the one once.
+    let text = text.replace("⌘ (Ctrl)", "⌘");
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(['⌃', '⌥', '⇧', '⌘']) {
+        out.push_str(&rest[..at]);
+        let keys = &rest[at..];
+        let end = keys.find(|c| !matches!(c, '⌃' | '⌥' | '⇧' | '⌘')).unwrap_or(keys.len());
+        let (signs, after) = keys.split_at(end);
+        let names: Vec<&str> = [(signs.contains(['⌃', '⌘']), "Ctrl"), (signs.contains('⌥'), "Alt"), (signs.contains('⇧'), "Shift")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
+        out.push_str(&names.join("+"));
+        // A key follows, + itself among them, rather than a word.
+        let mut next = after.chars();
+        let key = match next.next() {
+            Some('+') => !next.next().is_some_and(char::is_alphanumeric),
+            Some(c) => c.is_alphanumeric() || matches!(c, ',' | '=' | '−'),
+            None => false,
+        };
+        if key {
+            out.push('+');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A key's name as shown: a sign where it is the usual one.
 fn key_label(key: Key, mac: bool) -> String {
     match key {
@@ -458,6 +501,12 @@ impl Action {
         }
     }
 
+    /// Whether it leaves the keys it shares with `to` to it, when that one
+    /// has something to act on: the light, to the structure in hand.
+    fn gives_way(self, to: Action) -> bool {
+        matches!((self, to), (Action::LightRight | Action::LightLeft, Action::ObjectTurn | Action::ObjectTurnBack))
+    }
+
     pub fn kind(self) -> Kind {
         use Action::*;
         match self {
@@ -630,8 +679,8 @@ impl Action {
             Turn90 => vec![alt(Key::Num9)],
             LightRight => vec![k(Key::R)],
             LightLeft => vec![k(Key::L)],
-            ObjectTurn => vec![Chord::with(Mods::SHIFT, Key::R)],
-            ObjectTurnBack => vec![Chord::with(Mods { alt: true, shift: true, ..Mods::NONE }, Key::R)],
+            ObjectTurn => vec![k(Key::R)],
+            ObjectTurnBack => vec![Chord::with(Mods::SHIFT, Key::R), Chord::with(Mods { alt: true, shift: true, ..Mods::NONE }, Key::R)],
             Pan => vec![k(Key::Space)],
             SelectAll => vec![c(Key::A)],
             Deselect => vec![c(Key::D)],
@@ -800,7 +849,7 @@ impl Keymap {
 
     /// The other actions `chord` is a key of where `action` listens.
     pub fn clashes(&self, action: Action, chord: &Chord) -> Vec<Action> {
-        self.keys.iter().filter(|(a, chords)| *a != action && a.scope().meets(action.scope()) && chords.contains(chord)).map(|(a, _)| *a).collect()
+        self.keys.iter().filter(|(a, chords)| *a != action && a.scope().meets(action.scope()) && !a.gives_way(action) && !action.gives_way(*a) && chords.contains(chord)).map(|(a, _)| *a).collect()
     }
 
     /// The actions a key press does: those bound exactly to it, else to it
@@ -928,6 +977,9 @@ fn resolve(ctx: &egui::Context) -> Vec<(Action, bool)> {
     let typing = ctx.egui_wants_keyboard_input();
     let map = get();
     ctx.input(|i| {
+        // (Whatever has the keyboard: a key may go down before the view that
+        // reads it held is there.)
+        learn(i);
         let mut out = Vec::new();
         for e in &i.events {
             if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e {
@@ -951,9 +1003,9 @@ fn by_place(action: Action) -> bool {
     matches!(action.kind(), Kind::Hold) && map.keys(action) == action.defaults(map.preset).as_slice()
 }
 
-/// Whether the key at `place` is down. `keys_down` holds letters only, so
-/// each press teaches the letter its place types.
-fn place_down(i: &egui::InputState, place: Key) -> bool {
+/// Learn from this frame's keys the letter each place types: `keys_down`
+/// holds letters only.
+fn learn(i: &egui::InputState) {
     LAYOUT.with(|l| {
         let mut l = l.borrow_mut();
         for e in &i.events {
@@ -962,6 +1014,14 @@ fn place_down(i: &egui::InputState, place: Key) -> bool {
                 l.push((*p, *key));
             }
         }
+    });
+}
+
+/// Whether the key at `place` is down.
+fn place_down(i: &egui::InputState, place: Key) -> bool {
+    learn(i);
+    LAYOUT.with(|l| {
+        let l = l.borrow();
         match l.iter().find(|(at, _)| *at == place) {
             Some((_, letter)) => i.key_down(*letter),
             // Not pressed yet: its own letter, unless another place types it.
@@ -1029,6 +1089,11 @@ mod tests {
         // The key marked Q goes left, the one marked A goes down.
         assert_eq!(down(Key::Q, Key::A), (true, false, true));
         assert_eq!(down(Key::A, Key::Q), (false, true, false));
+        // An unknown keyboard, and events that name no place: the letters.
+        LAYOUT.with(|l| l.borrow_mut().clear());
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }], ..Default::default() }, |ui| {
+            assert!(ui.input(|i| held(i, Action::FlyLeft) && !held(i, Action::FlyDown) && first_press(i, Action::WalkLeft)));
+        }).textures_delta.clear();
     }
 
     /// The keys are the ones Massif always had (docs/guide.md, Controls).
@@ -1047,7 +1112,8 @@ mod tests {
         assert_eq!(ids(Action::Intensity(10)), ["0"]);
         assert_eq!(ids(Action::TurnLeft), ["OpenBracket", "Alt+Minus"]);
         assert_eq!(ids(Action::LightRight), ["R"]);
-        assert_eq!(ids(Action::ObjectTurn), ["Shift+R"]);
+        assert_eq!(ids(Action::ObjectTurn), ["R"]);
+        assert_eq!(ids(Action::ObjectTurnBack), ["Shift+R", "Alt+Shift+R"]);
         assert_eq!(ids(Action::Pan), ["Space"]);
         assert_eq!(ids(Action::SelectAdd), ["Shift", "Cmd"]);
         assert_eq!(ids(Action::FlyUp), ["E", "PageUp"]);
@@ -1105,6 +1171,17 @@ mod tests {
     fn labels_per_system() {
         let redo = Chord::with(Mods::COMMAND_SHIFT, Key::Z);
         assert_eq!(redo.label_for(true), "⇧⌘Z");
+        for (mac, elsewhere) in [
+            ("Redo (⇧⌘Z)", "Redo (Ctrl+Shift+Z)"),
+            ("sounds… (⌘,)", "sounds… (Ctrl+,)"),
+            ("⌘+ and ⌘− change it too, ⌘0 puts it back.", "Ctrl++ and Ctrl+− change it too, Ctrl+0 puts it back."),
+            ("⌘+wheel: size", "Ctrl+wheel: size"),
+            ("Pinch or ⌘-scroll", "Pinch or Ctrl-scroll"),
+            ("Shift or ⌘ + drag", "Shift or Ctrl + drag"),
+            ("but those with ⌘ (Ctrl) that", "but those with Ctrl that"),
+        ] {
+            assert_eq!(super::without_signs(mac), elsewhere);
+        }
         assert_eq!(redo.label_for(false), "Ctrl+Shift+Z");
         assert_eq!(Chord::with(Mods::ALT, Key::H).label_for(true), "⌥H");
         assert_eq!(Chord::with(Mods::ALT, Key::H).label_for(false), "Alt+H");

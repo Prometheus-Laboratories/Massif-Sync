@@ -11,6 +11,7 @@ use crate::tools::{Feedback, ToolState};
 use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use massif_structures::Library;
 use massif_structures::geom::BBox;
+use massif_structures::hand::{Ask, How, Stand};
 use massif_structures::placed::Recipe;
 use massif_structures::vanilla::{self, Group, Height, KINDS, Kind};
 use massif_structures::village::walls::Enclosure;
@@ -62,6 +63,12 @@ pub struct StructureSettings {
     pub depths: Vec<(String, i32)>,
     /// Flatten the land under its buildings.
     pub flatten: bool,
+    /// Rather than flattening it, build a foundation down to it, of this
+    /// block (empty: the building's own stone).
+    pub found: bool,
+    pub material: String,
+    /// Mirrored, before it is turned.
+    pub mirror: bool,
     /// What a click places: a village of the village settings' theme, or
     /// the game's structure `kind`.
     pub village: bool,
@@ -71,13 +78,20 @@ pub struct StructureSettings {
     /// The structure placed that is selected on the map (its number).
     #[serde(skip)]
     pub selected: Option<u32>,
+    /// Those selected with it, when it is one of them (see
+    /// [`crate::structure_hand::group`]).
+    #[serde(skip)]
+    pub group: Vec<u32>,
+    /// What the list is searched for.
+    #[serde(skip)]
+    pub search: String,
     #[serde(skip)]
     pub rt: Runtime,
 }
 
 impl Default for StructureSettings {
     fn default() -> Self {
-        Self { kind: "stronghold".into(), seed: 1, turn: None, depths: Vec::new(), flatten: true, village: true, schematic: None, selected: None, rt: Runtime::default() }
+        Self { kind: "stronghold".into(), seed: 1, turn: None, depths: Vec::new(), flatten: true, found: false, material: String::new(), mirror: false, village: true, schematic: None, selected: None, group: Vec::new(), search: String::new(), rt: Runtime::default() }
     }
 }
 
@@ -117,6 +131,29 @@ impl StructureSettings {
         }
         let kind = self.kind();
         Recipe::Game { kind: kind.id.to_owned(), at: [x, self.depth(kind).unwrap_or(0), z], turn: self.turn, seed: self.seed, flatten: self.flatten && kind.flattens }
+    }
+}
+
+impl StructureSettings {
+    /// Whether the land can be levelled under what is in hand.
+    fn levels(&self) -> bool {
+        self.schematic.is_some() || self.kind().flattens
+    }
+
+    /// How what is in hand stands on the land.
+    pub fn stand(&self) -> Stand {
+        if self.found {
+            Stand::Found
+        } else if self.flatten && self.levels() {
+            Stand::Level
+        } else {
+            Stand::Leave
+        }
+    }
+
+    /// What a click at `(x, z)` asks for, of what is in hand.
+    pub fn asked(&self, x: i32, z: i32) -> Ask {
+        Ask::New(self.recipe(x, z), How { mirror: self.mirror, stand: self.stand(), material: self.material.clone() })
     }
 }
 
@@ -160,13 +197,6 @@ pub fn schematic_def(file: &std::path::Path) -> Result<Arc<massif_core::objects:
     Ok(def)
 }
 
-/// What a recipe of the game's structure asks for, numbered `id`.
-pub fn request_of(recipe: &Recipe, id: u32) -> Option<vanilla::Request> {
-    let Recipe::Game { kind, at, turn, seed, flatten } = recipe else { return None };
-    let kind = vanilla::kind(kind)?;
-    Some(vanilla::Request { kind, at: *at, turn: *turn, seed: *seed, flatten: *flatten, id })
-}
-
 /// A drag of the tool on the map, under way.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Gesture {
@@ -177,6 +207,9 @@ pub enum Gesture {
     /// The selected village's corner `corner` (0 north-west, 1 north-east,
     /// 2 south-east, 3 south-west) dragged.
     Resize { id: u32, recipe: Recipe, corner: usize, to: (f64, f64) },
+    /// Those selected, placed by hand: carried, turned, spread; or more of
+    /// them taken.
+    Hand(crate::structure_hand::Drag),
 }
 
 /// What the tool keeps while it works: the game's files read, the click
@@ -208,19 +241,26 @@ struct Inner {
     source: Option<(Option<PathBuf>, Vec<PathBuf>)>,
     loading: bool,
     error: Option<String>,
-    /// A click to build at, and the structure it takes the place of, if
-    /// any (Draw again).
-    pending: Option<(Recipe, Option<u32>)>,
+    /// What is asked for, waiting to be built.
+    pending: Option<Ask>,
     /// Being built.
     busy: bool,
     layout: Option<(LayoutKey, Arc<Vec<BBox>>)>,
     layout_busy: Option<LayoutKey>,
-    /// The last structure the tool placed: where it was clicked and its
-    /// number, for Draw again.
-    last: Option<(i32, i32, u32)>,
     note: Option<String>,
     /// A drag on the map under way.
     gesture: Option<Gesture>,
+    /// The free column under the pointer, as the views of this frame say
+    /// it, and as those of the last one did.
+    hover: Option<(i32, i32)>,
+    hovered: Option<(i32, i32)>,
+    /// Where the pointer was as R turned those selected: until it moves, R
+    /// goes on turning them, though they turned away from under it.
+    rested: Option<Pos2>,
+    /// The height a drag in a 3D view goes at: that of what it took.
+    plane: Option<f64>,
+    /// The point those selected were turned about last, in half blocks.
+    pivot: Option<(Vec<u32>, [i32; 2])>,
     /// A village to draw again with new settings once they stop changing:
     /// which, with what, since when.
     regen: Option<(u32, Recipe, std::time::Instant)>,
@@ -293,18 +333,76 @@ impl Runtime {
 
     /// The click waiting to be built, once the game's files are read and
     /// nothing else is being built.
-    pub fn take_pending(&self) -> Option<(Recipe, Option<u32>, Option<Arc<Library>>)> {
+    pub fn take_pending(&self) -> Option<(Ask, Option<Arc<Library>>)> {
         let mut inner = self.lock();
         if inner.busy {
             return None;
         }
         let lib = inner.library.clone();
-        if lib.is_none() && !matches!(inner.pending, Some((Recipe::Schematic { .. }, _))) {
+        // (Without the game, one that is only moved needs none of its files.)
+        if lib.is_none() && inner.error.is_none() && inner.pending.as_ref().is_some_and(|a| a.needs_game()) {
             return None;
         }
-        let (recipe, replace) = inner.pending.take()?;
+        let ask = inner.pending.take()?;
         inner.busy = true;
-        Some((recipe, replace, lib))
+        Some((ask, lib))
+    }
+
+    /// Ask for `ask` (in place of any asked for before and not begun).
+    pub fn ask(&self, ask: Ask) {
+        self.lock().pending = Some(ask);
+    }
+
+    /// The free column under the pointer, over a view of the last frame.
+    pub fn hovered(&self) -> Option<(i32, i32)> {
+        self.lock().hovered
+    }
+
+    /// Say what is under the pointer, over the view being drawn.
+    pub fn hover(&self, at: Option<(i32, i32)>) {
+        self.lock().hover = at;
+    }
+
+    /// Every view of the frame is drawn: what they said holds until the
+    /// next ones.
+    pub fn end_frame(&self, pointer: Option<Pos2>) {
+        let mut inner = self.lock();
+        if inner.rested != pointer {
+            inner.rested = None;
+        }
+        let hover = inner.hover.take();
+        inner.hovered = hover.filter(|_| inner.rested.is_none());
+    }
+
+    pub fn plane(&self) -> Option<f64> {
+        self.lock().plane
+    }
+
+    pub fn set_plane(&self, y: Option<f64>) {
+        self.lock().plane = y;
+    }
+
+    /// Those selected were turned with the pointer there.
+    pub fn rest(&self, pointer: Option<Pos2>) {
+        self.lock().rested = pointer;
+    }
+
+    /// Whether the pointer has not moved since.
+    pub fn rests(&self) -> bool {
+        self.lock().rested.is_some()
+    }
+
+    pub fn pivot(&self) -> Option<(Vec<u32>, [i32; 2])> {
+        self.lock().pivot.clone()
+    }
+
+    pub fn set_pivot(&self, ids: Vec<u32>, at: [i32; 2]) {
+        self.lock().pivot = Some((ids, at));
+    }
+
+    /// Let a drag go as if it had not begun. Whether there was one.
+    pub fn drop_gesture(&self) -> bool {
+        self.lock().gesture.take().is_some()
     }
 
     /// The drag under way, if one.
@@ -312,7 +410,7 @@ impl Runtime {
         self.lock().gesture.clone()
     }
 
-    fn set_gesture(&self, g: Option<Gesture>) {
+    pub fn set_gesture(&self, g: Option<Gesture>) {
         self.lock().gesture = g;
     }
 
@@ -338,14 +436,10 @@ impl Runtime {
         self.lock().note = Some(note.into());
     }
 
-    /// The building is over: placed (its number, where it was clicked) or
-    /// not, and what to say of it.
-    pub fn done(&self, placed: Option<(i32, i32, u32)>, note: Option<String>) {
+    /// The building is over, and what to say of it.
+    pub fn done(&self, note: Option<String>) {
         let mut inner = self.lock();
         inner.busy = false;
-        if placed.is_some() {
-            inner.last = placed;
-        }
         inner.note = note;
     }
 
@@ -362,7 +456,7 @@ impl Runtime {
     /// The boxes of the pieces of the structure `settings` would place,
     /// around the column clicked: worked out on flat land on another
     /// thread, `None` until they are.
-    fn layout(&self, ctx: &egui::Context, settings: &StructureSettings) -> Option<Arc<Vec<BBox>>> {
+    pub fn layout(&self, ctx: &egui::Context, settings: &StructureSettings) -> Option<Arc<Vec<BBox>>> {
         if let Some(file) = &settings.schematic {
             let def = schematic_def(file).ok()?;
             return Some(Arc::new(vec![massif_structures::schematic::footprint(&def, schematic_turn(settings.turn, settings.seed))]));
@@ -467,13 +561,13 @@ fn place(doc: &Document, tools: &mut ToolState, x: i32, z: i32, rect: Option<mas
         let side = tools.village.size.side();
         let rect = rect.unwrap_or_else(|| massif_core::BlockRect::new(x - side / 2, z - side / 2, x - side / 2 + side, z - side / 2 + side));
         let recipe = tools.village.recipe(rect);
-        tools.village.rt.ask(VillageJob { recipe, mask: None, replace: None });
+        tools.village.rt.ask(VillageJob { recipe, mask: None, replace: None, village: None, parts: Vec::new(), remove: Vec::new() });
         return Some(tr!("Building the village…").to_owned());
     }
     let settings = &tools.structure;
     if let Some(file) = &settings.schematic {
         let name = schematic_name(file);
-        settings.rt.lock().pending = Some((settings.recipe(x, z), None));
+        settings.rt.ask(settings.asked(x, z));
         return Some(tr!("Placing {name}…", name));
     }
     let kind = settings.kind();
@@ -481,7 +575,7 @@ fn place(doc: &Document, tools: &mut ToolState, x: i32, z: i32, rect: Option<mas
     if let Some(e) = &inner.error {
         return Some(e.clone());
     }
-    inner.pending = Some((settings.recipe(x, z), None));
+    inner.pending = Some(settings.asked(x, z));
     Some(tr!("Assembling {name}…", name = crate::i18n::tr_name(kind.name)))
 }
 
@@ -491,7 +585,7 @@ pub fn fill_selection(doc: &Document, tools: &mut ToolState) -> Feedback {
     let Some(rect) = sel.bounds() else { return Some(tr!("Nothing is selected").to_owned()) };
     let recipe = tools.village.recipe(rect);
     tools.structure.selected = None;
-    tools.village.rt.ask(VillageJob { recipe, mask: Some(sel), replace: None });
+    tools.village.rt.ask(VillageJob { recipe, mask: Some(sel), replace: None, village: None, parts: Vec::new(), remove: Vec::new() });
     Some(tr!("Building the village…").to_owned())
 }
 
@@ -499,24 +593,36 @@ pub fn fill_selection(doc: &Document, tools: &mut ToolState) -> Feedback {
 /// draw), in its place.
 pub fn redo(tools: &mut ToolState, id: u32, recipe: Recipe) {
     match &recipe {
-        Recipe::Village { .. } => tools.village.rt.ask(VillageJob { recipe, mask: None, replace: Some(id) }),
-        Recipe::Game { .. } | Recipe::Schematic { .. } => tools.structure.rt.lock().pending = Some((recipe, Some(id))),
+        Recipe::Village { .. } => tools.village.rt.ask(VillageJob { recipe, mask: None, replace: Some(id), village: None, parts: Vec::new(), remove: Vec::new() }),
+        Recipe::Game { .. } | Recipe::Schematic { .. } => tools.structure.rt.ask(Ask::Redo(id, recipe)),
     }
 }
 
-/// Take away structure `id`, the land it levelled given back, as one step
-/// to undo.
+/// A copy of the structure of `recipe` placed with its middle at `at`
+/// (beside where it was, without), a draw of its own.
+pub fn paste(tools: &mut ToolState, recipe: Recipe, at: Option<(f64, f64)>) -> Feedback {
+    let (x, z) = match &recipe {
+        Recipe::Village { centre, .. } => (centre[0], centre[1]),
+        Recipe::Game { at, .. } | Recipe::Schematic { at, .. } => (at[0], at[2]),
+    };
+    let (dx, dz) = at.map_or((24, 0), |(ax, az)| (ax.floor() as i32 - x, az.floor() as i32 - z));
+    let from = recipe;
+    let recipe = from.moved(dx, dz);
+    match &recipe {
+        Recipe::Village { .. } => tools.village.rt.ask(VillageJob { recipe, mask: None, replace: None, village: None, parts: Vec::new(), remove: Vec::new() }),
+        Recipe::Game { .. } | Recipe::Schematic { .. } => tools.structure.rt.ask(Ask::Paste(from, recipe)),
+    }
+    Some(tr!("Pasting it…").to_owned())
+}
+
+/// Take away structure `id`, the land it levelled given back (but where a
+/// path stands on it), as one step to undo.
 pub fn remove(doc: &mut Document, tools: &mut ToolState, id: u32) -> Feedback {
     let dim = doc.dim;
     let found = doc.world.dims[dim].structures.iter().position(|s| s.id == id)?;
-    let s = doc.world.dims[dim].structures[found].clone();
-    let shown = crate::i18n::tr_name(&s.name).to_owned();
+    let shown = crate::i18n::tr_name(&doc.world.dims[dim].structures[found].name).to_owned();
     doc.history.begin(tr!("Remove {name}", name = shown.clone()), dim);
-    {
-        let mut edit = doc.history.edit(&mut doc.world, 0);
-        massif_core::structures::restore_ground(&mut edit, &s.ground);
-        edit.structures_mut().remove(found);
-    }
+    massif_core::structures::take_away(&mut doc.history.edit(&mut doc.world, 0), found);
     doc.commit();
     if tools.structure.selected == Some(id) {
         tools.structure.selected = None;
@@ -538,8 +644,13 @@ fn corners(r: massif_core::BlockRect) -> [(f32, f32); 4] {
 /// The pointer pressed on the map at `at` (blocks; `pointer` on the
 /// screen): a corner of the selected village grabbed, the selected one or
 /// another grabbed to move, or a new one begun.
-pub fn press(doc: &Document, tools: &mut ToolState, at: (f64, f64), pointer: Pos2, screen: &dyn Fn((f32, f32)) -> Pos2) -> Feedback {
+pub fn press(doc: &Document, tools: &mut ToolState, at: (f64, f64), pointer: Pos2, screen: &dyn Fn((f32, f32)) -> Pos2, shift: bool) -> Feedback {
     let (x, z) = (at.0.floor() as i32, at.1.floor() as i32);
+    // Those placed by hand, their box and its handles.
+    let flat = |p: (f32, f32), _: f32| Some(screen(p));
+    if let Some(note) = crate::structure_hand::press(doc, tools, at, pointer, &flat, crate::structure_hand::hit(doc, x, z), shift) {
+        return note;
+    }
     let rt = tools.structure.rt.clone();
     if let Some(id) = tools.structure.selected
         && let Some(s) = doc.dimension().structures.iter().find(|s| s.id == id)
@@ -569,11 +680,31 @@ pub fn press(doc: &Document, tools: &mut ToolState, at: (f64, f64), pointer: Pos
     None
 }
 
+/// Structure `id` selected (by the Selection tool), held at `at` to be
+/// dragged.
+pub fn grab(doc: &Document, tools: &mut ToolState, id: u32, at: (f64, f64)) -> Feedback {
+    let s = doc.dimension().structures.iter().find(|s| s.id == id)?;
+    let known = crate::structure_hand::group(doc, tools).contains(&id);
+    if !known {
+        tools.structure.selected = Some(id);
+    }
+    if massif_structures::hand::takes(s) {
+        tools.structure.rt.set_gesture(Some(Gesture::Hand(crate::structure_hand::Drag::Carry { from: at, to: at })));
+        if known {
+            return None;
+        }
+    } else if let Some(recipe) = recipe_of(s) {
+        tools.structure.rt.set_gesture(Some(Gesture::Move { id, recipe, from: at, to: at }));
+    }
+    Some(tr!("{name} selected: drag it to move it", name = crate::i18n::tr_name(&s.name).to_owned()))
+}
+
 /// The pointer, held, at `at`.
 pub fn drag(tools: &ToolState, at: (f64, f64)) {
     let mut inner = tools.structure.rt.lock();
     match &mut inner.gesture {
         Some(Gesture::Place { to, .. } | Gesture::Move { to, .. } | Gesture::Resize { to, .. }) => *to = at,
+        Some(Gesture::Hand(d)) => crate::structure_hand::drag(d, at),
         None => {}
     }
 }
@@ -601,6 +732,7 @@ fn over(recipe: &Recipe, r: massif_core::BlockRect) -> Recipe {
 pub fn release(doc: &Document, tools: &mut ToolState) -> Feedback {
     let gesture = tools.structure.rt.lock().gesture.take()?;
     match gesture {
+        Gesture::Hand(d) => crate::structure_hand::release(doc, tools, d),
         Gesture::Place { from, to } => {
             let (x0, z0, x1, z1) = (from.0.min(to.0).floor() as i32, from.1.min(to.1).floor() as i32, from.0.max(to.0).ceil() as i32, from.1.max(to.1).ceil() as i32);
             if tools.structure.village && x1 - x0 >= 32 && z1 - z0 >= 32 {
@@ -632,19 +764,21 @@ pub fn release(doc: &Document, tools: &mut ToolState) -> Feedback {
 }
 
 /// Place `built` in the map as one edit: the structure it takes the place
-/// of (`replace`) gone with the land it levelled given back, the land
-/// under `built` levelled, its heights before kept with it.
+/// of (`replace`) gone with the land it levelled given back (but where a
+/// path stands on it), the land under `built` levelled, its heights before
+/// kept with it.
 pub fn apply_placed(edit: &mut massif_core::history::Edit, built: &mut vanilla::Built, replace: Option<u32>) {
     if let Some(r) = replace
         && let Some(k) = edit.dim().structures.iter().position(|s| s.id == r)
     {
-        let old = edit.dim().structures[k].clone();
-        massif_core::structures::restore_ground(edit, &old.ground);
-        edit.structures_mut().remove(k);
+        massif_core::structures::take_away(edit, k);
     }
     built.structure.ground = massif_core::structures::heights_before(edit.dim(), &built.heights);
     vanilla::apply(edit, built);
 }
+
+/// The colour of a path's top on the map.
+const PATH_COLOR: [u8; 3] = [190, 166, 116];
 
 /// The colours of a structure's blocks: the game's, where the catalogue
 /// read them.
@@ -654,7 +788,13 @@ pub fn colors_of(s: &mut massif_core::structures::Structure, catalogue: Option<&
         .iter()
         .map(|state| {
             let name = state.split('[').next().unwrap_or(state);
-            catalogue.and_then(|cat| cat.block(name)).map_or_else(|| massif_core::objects::guess_color(state), |b| b.color)
+            // Paths in the colour of their top, a pale track, rather than
+            // the game's map colour (that of dirt): a village's streets
+            // read as streets beside the brown of the land.
+            if name == "minecraft:dirt_path" {
+                return PATH_COLOR;
+            }
+            catalogue.map_or_else(|| massif_core::objects::guess_color(state), |cat| crate::textures::structure_color(cat, state))
         })
         .collect();
 }
@@ -1004,12 +1144,12 @@ fn village_controls(ui: &mut Ui, id: &str, size: &mut VillageSize, houses: &mut 
     changed
 }
 
-/// The settings of the tool, in Tool Settings: what a click places (a
-/// village of a theme, or one of the game's structures) and how, then the
-/// structure selected on the map.
-pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogue: Option<Arc<massif_assets::Catalogue>>) {
+/// The settings of the structure selected on the map (by the Structures
+/// or the Selection tool), if one is: Draw it again, Take it away, and a
+/// village's own.
+pub fn selected_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document) {
     use crate::panels::{hint, section};
-    use crate::widgets::{button, checkbox, combo, row, well};
+    use crate::widgets::button;
     // The one selected on the map.
     let selected = tools.structure.selected.and_then(|id| doc.dimension().structures.iter().find(|s| s.id == id).cloned());
     if tools.structure.selected.is_some() && selected.is_none() {
@@ -1017,10 +1157,15 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogu
     }
     if let Some(s) = selected {
         section(ui, Icon::MousePointer2, tr!("Selected"));
-        hint(ui, &format!("{} · {} × {}", crate::i18n::tr_name(&s.name), s.max[0] - s.min[0] + 1, s.max[2] - s.min[2] + 1));
+        let (by_hand, several) = (massif_structures::hand::takes(&s), crate::structure_hand::group(doc, tools).len());
+        if several > 1 {
+            hint(ui, &trn!("{n} building", "{n} buildings", n = several));
+        } else {
+            hint(ui, &format!("{} · {} × {}", crate::i18n::tr_name(&s.name), s.max[0] - s.min[0] + 1, s.max[2] - s.min[2] + 1));
+        }
         let recipe = recipe_of(&s);
         ui.horizontal_wrapped(|ui| {
-            if let Some(r) = &recipe
+            if let Some(r) = recipe.as_ref().filter(|_| several < 2)
                 && button(ui, theme::with_icon(Icon::Dices, tr!("Draw it again"))).on_hover_text(tr!("Of another draw, in its place")).clicked()
             {
                 let seed = r.seed().wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1) % 1_000_000;
@@ -1029,13 +1174,17 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogu
                     Recipe::Game { .. } | Recipe::Schematic { .. } => redo(tools, s.id, r.with_seed(seed)),
                 }
             }
-            if button(ui, theme::with_icon(Icon::Trash2, tr!("Take it away"))).clicked() {
-                let note = remove(doc, tools, s.id);
+            if button(ui, theme::with_icon(Icon::Trash2, if several > 1 { tr!("Take them away") } else { tr!("Take it away") })).clicked() {
+                let note = if several > 1 { crate::structure_hand::remove(doc, tools) } else { remove(doc, tools, s.id) };
                 if let Some(n) = note {
                     tools.structure.rt.say(n);
                 }
             }
         });
+        if by_hand {
+            crate::structure_hand::settings(ui, tools, doc);
+            return;
+        }
         match recipe {
             Some(Recipe::Village { pack, theme, centre, size, params, seed }) => {
                 let mut vsize = VillageSize::of_density(params.density);
@@ -1063,53 +1212,42 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogu
                 }
                 hint(ui, tr!("Drag it to move it, its corners to resize it: it is built again."));
             }
-            Some(Recipe::Game { .. } | Recipe::Schematic { .. }) => hint(ui, tr!("Drag it to move it.")),
+            Some(Recipe::Game { .. } | Recipe::Schematic { .. }) => hint(ui, tr!("Drag it to move it; R turns it, ⌘C and ⌘V copy and paste it, Delete takes it away.")),
             None => hint(ui, tr!("Placed before it could be moved: take it away and place it again to move it.")),
         }
     }
+}
 
-    let themes = tools.village.rt.themes(&tools.village.packs);
-    // The village selected on the map, whose theme the list shows and a
-    // click in it changes: it is built again of the theme picked.
-    let picked = tools.structure.selected.and_then(|id| doc.dimension().structures.iter().find(|s| s.id == id).and_then(|s| Some((id, recipe_of(s)?)))).filter(|(_, r)| matches!(r, Recipe::Village { .. }));
-    // What a click places: the list.
+/// The settings of the tool, in Tool Settings: what a click places (a
+/// village of a theme, or one of the game's structures) and how, then the
+/// structure selected on the map.
+pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogue: Option<Arc<massif_assets::Catalogue>>) {
+    use crate::panels::{hint, section};
+    use crate::widgets::{button, checkbox, combo, row, well};
+    selected_settings(ui, tools, doc);
+
+    // Custom villages are the Villages panel's; here, the schematics.
     let village_now = tools.structure.village;
-    section(ui, Icon::House, tr!("Villages"));
-    well(ui, |ui| {
-        for t in &themes {
-            let name = if t.pack.is_empty() { crate::i18n::tr_name(&t.name).to_owned() } else { format!("{} · {}", t.pack, t.name) };
-            let on = match &picked {
-                Some((_, Recipe::Village { pack, theme, .. })) => *pack == t.pack && *theme == t.name,
-                _ => tools.structure.village && tools.village.theme == (t.pack.clone(), t.name.clone()),
-            };
-            if ui.add(egui::Button::selectable(on, name).frame_when_inactive(false).truncate()).clicked() {
-                tools.structure.village = true;
-                tools.village.theme = (t.pack.clone(), t.name.clone());
-                if !t.pack.is_empty() && tools.village.road == massif_structures::village::RoadType::Dirt {
-                    tools.village.road = massif_structures::village::RoadType::Theme;
-                }
-                if let Some((id, Recipe::Village { pack, theme, centre, size, params, seed })) = &picked
-                    && (*pack != t.pack || *theme != t.name)
-                {
-                    use massif_structures::village::RoadType;
-                    // A pack's roads where it has its own; the game's
-                    // themes have none.
-                    let road = match (t.pack.is_empty(), params.road) {
-                        (true, RoadType::Theme) => RoadType::Dirt,
-                        (false, RoadType::Dirt) => RoadType::Theme,
-                        (_, r) => r,
-                    };
-                    let params = massif_structures::village::Params { road, counts: Vec::new(), ..params.clone() };
-                    tools.structure.rt.regenerate(*id, Recipe::Village { pack: t.pack.clone(), theme: t.name.clone(), centre: *centre, size: *size, params, seed: *seed });
-                }
-            }
+    if crate::settlements_ui::laying(tools) {
+        crate::settlements_ui::read_picked(tools);
+        if let Some(step) = crate::settlements_ui::layout_in(tools, &tools.settle.village_pack)
+            .and_then(|l| l.step(tools.settle.step.as_deref()?).cloned())
+        {
+            ui.label(egui::RichText::new(step.name).strong());
         }
-    });
-    if button(ui, theme::with_icon(Icon::FolderPlus, tr!("Add a pack…"))).on_hover_text(tr!("A folder of schematics by theme and type: see Village packs in the guide")).clicked()
-        && let Some(dir) = rfd::FileDialog::new().set_title(tr!("A village pack")).pick_folder()
-        && !tools.village.packs.contains(&dir)
-    {
-        tools.village.packs.push(dir);
+        if !tools.settle.panel_visible && button(ui, tr!("Show village panel")).clicked() {
+            tools.settle.open_panel = true;
+        }
+        if button(ui, tr!("Place a structure")).clicked() {
+            tools.settle.laying = false;
+            tools.settle.step = None;
+            tools.settle.line.clear();
+            tools.structure.village = false;
+        }
+        return;
+    }
+    if !tools.settle.panel_visible && button(ui, theme::with_icon(Icon::Castle, tr!("Show village panel"))).clicked() {
+        tools.settle.open_panel = true;
     }
     // The other list folded away while a village is picked, so that its
     // settings come close under the list.
@@ -1161,7 +1299,8 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogu
                 });
             });
         });
-        checkbox(ui, &mut s.flatten, tr!("Flatten the land under it"));
+        checkbox(ui, &mut s.mirror, tr!("Mirror it"));
+        new_stand(ui, s);
         hint(ui, tr!("Placed on the land clicked, its bottom layer set into the ground."));
         hint(ui, tr!("Click on the map or in the 3D view to place it."));
     } else {
@@ -1193,8 +1332,13 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogu
                 }
             });
         });
-        if kind.flattens {
+        if kind.group == Group::Villages {
             checkbox(ui, &mut s.flatten, tr!("Flatten the land under its buildings"));
+        } else {
+            checkbox(ui, &mut s.mirror, tr!("Mirror it"));
+            if !matches!(kind.height, Height::Depth(_)) {
+                new_stand(ui, s);
+            }
         }
         match kind.height {
             Height::Depth(_) => hint(ui, tr!("Placed at the height set, under the column clicked: its halls are carved out of the rock.")),
@@ -1246,14 +1390,37 @@ pub fn settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, catalogu
     let placed: Vec<(u32, String, [i32; 3], [i32; 3])> = doc.dimension().structures.iter().map(|s| (s.id, s.name.clone(), s.min, s.max)).collect();
     if !placed.is_empty() {
         section(ui, Icon::Castle, tr!("Placed"));
+        let several = crate::structure_hand::group(doc, tools);
         well(ui, |ui| {
             for (id, name, min, max) in placed.iter().rev() {
-                let on = tools.structure.selected == Some(*id);
+                let on = tools.structure.selected == Some(*id) || several.contains(id);
                 let text = format!("{}  ·  {} {}", crate::i18n::tr_name(name), (min[0] + max[0]) / 2, (min[2] + max[2]) / 2);
                 if ui.add(egui::Button::selectable(on, text).frame_when_inactive(false).truncate()).clicked() {
                     tools.structure.selected = Some(*id);
                 }
             }
+        });
+    }
+}
+
+/// How a new one stands on the land, and what its foundation is made of.
+fn new_stand(ui: &mut Ui, s: &mut StructureSettings) {
+    ui.label(egui::RichText::new(tr!("The land under it")).small().weak());
+    if let Some(stand) = crate::structure_hand::stand_group(ui, "new land", s.stand(), s.levels(), crate::widgets::button_group) {
+        s.found = stand == Stand::Found;
+        // (One the game never flattens the land for leaves the choice of the
+        // others as it was.)
+        if s.levels() && !s.found {
+            s.flatten = stand == Stand::Level;
+        }
+    }
+    if s.found {
+        crate::widgets::well(ui, |ui| {
+            crate::widgets::row(ui, tr!("Foundation"), |ui| {
+                if let Some(m) = crate::structure_hand::material_combo(ui, "new foundation", &s.material) {
+                    s.material = m;
+                }
+            });
         });
     }
 }
@@ -1278,7 +1445,7 @@ pub fn own_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("MASSIF_STRUCTURES_DIR") {
         return Some(PathBuf::from(d));
     }
-    eframe::storage_dir("massif").map(|d| d.join("structures"))
+    crate::preview::storage_dir().map(|d| d.join("structures"))
 }
 
 fn is_schematic(p: &std::path::Path) -> bool {
@@ -1351,9 +1518,26 @@ fn structure_list(ui: &mut Ui, tools: &mut ToolState, catalogue: Option<Arc<mass
     let keys: Vec<String> = list.iter().map(|s| s.key.clone()).collect();
     let shown = tools.structure_sections.arrange(&keys);
     let mut note = None;
+    crate::widgets::search(ui, &mut tools.structure.search, tr!("Search structures"), f32::INFINITY);
+    ui.add_space(2.0);
+    let query = tools.structure.search.trim().to_owned();
+    let (mut found, mut picked) = (false, None);
     for (at, key) in shown.iter().enumerate() {
         let Some(sec) = list.iter().find(|s| s.key == *key) else { continue };
         if tools.structure_sections.is_hidden(key) {
+            continue;
+        }
+        // Searched, the sections with one found show those, open.
+        if !query.is_empty() {
+            let game: Vec<&'static Kind> = sec.game.iter().copied().filter(|k| answers(&query, &[k.name, crate::i18n::tr_name(k.name), &sec.title])).collect();
+            let files: Vec<PathBuf> = sec.files.iter().filter(|f| file_answers(f, &query, &sec.title)).cloned().collect();
+            if game.is_empty() && files.is_empty() {
+                continue;
+            }
+            found = true;
+            ui.label(egui::RichText::new(&sec.title).small().weak());
+            let cards = pick_cards(ui, tools, &game, &files, &catalogue);
+            picked = card_grid(ui, &cards).or(picked);
             continue;
         }
         let h = Header { key, icon: sec.icon, title: &sec.title, count: sec.game.len() + sec.files.len(), renamable: false, deletable: false, arrange: false };
@@ -1361,41 +1545,18 @@ fn structure_list(ui: &mut Ui, tools: &mut ToolState, catalogue: Option<Arc<mass
         if !tools.structure_sections.is_open(key) {
             continue;
         }
-        let lib = tools.structure.rt.library();
-        let version = lib.as_ref().map(|l| l.version.clone()).unwrap_or_default();
-        // A card for each: its picture (as the Asset Library's) and name.
-        let mut cards: Vec<PickCard> = Vec::new();
-        for k in &sec.game {
-            let on = !tools.structure.village && tools.structure.schematic.is_none() && k.id == tools.structure.kind;
-            // The game's own picture, else (a structure the game chosen
-            // lacks, or no game) the one shipped with the app.
-            let picture = lib.as_ref().filter(|l| vanilla::in_game(l, k)).and_then(|l| crate::structure_pictures::picture(ui.ctx(), &format!("game:{version}:{}", k.id), || Some(crate::structure_pictures::Subject::Game { kind: k, library: l.clone() }), catalogue.clone()));
-            let picture = picture.or_else(|| (lib.as_ref().is_none_or(|l| !vanilla::in_game(l, k))).then(|| crate::structure_pictures::bundled(ui.ctx(), k.id)).flatten());
-            // Greyed out when the game chosen is older than it.
-            let why = lib.as_ref().filter(|l| !vanilla::in_game(l, k)).map(|l| match vanilla::since(k) {
-                Some(since) => tr!("Not in Minecraft {version}, the game chosen in Blocks: it came with {since}.", version = l.version.clone(), since),
-                None => tr!("Not in Minecraft {version}, the game chosen in Blocks.", version = l.version.clone()),
-            });
-            cards.push(PickCard { picture, icon: Icon::Castle, name: crate::i18n::tr_name(k.name).to_owned(), on, why, pick: Pick::Game(k.id) });
-        }
-        for f in &sec.files {
-            let on = !tools.structure.village && tools.structure.schematic.as_ref() == Some(f);
-            let stamp = std::fs::metadata(f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            let picture = crate::structure_pictures::picture(ui.ctx(), &format!("file:{}:{stamp}", f.display()), || Some(crate::structure_pictures::Subject::File(f.clone())), catalogue.clone());
-            cards.push(PickCard { picture, icon: Icon::Box, name: schematic_name(f), on, why: None, pick: Pick::File(f.clone()) });
-        }
+        let cards = pick_cards(ui, tools, &sec.game, &sec.files, &catalogue);
         if cards.is_empty() {
             well(ui, |ui| hint(ui, tr!("No schematics here yet.")));
-        } else if let Some(pick) = card_grid(ui, &cards) {
-            tools.structure.village = false;
-            match pick {
-                Pick::Game(id) => {
-                    tools.structure.schematic = None;
-                    tools.structure.kind = id.to_owned();
-                }
-                Pick::File(f) => tools.structure.schematic = Some(f),
-            }
+        } else {
+            picked = card_grid(ui, &cards).or(picked);
         }
+    }
+    if !query.is_empty() && !found {
+        hint(ui, tr!("Nothing by that name."));
+    }
+    if let Some(pick) = picked {
+        take_in_hand(tools, pick);
     }
     ui.horizontal_wrapped(|ui| {
         if button(ui, theme::with_icon(Icon::LayoutGrid, tr!("Asset Library…"))).on_hover_text(tr!("Order, hide and rename these sections")).clicked() {
@@ -1424,9 +1585,79 @@ fn structure_list(ui: &mut Ui, tools: &mut ToolState, catalogue: Option<Arc<mass
     }
 }
 
+/// Whether one named so is what `query` looks for: each of its words in one
+/// of the names, whatever the case and the accents.
+pub(crate) fn answers(query: &str, names: &[&str]) -> bool {
+    let plain = |t: &str| -> String {
+        t.to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'à' | 'á' | 'â' | 'ã' | 'ä' => 'a',
+                'è' | 'é' | 'ê' | 'ë' => 'e',
+                'ì' | 'í' | 'î' | 'ï' => 'i',
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+                'ù' | 'ú' | 'û' | 'ü' => 'u',
+                'ç' => 'c',
+                'ñ' => 'n',
+                c => c,
+            })
+            .collect()
+    };
+    let names: Vec<String> = names.iter().map(|n| plain(n)).collect();
+    plain(query).split_whitespace().all(|w| names.iter().any(|n| n.contains(w)))
+}
+
+/// The same, of a schematic: by its file's name, and by the one it gives
+/// itself.
+pub(crate) fn file_answers(file: &std::path::Path, query: &str, section: &str) -> bool {
+    answers(query, &[&file_name_of(file), &schematic_name(file), section])
+}
+
+/// Take a structure of the list in hand: a click on the map places it.
+pub(crate) fn take_in_hand(tools: &mut ToolState, pick: Pick) {
+    tools.structure.village = false;
+    tools.settle.laying = false;
+    tools.settle.step = None;
+    match pick {
+        Pick::Game(id) => {
+            tools.structure.schematic = None;
+            tools.structure.kind = id.to_owned();
+        }
+        Pick::File(f) => tools.structure.schematic = Some(f),
+    }
+}
+
+/// The cards of some of the list.
+fn pick_cards(ui: &Ui, tools: &ToolState, game: &[&'static Kind], files: &[PathBuf], catalogue: &Option<Arc<massif_assets::Catalogue>>) -> Vec<PickCard> {
+    let lib = tools.structure.rt.library();
+    let version = lib.as_ref().map(|l| l.version.clone()).unwrap_or_default();
+    // A card for each: its picture (as the Asset Library's) and name.
+    let mut cards: Vec<PickCard> = Vec::new();
+    for k in game {
+        let on = !tools.structure.village && !tools.settle.laying && tools.structure.schematic.is_none() && k.id == tools.structure.kind;
+        // The game's own picture, else (a structure the game chosen
+        // lacks, or no game) the one shipped with the app.
+        let picture = lib.as_ref().filter(|l| vanilla::in_game(l, k)).and_then(|l| crate::structure_pictures::picture(ui.ctx(), &format!("game:{version}:{}", k.id), || Some(crate::structure_pictures::Subject::Game { kind: k, library: l.clone() }), catalogue.clone()));
+        let picture = picture.or_else(|| (lib.as_ref().is_none_or(|l| !vanilla::in_game(l, k))).then(|| crate::structure_pictures::bundled(ui.ctx(), k.id)).flatten());
+        // Greyed out when the game chosen is older than it.
+        let why = lib.as_ref().filter(|l| !vanilla::in_game(l, k)).map(|l| match vanilla::since(k) {
+            Some(since) => tr!("Not in Minecraft {version}, the game chosen in Blocks: it came with {since}.", version = l.version.clone(), since),
+            None => tr!("Not in Minecraft {version}, the game chosen in Blocks.", version = l.version.clone()),
+        });
+        cards.push(PickCard { picture, icon: Icon::Castle, name: crate::i18n::tr_name(k.name).to_owned(), on, why, pick: Pick::Game(k.id) });
+    }
+    for f in files {
+        let on = !tools.structure.village && !tools.settle.laying && tools.structure.schematic.as_ref() == Some(f);
+        let stamp = std::fs::metadata(f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let picture = crate::structure_pictures::picture(ui.ctx(), &format!("file:{}:{stamp}", f.display()), || Some(crate::structure_pictures::Subject::File(f.clone())), catalogue.clone());
+        cards.push(PickCard { picture, icon: Icon::Box, name: schematic_name(f), on, why: None, pick: Pick::File(f.clone()) });
+    }
+    cards
+}
+
 /// What a card of the Structure tool's list picks.
 #[derive(Clone)]
-enum Pick {
+pub(crate) enum Pick {
     Game(&'static str),
     File(PathBuf),
 }
@@ -1491,7 +1722,9 @@ fn card_grid(ui: &mut Ui, cards: &[PickCard]) -> Option<Pick> {
                     galley
                 };
                 ui.painter().galley(egui::pos2(name.center().x - text.size().x / 2.0, name.center().y - text.size().y / 2.0), text, ink);
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, c.on, &c.name));
+                // A picture to pick among others: an option of a list, not a
+                // button of words.
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, enabled, c.on, &c.name));
                 let resp = match &c.why {
                     Some(why) => resp.on_hover_text(why),
                     None if galley_cut(&c.name, w - 2.0 * PAD, ui) => resp.on_hover_text(&c.name),
@@ -1584,8 +1817,14 @@ pub fn draw(ctx: &egui::Context, painter: &egui::Painter, canvas: Rect, screen: 
     let area_rect = |r: massif_core::BlockRect| Rect::from_two_pos(screen((r.x0 as f32, r.z0 as f32)), screen((r.x1 as f32, r.z1 as f32)));
     let selected = tools.structure.selected;
     let gesture = tools.structure.rt.gesture();
+    // (Those carried show where they go, in their own blocks.)
+    let ours = crate::structure_hand::group(doc, tools);
+    let carried = matches!(gesture, Some(Gesture::Hand(d)) if !matches!(d, crate::structure_hand::Drag::Lasso { .. }));
     // Those placed: their pieces' boxes, faint, their outline, named.
     for s in &doc.dimension().structures {
+        if ours.contains(&s.id) && (carried || ours.len() > 1) {
+            continue;
+        }
         let outline = area_rect(footprint(s));
         if !outline.intersects(canvas) {
             continue;
@@ -1611,6 +1850,12 @@ pub fn draw(ctx: &egui::Context, painter: &egui::Painter, canvas: Rect, screen: 
             }
         }
     }
+    if !ours.is_empty() || matches!(gesture, Some(Gesture::Hand(_))) {
+        crate::structure_hand::draw(painter, &pal, &|p, _| Some(screen(p)), doc, tools);
+        if matches!(gesture, Some(Gesture::Hand(_))) {
+            return;
+        }
+    }
     // A drag under way: the rectangle it covers.
     let drawn = match &gesture {
         Some(Gesture::Place { from, to }) if tools.structure.village => {
@@ -1634,7 +1879,7 @@ pub fn draw(ctx: &egui::Context, painter: &egui::Painter, canvas: Rect, screen: 
     }
     // What a click would place, where no structure is under the pointer.
     let Some((x, z)) = hover else { return };
-    if hit(doc, selected, x, z).is_some() {
+    if hit(doc, selected, x, z).is_some() || tools.structure.rt.rests() {
         return;
     }
     if tools.structure.village {
@@ -1651,8 +1896,10 @@ pub fn draw(ctx: &egui::Context, painter: &egui::Painter, canvas: Rect, screen: 
     if boxes.is_empty() {
         return;
     }
-    let fill = accent.gamma_multiply(0.15);
-    let line = Stroke::new(1.0, accent);
+    // Its blocks shown, its outline is enough.
+    let there = tools.structure_ghost.shows(doc, &tools.structure.asked(x, z));
+    let fill = accent.gamma_multiply(if there { 0.0 } else { 0.15 });
+    let line = Stroke::new(1.0, accent.gamma_multiply(if there { 0.0 } else { 1.0 }));
     let mut all: Option<BBox> = None;
     for b in boxes.iter() {
         let r = rect_of(b, x, z);
@@ -1778,6 +2025,25 @@ pub struct VillageJob {
     pub recipe: Recipe,
     pub mask: Option<Arc<massif_core::selection::Selection>>,
     pub replace: Option<u32>,
+    /// The village of the Village tool it builds (and that owns what is
+    /// built), if any.
+    pub village: Option<u32>,
+    /// The districts of that village with a pack of their own, built in
+    /// the same step.
+    pub parts: Vec<VillagePart>,
+    /// The structures its districts built with a pack they no longer have,
+    /// taken away in the same step.
+    pub remove: Vec<u32>,
+}
+
+/// A district of a village built with a pack of its own (`recipe`) inside
+/// `mask`, in place of `replace`.
+#[derive(Debug, Clone)]
+pub struct VillagePart {
+    pub district: u32,
+    pub recipe: Recipe,
+    pub mask: Option<Arc<massif_core::selection::Selection>>,
+    pub replace: Option<u32>,
 }
 
 impl Default for VillageSettings {
@@ -1809,7 +2075,8 @@ pub struct VillageInner {
     errors: Vec<String>,
     /// What the packs' check found, file by file.
     problems: Vec<massif_structures::village::Problem>,
-    pending: Option<VillageJob>,
+    /// The villages asked for and not begun, in turn: one job a village.
+    pending: std::collections::VecDeque<VillageJob>,
     busy: bool,
     note: Option<String>,
 }
@@ -1827,7 +2094,9 @@ impl VillageRuntime {
             let mut all = massif_structures::village::built_in();
             let mut errors = Vec::new();
             let mut problems = Vec::new();
-            for p in packs {
+            // Never an older copy of one of Massif's own packs, whose names
+            // would hide the current one's.
+            for p in packs.iter().filter(|p| !crate::settlements_ui::is_stale_builtin(p)) {
                 match massif_structures::village::read_pack_checked(p) {
                     Ok(r) => {
                         all.extend(r.themes);
@@ -1849,32 +2118,44 @@ impl VillageRuntime {
         if inner.busy {
             return None;
         }
-        let job = inner.pending.take()?;
+        let job = inner.pending.pop_front()?;
         inner.busy = true;
         Some(job)
     }
 
     pub fn is_busy(&self) -> bool {
         let inner = self.lock();
-        inner.busy || inner.pending.is_some()
+        inner.busy || !inner.pending.is_empty()
     }
 
     /// The village asked for, not taken yet.
     pub fn peek_pending(&self) -> Option<VillageJob> {
         let inner = self.lock();
-        if inner.busy { None } else { inner.pending.clone() }
+        if inner.busy { None } else { inner.pending.front().cloned() }
     }
 
-    /// The village asked for cannot be built: say why.
+    /// The village asked for next cannot be built: say why (those after
+    /// it are built in turn).
     pub fn drop_pending(&self, note: Option<String>) {
         let mut inner = self.lock();
-        inner.pending = None;
+        inner.pending.pop_front();
         inner.note = note;
     }
 
-    /// Build `job` (in place of any asked for before and not begun).
+    /// Build `job` once those asked for before are built (in place of one
+    /// of the same village asked for and not begun).
     pub fn ask(&self, job: VillageJob) {
-        self.lock().pending = Some(job);
+        let mut inner = self.lock();
+        match inner.pending.iter_mut().find(|j| j.village == job.village) {
+            Some(j) => *j = job,
+            None => inner.pending.push_back(job),
+        }
+    }
+
+    /// The villages asked for and not begun, in turn (for tests).
+    #[cfg(test)]
+    pub fn queued(&self) -> Vec<Option<u32>> {
+        self.lock().pending.iter().map(|j| j.village).collect()
     }
 
     /// The last note and the packs' errors (for tests).

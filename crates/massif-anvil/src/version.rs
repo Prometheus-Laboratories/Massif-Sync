@@ -16,9 +16,9 @@
 //!
 //! From 1.18 on, a chunk is written as the version itself writes it, its
 //! data version its own, so that the game loads it without upgrading it:
-//! the shape of chunks has not changed since (the keys of 26.3's
-//! `SerializableChunkData` are 1.18's), only the names of blocks and
-//! biomes have. Every block of every release from 1.18.2 to 26.4 is listed
+//! the shape of chunks has hardly changed since (the keys of 26.4's
+//! `SerializableChunkData` are 1.18's but for `status`, `Status` before,
+//! and the biomes, one a block), only the names of blocks and biomes have. Every block of every release from 1.18.2 to 26.4.1 is listed
 //! with the release that brought it (`blocks.txt`, from the client jars and
 //! the wiki), and so is every biome: a block or a biome the version does not
 //! have becomes the closest it has, and blocks renamed since (grass, chain)
@@ -51,6 +51,7 @@ pub struct Target {
 /// Releases and their data versions, newest first. Versions newer than
 /// these are read from the game itself when it is installed.
 pub const RELEASES: &[(&str, i32)] = &[
+    ("26.4.1", 5141),
     ("26.4", 5136),
     ("26.3", 5023),
     ("26.2", 4903),
@@ -225,6 +226,20 @@ impl Target {
         FORMATS.iter().find(|(since, _)| self.data_version >= *since).map_or(8, |f| f.1)
     }
 
+    /// The key of a chunk's status: `Status`, `status` in 26.4 (its
+    /// `MoveNoiseBiomesFix`, data version 5116), which takes a chunk without
+    /// it for a missing one and makes the land anew in its place.
+    pub fn status_key(&self) -> &'static str {
+        if self.data_version >= 5116 { "status" } else { "Status" }
+    }
+
+    /// Whether a section holds a biome for each of its 4,096 blocks (26.4,
+    /// data version 5116) rather than for each cell of 4 × 4 × 4: the game
+    /// drops a chunk with the wrong number of them.
+    pub fn biome_per_block(&self) -> bool {
+        self.data_version >= 5116
+    }
+
     /// The status of a finished chunk, as the version writes it.
     /// The version chunks are written as. 26.4 keeps a biome per block: its
     /// chunks are written as 26.3's and the game converts them as it loads
@@ -325,6 +340,69 @@ impl Target {
         blocks().get(short).is_some_and(|&since| since <= self.data_version)
     }
 
+    /// The block entity the version keeps for the block `name` (as it writes
+    /// it), by its id; `None` for a block with none. Read from 26.3's own
+    /// blocks. Without one written, the game makes it only when something
+    /// asks the block for it: until then a chest, a bell or a banner is
+    /// there, but not drawn.
+    pub fn block_entity(&self, name: &str) -> Option<&'static str> {
+        let short = name.strip_prefix("minecraft:")?;
+        let ends = |s: &str| short.ends_with(s);
+        Some(match short {
+            "barrel" => "minecraft:barrel",
+            "beacon" => "minecraft:beacon",
+            "bee_nest" | "beehive" => "minecraft:beehive",
+            "bell" => "minecraft:bell",
+            "blast_furnace" => "minecraft:blast_furnace",
+            "brewing_stand" => "minecraft:brewing_stand",
+            "calibrated_sculk_sensor" => "minecraft:calibrated_sculk_sensor",
+            "campfire" | "soul_campfire" => "minecraft:campfire",
+            "chest" => "minecraft:chest",
+            "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
+            "command_block" | "chain_command_block" | "repeating_command_block" => "minecraft:command_block",
+            "comparator" => "minecraft:comparator",
+            "conduit" => "minecraft:conduit",
+            "crafter" => "minecraft:crafter",
+            "creaking_heart" => "minecraft:creaking_heart",
+            "daylight_detector" => "minecraft:daylight_detector",
+            "decorated_pot" => "minecraft:decorated_pot",
+            "dispenser" => "minecraft:dispenser",
+            "dropper" => "minecraft:dropper",
+            "enchanting_table" => "minecraft:enchanting_table",
+            "end_gateway" => "minecraft:end_gateway",
+            "end_portal" => "minecraft:end_portal",
+            "ender_chest" => "minecraft:ender_chest",
+            "furnace" => "minecraft:furnace",
+            "hopper" => "minecraft:hopper",
+            "jigsaw" => "minecraft:jigsaw",
+            "jukebox" => "minecraft:jukebox",
+            "lectern" => "minecraft:lectern",
+            "potent_sulfur" => "minecraft:potent_sulfur",
+            "sculk_catalyst" => "minecraft:sculk_catalyst",
+            "sculk_sensor" => "minecraft:sculk_sensor",
+            "sculk_shrieker" => "minecraft:sculk_shrieker",
+            "smoker" => "minecraft:smoker",
+            "spawner" => "minecraft:mob_spawner",
+            "structure_block" => "minecraft:structure_block",
+            "suspicious_gravel" | "suspicious_sand" => "minecraft:brushable_block",
+            "trapped_chest" => "minecraft:trapped_chest",
+            "trial_spawner" => "minecraft:trial_spawner",
+            "vault" => "minecraft:vault",
+            _ if ends("copper_chest") => "minecraft:chest",
+            _ if ends("copper_golem_statue") => "minecraft:copper_golem_statue",
+            _ if ends("_shelf") => "minecraft:shelf",
+            _ if ends("shulker_box") => "minecraft:shulker_box",
+            _ if ends("_banner") => "minecraft:banner",
+            // 26.3's beds are blocks like others.
+            _ if ends("_bed") && self.data_version < 5023 => "minecraft:bed",
+            // (Hanging signs came with one of their own.)
+            _ if ends("_hanging_sign") => "minecraft:hanging_sign",
+            _ if ends("_sign") => "minecraft:sign",
+            _ if ends("_skull") || ends("_head") && short != "piston_head" => "minecraft:skull",
+            _ => return None,
+        })
+    }
+
     /// The biome a version writes for `id`: itself, or from 1.18 on the
     /// closest biome the version has (plains for one it has nothing like).
     pub fn biome<'a>(&self, id: &'a str) -> &'a str {
@@ -405,7 +483,7 @@ impl Target {
 }
 
 /// The newest release whose blocks and biomes are all listed.
-const NEWEST_LISTED: i32 = 5136;
+const NEWEST_LISTED: i32 = 5141;
 
 /// Every block from 1.18.2 on, by its id without `minecraft:`, with the
 /// data version that brought it (0 for those of 1.18.2).
@@ -567,7 +645,7 @@ const NEWER_BLOCKS: &[(&str, i32, &str)] = &[
     ("calcite_stairs", 5136, "minecraft:diorite_stairs"),
     ("calcite_wall", 5136, "minecraft:diorite_wall"),
     ("chiseled_packed_ice", 5136, "minecraft:packed_ice"),
-    ("chiseled_soulshale", 5136, "minecraft:soulshale"),
+    ("chiseled_soulshale", 5136, "minecraft:soul_soil"),
     ("ice_crystal", 5136, "minecraft:air"),
     ("icicle", 5136, "minecraft:air"),
     ("packed_ice_brick_slab", 5136, "minecraft:prismarine_brick_slab"),
@@ -813,6 +891,7 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0].data_version >= w[1].data_version));
         assert_eq!(Target::release("1.19.4").unwrap().full_status(), "full");
         assert_eq!(Target::release("1.20.1").unwrap().full_status(), "minecraft:full");
+        assert_eq!((Target::release("26.3").unwrap().status_key(), Target::release("26.4").unwrap().status_key()), ("Status", "status"));
         assert_eq!(Target::release("1.16.5").unwrap().heights(-64, 320), (0, 256));
         assert_eq!(Target::release("1.20.1").unwrap().heights(-64, 320), (-64, 320));
     }
@@ -875,6 +954,17 @@ mod tests {
         assert!(!v("1.20.6").has_block("crafter") && v("1.21").has_block("crafter"));
         assert!(!v("26.1.2").has_block("sulfur") && v("26.2").has_block("sulfur") && !v("26.2").has_block("poplar_log"));
         // Renamed blocks go by the version's name, their properties kept.
+        // 26.4's, and what they become before.
+        for name in ["26.4", "26.4.1"] {
+            assert_eq!(v(name).pack_format(), 129);
+            assert_eq!(v(name).block("minecraft:packed_ice_bricks"), ("minecraft:packed_ice_bricks", true));
+            assert_eq!(v(name).biome("minecraft:ice_caves"), "minecraft:ice_caves");
+        }
+        assert_eq!(v("26.3").block("minecraft:packed_ice_bricks").0, "minecraft:packed_ice");
+        assert_eq!(v("26.3").block("minecraft:chiseled_soulshale").0, "minecraft:soul_soil");
+        assert_eq!(v("26.3").block("minecraft:icicle").0, "minecraft:air");
+        assert_eq!(v("1.18.2").block("minecraft:polished_calcite_brick_wall").0, "minecraft:diorite_wall");
+        assert_eq!(v("26.3").biome("minecraft:ice_caves"), "minecraft:dripstone_caves");
         assert_eq!(v("1.21.11").block("minecraft:grass"), ("minecraft:short_grass", true));
         assert_eq!(v("1.21.11").block("minecraft:chain"), ("minecraft:iron_chain", true));
         assert_eq!(v("1.21.8").block("minecraft:iron_chain"), ("minecraft:chain", true));
@@ -916,6 +1006,11 @@ mod tests {
                 let (got, _) = target.block(&name);
                 let got = got.strip_prefix("minecraft:").unwrap();
                 assert!(got == "air" || target.has_block(got), "{}: {short} became {got}", target.name);
+            }
+            for &(short, since, older) in NEWER_BLOCKS {
+                let older = older.strip_prefix("minecraft:").unwrap();
+                let named = blocks().contains_key(older) || RENAMED_BLOCKS.iter().any(|r| r.0 == older);
+                assert!(older == "air" || named, "{short} (since {since}) becomes {older}, no block of any release");
             }
             for &(old, ..) in RENAMED_BLOCKS {
                 let old = format!("minecraft:{old}");

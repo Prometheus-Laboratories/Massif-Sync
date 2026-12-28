@@ -102,6 +102,18 @@ pub struct Variant {
     pub weight: f32,
     /// A watermill: it stands by water.
     pub water: bool,
+    /// The tags of the zones it is built in only ("rich", "harbour"): none,
+    /// anywhere but where its type has variants of the zone's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<String>,
+    /// Built once at most in a village (a pool of churches drawn without
+    /// one twice).
+    #[serde(default)]
+    pub unique: bool,
+    /// How rich a house it is: −1 poor, 0 middle, 1 rich (the manifest's
+    /// `"wealth": "poor" | "middle" | "rich"`); none: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wealth: Option<i8>,
 }
 
 impl Variant {
@@ -119,6 +131,21 @@ pub struct FieldSpec {
     pub crops: Vec<String>,
 }
 
+/// How many of a type a village has, by a rule of its pack: `count`
+/// (least and most, drawn with the village's seed), plus one for every
+/// `per` buildings it holds; only for a village of `min_village_size`
+/// buildings or more (and `max_village_size` or fewer), and then only by
+/// `chance` (0–1). A type's rules add up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CountRule {
+    pub count: [u32; 2],
+    pub chance: f32,
+    pub min_village_size: u32,
+    #[serde(default)]
+    pub max_village_size: Option<u32>,
+    pub per: Option<u32>,
+}
+
 /// A type of building of a theme: its share of the buildings, its rules,
 /// its schematics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,6 +154,12 @@ pub struct BuildingType {
     pub share: f32,
     /// At most this many in a district.
     pub max: Option<u32>,
+    /// At most this many in a village.
+    #[serde(default)]
+    pub max_village: Option<u32>,
+    /// How many a village has, by its pack's rules (none: by its share).
+    #[serde(default)]
+    pub rules: Vec<CountRule>,
     /// Placed near the middle of its district.
     pub centre: bool,
     /// Placed near the edge of the village.
@@ -135,6 +168,9 @@ pub struct BuildingType {
     pub near: Option<String>,
     /// On the highest plots (a manor).
     pub high_ground: bool,
+    /// In the middle of the first square (a fountain), rather than on a
+    /// plot: `"place": "middle"`.
+    pub middle: bool,
     /// A field beside each (a farm).
     pub field: Option<FieldSpec>,
     pub variants: Vec<Variant>,
@@ -145,6 +181,13 @@ impl BuildingType {
     /// a well, a stall or a mill).
     pub fn is_dwelling(&self) -> bool {
         !matches!(self.name.as_str(), "well" | "market" | "mill" | "watchtower" | "walls" | "props")
+    }
+
+    /// Whether its buildings keep a garden behind them: the houses, not
+    /// the centre's landmarks (a church, a town hall), the fields' nor
+    /// those at the village's edge (a stable, a manor).
+    pub fn has_garden(&self) -> bool {
+        self.is_dwelling() && !self.centre && !self.middle && !self.edge && self.field.is_none()
     }
 
     /// Whether villagers live in it.
@@ -197,11 +240,42 @@ pub struct Theme {
     pub foundation: i32,
     /// Villagers in each house.
     pub villagers: u32,
+    /// The steps of its layout (format v1), if its pack declares them: none,
+    /// a village laid in its style with nothing asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<super::layout::Layout>,
+    /// The paving of its squares and of the streets near them, if it has
+    /// one (`roads.square`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paving: Option<Paving>,
+    /// Flower beds and bushes against its buildings' walls, moss round them.
+    #[serde(default)]
+    pub gardens: bool,
+    /// The land of its villages laid out from its steps: their gardens,
+    /// their fields, the ground between (`"land"` in its manifest); none
+    /// (`"land": false`): left as it is.
+    #[serde(default)]
+    pub land: Option<super::land::LandStyle>,
+}
+
+/// A pack's paving: its blocks on the squares, then along the streets out
+/// of them for `reach` blocks from a square's middle, fading into the
+/// roads' own blocks over `fade` more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Paving {
+    pub style: RoadStyle,
+    pub reach: i32,
+    pub fade: i32,
 }
 
 impl Theme {
     pub fn kind(&self, name: &str) -> Option<&BuildingType> {
         self.types.iter().find(|t| t.name == name)
+    }
+
+    /// How wide its squares are: its paving's width, else nine blocks.
+    pub fn square_width(&self) -> i32 {
+        self.paving.as_ref().map_or(9, |p| p.style.width).clamp(5, 31)
     }
 
     pub fn prop(&self, name: &str) -> &[Variant] {
@@ -233,6 +307,10 @@ pub fn built_in() -> Vec<Theme> {
         prop_rules: default_props(),
         foundation: 1,
         villagers: 0,
+        layout: None,
+        paving: None,
+        gardens: false,
+        land: None,
     };
     let dirt = [("minecraft:dirt_path", 4), ("minecraft:coarse_dirt", 1)];
     vec![
@@ -347,6 +425,19 @@ pub fn plan_of(path: &Path) -> Result<Plan, String> {
             }
         }
     }
+    // Panes, bars, fences and walls joined to what stands beside them, as
+    // the game joins them at the first update: whatever states they were
+    // saved with (none, from a script; or wrong ones, a pane running into
+    // its wall).
+    if blocks.iter().any(|b| massif_core::connect::joining(&b.1)) {
+        let mut states: std::collections::HashMap<[i32; 3], String> = blocks.iter().map(|b| (b.0, b.1.clone())).collect();
+        massif_core::connect::connect(&mut states);
+        for b in &mut blocks {
+            if let Some(s) = states.remove(&b.0) {
+                b.1 = s;
+            }
+        }
+    }
     Ok(Plan { size, blocks, entities })
 }
 
@@ -389,6 +480,9 @@ struct FileSpec {
     water: Option<bool>,
     /// Its door's lower half, when the schematic has none to find.
     door: Option<[i32; 3]>,
+    zones: Option<Vec<String>>,
+    unique: Option<bool>,
+    wealth: Option<i8>,
 }
 
 fn file_spec(spec: Option<&serde_json::Value>, file: &Path) -> FileSpec {
@@ -399,6 +493,14 @@ fn file_spec(spec: Option<&serde_json::Value>, file: &Path) -> FileSpec {
         entrance: f.and_then(|f| f.get("entrance")).and_then(|v| v.as_str()).and_then(Side::parse),
         weight: f.and_then(|f| f.get("weight")).and_then(|v| v.as_f64()).map(|v| v.max(0.0) as f32),
         water: f.and_then(|f| f.get("water")).and_then(|v| v.as_bool()),
+        zones: f.and_then(|f| f.get("zones")).map(|z| strings(Some(z))),
+        unique: f.and_then(|f| f.get("unique")).and_then(|v| v.as_bool()),
+        wealth: f.and_then(|f| f.get("wealth")).and_then(|v| v.as_str()).and_then(|w| match w {
+            "poor" => Some(-1),
+            "middle" => Some(0),
+            "rich" => Some(1),
+            _ => None,
+        }),
         door: f.and_then(|f| f.get("door")).and_then(|v| v.as_array()).and_then(|a| Some([a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32, a.get(2)?.as_i64()? as i32])),
     }
 }
@@ -421,6 +523,9 @@ fn variant(file: &Path, spec: Option<&serde_json::Value>, sizes: &Sizes, foundat
         door_found: found.is_some(),
         weight: fs.weight.unwrap_or(1.0),
         water: fs.water.unwrap_or(stem.contains("water")),
+        zones: fs.zones.unwrap_or_else(|| strings(spec.and_then(|s| s.get("zones")))),
+        unique: fs.unique.or_else(|| spec.and_then(|s| s.get("unique")).and_then(|v| v.as_bool())).unwrap_or(false),
+        wealth: fs.wealth,
     };
     Ok((v, plan))
 }
@@ -578,13 +683,47 @@ pub fn read_pack_checked(dir: &Path) -> Result<Read, String> {
                 },
             });
             let field = field.or_else(|| (name == "farm" && f("field").and_then(|v| v.as_bool()) != Some(false)).then(|| FieldSpec { size: [12, 24], crops: vec!["wheat".into(), "carrots".into(), "potatoes".into()] }));
+            // How many a village has: "rules", a list, or one rule given on
+            // the type itself ("count", "chance", "min_village_size", "per").
+            let mut rules = Vec::new();
+            let one = spec.filter(|s| s.get("count").is_some()).into_iter();
+            for (k, r) in f("rules").and_then(|r| r.as_array()).into_iter().flatten().chain(one).enumerate() {
+                let count = match r.get("count") {
+                    Some(serde_json::Value::Array(a)) => a.first().and_then(|v| v.as_u64()).zip(a.get(1).and_then(|v| v.as_u64())).map(|(a, b)| [a.min(b) as u32, a.max(b) as u32]),
+                    Some(v) => v.as_u64().map(|n| [n as u32, n as u32]),
+                    None => None,
+                };
+                let Some(count) = count else {
+                    problems.push(Problem { file: rel(&t), message: format!("rule {} of \"{name}\" has no \"count\" (a number, or [least, most]): it is left out", k + 1), serious: true });
+                    continue;
+                };
+                let chance = r.get("chance").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                if !(0.0..=1.0).contains(&chance) {
+                    problems.push(Problem { file: rel(&t), message: format!("a rule of \"{name}\" has a chance of {chance}, outside 0 to 1: it is held to it"), serious: false });
+                }
+                rules.push(CountRule {
+                    count,
+                    chance: chance.clamp(0.0, 1.0) as f32,
+                    min_village_size: r.get("min_village_size").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    max_village_size: r.get("max_village_size").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    per: r.get("per").and_then(|v| v.as_u64()).filter(|n| *n > 0).map(|n| n as u32),
+                });
+            }
+            let uniques = variants.iter().filter(|v| v.unique).count();
+            let most: u32 = rules.iter().map(|r| r.count[1]).sum();
+            if uniques > 0 && uniques == variants.len() && (most as usize) > uniques {
+                problems.push(Problem { file: rel(&t), message: format!("\"{name}\" may be asked for {most} times, but has {uniques} schematics built once each: a village has {uniques} at most"), serious: false });
+            }
             types.push(BuildingType {
                 share: f("share").and_then(|v| v.as_f64()).map_or(share, |v| v.max(0.0) as f32),
                 max: f("max").and_then(|v| v.as_u64()).map(|v| v as u32).or(max),
+                max_village: f("max_village").and_then(|v| v.as_u64()).map(|v| v as u32),
+                rules,
                 centre: f("centre").or_else(|| f("center")).and_then(|v| v.as_bool()).unwrap_or(centre),
                 edge: f("edge").and_then(|v| v.as_bool()).unwrap_or(edge),
                 near: f("near").and_then(|v| v.as_str()).map(str::to_owned).or(near.map(str::to_owned)),
                 high_ground: f("prefer").and_then(|v| v.as_str()).map_or(high, |p| p == "high_ground"),
+                middle: f("place").and_then(|v| v.as_str()) == Some("middle"),
                 field,
                 name,
                 variants,
@@ -614,6 +753,26 @@ pub fn read_pack_checked(dir: &Path) -> Result<Read, String> {
             },
             None => default_props(),
         };
+        let layout = get("layout").and_then(|l| super::layout::read(&l, &rel(&if own.as_ref().is_some_and(|m| m.get("layout").is_some()) { t.join("village.json") } else { dir.join("village.json") }), &mut problems));
+        // Its land: Massif's own, the parts the manifest names its.
+        let land = match get("land") {
+            Some(serde_json::Value::Bool(false)) => None,
+            Some(v) => {
+                let mut wrong = Vec::new();
+                let own = super::land::LandStyle::read(&v, &mut wrong);
+                problems.extend(wrong.into_iter().map(|message| Problem { file: "village.json".into(), message, serious: false }));
+                Some(own)
+            }
+            None => Some(super::land::LandStyle::default()),
+        };
+        // Variants for zones the layout does not have.
+        for ty in &types {
+            for v in &ty.variants {
+                for z in v.zones.iter().filter(|z| !layout.as_ref().is_some_and(|l| l.zone_tags().any(|t| t == z.as_str()))) {
+                    problems.push(Problem { file: rel(&v.file), message: format!("is for the zone \"{z}\", which the layout has no step for: it is never built"), serious: false });
+                }
+            }
+        }
         themes.push(Theme {
             name: own.as_ref().and_then(|m| m.get("name")).and_then(|n| n.as_str()).map_or_else(|| t.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), str::to_owned),
             pack: top.as_ref().and_then(|m| m.get("name")).and_then(|n| n.as_str()).map_or_else(|| pack_name.clone(), str::to_owned),
@@ -634,6 +793,14 @@ pub fn read_pack_checked(dir: &Path) -> Result<Read, String> {
             prop_rules,
             foundation,
             villagers: get("villagers").and_then(|v| v.as_u64()).map_or(1, |v| v.min(8) as u32),
+            layout,
+            paving: roads.as_ref().and_then(|r| r.get("square")).cloned().map(|v| Paving {
+                reach: v.get("reach").and_then(|r| r.as_i64()).map_or(14, |r| r.clamp(0, 200) as i32),
+                fade: v.get("fade").and_then(|r| r.as_i64()).map_or(12, |r| r.clamp(0, 200) as i32),
+                style: RoadStyle { width: v.get("width").and_then(|w| w.as_i64()).map_or(9, |w| w.clamp(5, 31) as i32), ..style(Some(v.clone()), 9) },
+            }),
+            gardens: get("gardens").and_then(|v| v.as_bool()).unwrap_or(false),
+            land,
         });
     }
     if themes.is_empty() {

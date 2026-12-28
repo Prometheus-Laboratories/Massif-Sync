@@ -107,9 +107,11 @@ fn the_structures_tool_as_a_user_drives_it() {
     h.get_by_label("Structures").click();
     h.run_steps(3);
     assert_eq!(h.state().tools.tool, Tool::Structure);
-    h.get_by_label("Plains").click();
+    // The village brush (the Village brush tool's, the game's Plains), as
+    // the Structures tool lists the game's villages as structures.
+    h.state_mut().tools.structure.village = true;
+    h.state_mut().tools.village.theme = (String::new(), "Plains".into());
     h.run_steps(3);
-    assert!(h.state().tools.structure.village);
     save(&mut h, "panel");
     // A click: a village of the size chosen, round the click.
     let p = map(&h).screen_of(spot.0 as f64, spot.1 as f64);
@@ -173,33 +175,6 @@ fn the_structures_tool_as_a_user_drives_it() {
     h.run_steps(2);
     let massif_structures::placed::Recipe::Village { params, .. } = crate::structure_tool::recipe_of(&h.state().doc.dimension().structures[0]).unwrap() else { panic!("a village") };
     assert_eq!(params.road, massif_structures::village::RoadType::Dirt);
-    // Another theme picked in the list while it is selected (a pack's,
-    // which needs no game files): built again of that theme, without
-    // drawing it again.
-    let packs = std::env::temp_dir().join(format!("massif-drive-pack-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&packs);
-    let pack = massif_structures::village::testpack::write_pack(&packs).unwrap();
-    h.state_mut().tools.village.packs = vec![pack];
-    let id = h.state().doc.dimension().structures[0].id;
-    h.state_mut().tools.structure.selected = Some(id);
-    h.run_steps(5);
-    h.get_by_label("Plains (test boxes) · Plains").scroll_to_me();
-    h.run_steps(3);
-    h.get_by_label("Plains (test boxes) · Plains").click();
-    h.run_steps(2);
-    settle(&mut h, 120);
-    let s = h.state().doc.dimension().structures.clone();
-    let massif_structures::placed::Recipe::Village { theme, .. } = crate::structure_tool::recipe_of(&s[0]).unwrap() else { panic!("a village") };
-    let massif_structures::placed::Recipe::Village { pack, .. } = crate::structure_tool::recipe_of(&s[0]).unwrap() else { panic!("a village") };
-    assert_eq!((pack.as_str(), theme.as_str()), ("Plains (test boxes)", "Plains"));
-    assert_ne!(s[0].id, id, "built again");
-    h.run_steps(5);
-    save(&mut h, "other-theme");
-    h.state_mut().doc.undo();
-    h.state_mut().tools.village.packs.clear();
-    h.state_mut().tools.village.theme = (String::new(), "Plains".into());
-    let _ = std::fs::remove_dir_all(&packs);
-    h.run_steps(2);
     // A rectangle dragged on free land: a second village over it.
     let a = map(&h).screen_of(spot.0 as f64 - 260.0, spot.1 as f64 - 80.0);
     let b = map(&h).screen_of(spot.0 as f64 - 120.0, spot.1 as f64 + 40.0);
@@ -403,10 +378,10 @@ fn the_building_tool_changes_one_building() {
     click_on(&mut h, p, PointerButton::Primary);
     settle(&mut h, 120);
     assert_eq!(h.state().doc.dimension().structures.len(), 1);
-    // The Building tool, from the Tools panel.
-    h.get_by_label("Pack building").click();
+    // The Selection tool: a click on a house takes that house.
+    h.state_mut().tools.select(Tool::Selection);
     h.run_steps(3);
-    assert_eq!(h.state().tools.tool, Tool::Building);
+    assert_eq!(h.state().tools.tool, Tool::Selection);
     // A house of the village, clicked: selected.
     let house = |h: &Harness<'_, MassifApp>| h.state().doc.dimension().structures[0].pieces.iter().find(|p| p.template == "house" && p.key.is_some()).cloned().expect("a house");
     let first = house(&h);
@@ -419,15 +394,25 @@ fn the_building_tool_changes_one_building() {
     h.run_steps(4);
     assert_eq!(h.state().tools.building.selected, Some(key), "the house clicked is selected");
     save(&mut h, "selected");
+    // A double-click (past the time of a double-click since the first):
+    // the whole village; a click again, the house.
+    h.run_steps(4);
+    super::tests::double_click_on(&mut h, at);
+    h.run_steps(3);
+    assert_eq!((h.state().tools.structure.selected, h.state().tools.building.selected), (Some(h.state().doc.dimension().structures[0].id), None), "the whole village");
+    h.run_steps(4);
+    click_on(&mut h, at, PointerButton::Primary);
+    h.run_steps(4);
+    assert_eq!(h.state().tools.building.selected, Some(key), "the house again");
     let edits = |h: &Harness<'_, MassifApp>| match crate::structure_tool::recipe_of(&h.state().doc.dimension().structures[0]) {
         Some(Recipe::Village { params, .. }) => params.edits,
         _ => Vec::new(),
     };
     let piece = |h: &Harness<'_, MassifApp>| crate::building_tool::find(&h.state().doc, key).map(|(_, p)| p.clone());
-    // Shift R over the map: turned a quarter, about its middle.
+    // R over the map: turned a quarter, about its middle.
     h.event(egui::Event::PointerMoved(at));
     h.step();
-    h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
+    h.key_press(egui::Key::R);
     h.run_steps(2);
     settle(&mut h, 120);
     assert_eq!(edits(&h).first().map(|e| e.turn), Some(1), "turned");
@@ -534,7 +519,8 @@ fn a_selected_village_keeps_the_frame_light() {
 
 /// Tool Settings ▸ Structures picks from cards, each the structure's
 /// picture over its name, the one in hand in the accent; R over the map
-/// turns the structure in hand a quarter, Shift R back (MASSIF_SNAPSHOT_DIR:
+/// turns the structure in hand a quarter, Shift R back; a search shows
+/// those it finds (MASSIF_SNAPSHOT_DIR:
 /// the cards light and dark, and the outline turned).
 #[test]
 fn the_structure_picker_shows_cards_and_r_turns() {
@@ -580,31 +566,114 @@ fn the_structure_picker_shows_cards_and_r_turns() {
         if theme == ThemeChoice::Light {
             continue;
         }
-        // Shift R over the map: a quarter clockwise, Alt Shift R back; R
-        // still turns the light.
+        // R over the map: a quarter clockwise, Shift R back, the light left
+        // as it is; with another tool R turns the light.
         h.state_mut().tools.structure.turn = Some(0);
         look(&mut h, 0.0, 0.0, 10.0);
         let at = map(&h).screen_of(0.0, 0.0);
         h.event(egui::Event::PointerMoved(at));
-        h.step();
+        h.run_steps(2);
         let light = h.state().settings.light;
-        h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
-        h.run_steps(2);
-        assert_eq!(h.state().tools.structure.turn, Some(1), "turned clockwise");
-        h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
-        h.run_steps(2);
-        assert_eq!(h.state().tools.structure.turn, Some(2));
-        assert_eq!(h.state().settings.light, light, "Shift R turns the structure, not the light");
-        h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, egui::Key::R);
-        h.run_steps(2);
-        assert_eq!(h.state().tools.structure.turn, Some(1), "Alt Shift R turns it back");
+        for (back, turn) in [(false, 1), (false, 2), (true, 1)] {
+            h.key_press_modifiers(if back { Modifiers::SHIFT } else { Modifiers::NONE }, egui::Key::R);
+            h.run_steps(2);
+            assert_eq!(h.state().tools.structure.turn, Some(turn), "turned");
+            assert_eq!(h.state().settings.light, light, "R turns the structure, not the light");
+        }
+        h.state_mut().tools.select(Tool::Raise);
         h.key_press(egui::Key::R);
         h.run_steps(2);
         assert_eq!(h.state().tools.structure.turn, Some(1), "R leaves the structure");
         assert_ne!(h.state().settings.light, light, "R turns the light");
+        h.state_mut().tools.select(Tool::Structure);
+        // Searched: the one found alone, its section folded or not.
+        h.state_mut().tools.structure.search = "igl".into();
+        h.run_steps(4);
+        assert!(h.query_by_label("Igloo").is_some() && h.query_by_label("Witch hut").is_none(), "the one searched for alone");
+        h.state_mut().tools.structure.search.clear();
+        h.run_steps(2);
         settle(&mut h, 30);
         if let Some(dir) = &dir {
             h.render().unwrap().save(dir.join(format!("structure-turned-{tag}-{ppp}x.png"))).unwrap();
         }
     }
+}
+
+/// The Selection tool takes a structure placed with the Structures tool
+/// (here one of the user's schematics), alone of any village: a click
+/// selects it, a drag moves it, R turns it, ⌘C ⌘V copy and paste it,
+/// Delete takes it away; each a step to undo.
+#[test]
+fn the_selection_tool_moves_turns_copies_and_deletes_a_placed_schematic() {
+    let mut h = harness_with(ThemeChoice::Dark, 1.0);
+    h.run_steps(5);
+    let dir = std::env::temp_dir().join(format!("massif-sel-schem-{}", std::process::id()));
+    let root = massif_structures::village::medieval::write_medieval_pack(&dir).unwrap();
+    let well = root.join("well").join("well_1.nbt");
+    let spot = dry_spot(&h);
+    look(&mut h, spot.0 as f64, spot.1 as f64, 3.0);
+    {
+        let s = h.state_mut();
+        s.tools.tool = Tool::Structure;
+        s.tools.structure.village = false;
+        s.tools.structure.schematic = Some(well);
+        assert!(crate::structure_tool::click(&mut s.doc, &mut s.tools, spot.0, spot.1, false).is_some());
+    }
+    settle(&mut h, 60);
+    let placed = h.state().doc.dimension().structures.clone();
+    assert_eq!(placed.len(), 1, "the well placed");
+    let id = placed[0].id;
+    let at = |h: &Harness<'_, MassifApp>| match crate::structure_tool::recipe_of(&h.state().doc.dimension().structures[0]) {
+        Some(massif_structures::placed::Recipe::Schematic { at, turn, .. }) => (at, turn),
+        other => panic!("{other:?}"),
+    };
+    let (start, _) = at(&h);
+    h.state_mut().tools.select(Tool::Selection);
+    h.state_mut().tools.structure.selected = None;
+    h.run_steps(3);
+    // A click on it selects it.
+    let p = map(&h).screen_of(start[0] as f64 + 0.5, start[2] as f64 + 0.5);
+    click_on(&mut h, p, PointerButton::Primary);
+    h.run_steps(3);
+    assert_eq!(h.state().tools.structure.selected, Some(id), "selected with the Selection tool");
+    let shot = |h: &mut Harness<'_, MassifApp>, name: &str| {
+        if let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR") {
+            h.run_steps(5);
+            h.render().unwrap().save(std::path::Path::new(&dir).join(format!("selection-{name}.png"))).unwrap();
+        }
+    };
+    h.set_size(egui::vec2(1920.0, 1080.0));
+    h.run_steps(3);
+    let p = map(&h).screen_of(start[0] as f64 + 0.5, start[2] as f64 + 0.5);
+    shot(&mut h, "schematic-selected");
+    // Dragged: moved.
+    let q = map(&h).screen_of(start[0] as f64 + 12.5, start[2] as f64 + 0.5);
+    drag(&mut h, p, q);
+    settle(&mut h, 60);
+    let (moved, turn) = at(&h);
+    assert_eq!(moved[0], start[0] + 12, "moved by the drag");
+    // R: turned a quarter.
+    let id = h.state().doc.dimension().structures[0].id;
+    h.state_mut().tools.structure.selected = Some(id);
+    h.key_press(egui::Key::R);
+    settle(&mut h, 60);
+    let (_, turned) = at(&h);
+    assert_ne!(turned, turn, "turned");
+    // Copied and pasted where the pointer is: two.
+    let id = h.state().doc.dimension().structures[0].id;
+    h.state_mut().tools.structure.selected = Some(id);
+    h.event(egui::Event::Copy);
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(map(&h).screen_of(start[0] as f64 + 30.5, start[2] as f64 + 20.5)));
+    h.event(egui::Event::Paste(String::new()));
+    settle(&mut h, 60);
+    assert_eq!(h.state().doc.dimension().structures.len(), 2, "pasted");
+    shot(&mut h, "schematic-pasted");
+    // Deleted: one left.
+    h.state_mut().tools.structure.selected = Some(id);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(h.state().doc.dimension().structures.len(), 1, "deleted");
+    assert!(h.state().doc.dimension().structures.iter().all(|s| s.id != id));
+    let _ = std::fs::remove_dir_all(dir);
 }

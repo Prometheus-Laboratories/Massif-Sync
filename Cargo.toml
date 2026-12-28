@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.5.2"
+version = "1.6.1"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
@@ -31,6 +31,9 @@ thiserror = "2"
 log = "0.4"
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon"] }
 getrandom = "0.3"
+# The Noise protocol, for working on a map with others (`massif-app`'s
+# `team`): Apache-2.0 or MIT, its ciphers those of RustCrypto and dalek.
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
 # OpenEXR: float height maps and HDR renders (pure Rust, BSD-3-Clause).
 exr = { version = "1.74", default-features = false, features = ["rayon"] }
 
@@ -49,3 +52,11 @@ lto = "thin"
 # One unit: about 5 % less work everywhere (exporting a map measured), for
 # a longer build.
 codegen-units = 1
+
+# Massif Preview (tools/task.sh preview): the app to look at a change in, as
+# soon as it can be built. The release's optimisation of each crate, without
+# the work across crates that takes most of its build.
+[profile.preview]
+inherits = "release"
+lto = false
+codegen-units = 16

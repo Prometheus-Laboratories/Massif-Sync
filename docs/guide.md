@@ -28,11 +28,14 @@ Builds for Windows, macOS (Apple silicon and Intel) and Linux are on the [releas
 
 - **macOS**: move **Massif.app** to Applications. The builds are not signed: the first time, right-click Massif.app and choose **Open** (or run `xattr -dr com.apple.quarantine Massif.app` in Terminal).
 - **Windows**: run `Massif.exe`. If SmartScreen asks, choose **More info ▸ Run anyway**. Massif needs no installer; it registers its file icons for your user the first time it starts (see [In the Finder and Explorer](#in-the-finder-and-explorer)).
-- **Linux**: run the `massif` binary from the archive.
+- **Linux** (x86_64), three builds of the same files:
+  - **AppImage** (`Massif-X.Y.Z-x86_64.AppImage`): make it executable (`chmod +x`) and run it. One file, nothing installed; an update replaces that file.
+  - **Debian / Ubuntu** (`massif_X.Y.Z_amd64.deb`): open it, or `sudo apt install ./massif_X.Y.Z_amd64.deb`. It installs in `/opt/massif`, with `massif` on the path and Massif in the applications menu. Writing `/opt` needs the administrator, so Massif cannot replace itself: an update downloads the new `.deb` and opens it for the system to install. A beta's package is numbered `X.Y.Z~beta.N`, which Debian sorts before `X.Y.Z`.
+  - **Archive** (`Massif-X.Y.Z-linux-x86_64.tar.gz`): unpack it and run the `massif` binary; an update replaces that folder.
 
 Massif reads its blocks, textures and structures from **your own Minecraft Java**: the launcher's install is found by itself. Nothing of Minecraft ships with Massif. Without the game, Massif still works, with flat colours in place of textures; you can point it at a client jar in **File ▸ Game & mods…** (see [Mods and resource packs](#mods-and-resource-packs)).
 
-Massif tells you when a new version is out, once a day at most (see [New versions](#new-versions)); it never downloads or installs anything itself.
+From 1.6.0 on, this is the last time you install Massif by hand: it tells you when a new version is out, once a day at most, and replaces itself once you say so (see [New versions](#new-versions)). Keep it in a folder you can write in (Applications on a Mac, a folder of yours on Windows and Linux).
 
 > 📷 **Screenshot:** the macOS Finder's right-click menu on Massif.app with **Open** highlighted (first launch of an unsigned build).
 
@@ -239,7 +242,8 @@ The header of the map picks what it shows:
 
 - **Terrain**: each column in the colour of its terrain, shaded by the relief.
 - **Height**: the heights in a colour scale.
-- **Slope**: how steep the ground is, as the brush's slope filter measures it.
+- **Slope**: how steep the ground is, as the brush's slope filter measures it at a
+  Slope detail of 4.
 - **Biome**: the biome of each column, painted or automatic.
 - **Relief**: the land shaded as a relief map.
 - **True Colour**: the map as it will look in the game (see [True Colour](#true-colour)).
@@ -344,7 +348,7 @@ picture costs nothing a frame at any zoom.
 
 ## The tools
 
-The **Tools** panel holds every tool of the World side, a row for each theme. Hover one for its card: a little animation of what it does, then each gesture and key. The left button uses a tool, the right button does the opposite (lowers, rubs out, takes away). Tool Settings shows the options of the tool in hand, Brush Settings its brush. The keys are those out of the box; **Settings ▸ Keyboard** changes them (see [Controls](#controls)).
+The **Tools** panel holds every tool of the World side, a row for each theme. Hover one for its card: a little animation of what it does, then each gesture and key. The left button uses a tool, the right button does the opposite (lowers, rubs out, takes away). Tool Settings shows the options of the tool in hand, Brush Settings its brush; the (i) beside the tool's name in Tool Settings shows or hides what the tool does. The keys are those out of the box; **Settings ▸ Keyboard** changes them (see [Controls](#controls)).
 
 | Group | Tool | What it does |
 |---|---|---|
@@ -353,7 +357,7 @@ The **Tools** panel holds every tool of the World side, a row for each theme. Ho
 | | **Flatten** | Flatten to the height where the stroke starts. |
 | | **Set height** | Set the ground to the target height. |
 | | **Roughen** | Roughen the ground; right button: smoother. |
-| | **Road** | Click points: a road runs through them, Enter builds it. See [Roads](#roads). |
+| | **Path** | Click points: a path runs through them, Enter builds it. See [Paths](#paths). |
 | **Paint** | **Paint terrain** (⌥P) | Paint a terrain, or several mixed by a noise; right button: back to the map's own terrain. See [Painting terrain](#painting-terrain). |
 | | **Gradient brush** | Paint over the edge between two terrains: they blend through the gradient's bands. |
 | | **Paint biome** | Paint a biome; right button: back to automatic. |
@@ -476,10 +480,14 @@ what the map shows:
   water or land and each layer — shows by the pointer, and the one clicked
   becomes the filter. It is one shot: the brush is back in hand after, and
   Esc puts the eyedropper down.
-- **Slope**: above or below an angle. Slopes are the trend of the hillside
-  (a plane fitted over 9 × 9 columns), not the steps between single blocks;
-  the map and 3D views' Slope mode use the same measure (in 3D, a column's
-  walls take its colour too, as do they in Height and Biome).
+- **Slope**: above or below an angle. **Slope detail** is how far around each
+  column its slope is measured, 1 to 8 blocks. At 1, the first value, a plane
+  is fitted over 3 × 3 columns: every edge and step of the land counts, close
+  to what WorldPainter's brushes do. Higher, the slope is the trend of the
+  hillside, and its steps are left out; 4 (9 × 9 columns) is the measure of
+  the map and 3D views' Slope mode (in 3D, a column's walls take its colour
+  too, as do they in Height and Biome), and the one of the options set before
+  Slope detail was there, which keep it.
 - **Facing**: only the slopes turned a given way, give or take an angle —
   the side the sun lights, the side in the shade. A compass sets the
   direction (north up, as on the map); **Sun** and **Shade** take it from
@@ -504,6 +512,11 @@ what the map shows:
   **distance** it acts in full; a **soft edge** fades it out over that many
   blocks beyond. Both can be on at once: near the water but not on the
   path. With **Dry land** in Only on, it paints a ring of the shore.
+
+**Show on the map**, at the top of the options, shades the 2D map by all of
+them together: dark where the brush does nothing, tinted with the accent
+where it acts. It follows the options as you change them, and the map after
+each stroke.
 
 The options are read by squares of 4 × 4 tiles in parallel, each with the
 ring of columns around it its tests need, so that a brush of any size takes
@@ -566,9 +579,19 @@ terrain, a biome) sets it on that share of the columns, scattered.
 
 **Select by** picks columns over the whole map, as the brush filters read
 them: a terrain (the one picked in Terrain or Blocks), a band of heights, or
-slopes steeper or gentler than an angle. It combines with the selection as the
+slopes steeper or gentler than an angle, measured over their **Slope
+detail**. It combines with the selection as the
 mode buttons say, so "the grass between 70 and 90" is a Terrain selection,
 then a Height one with Intersect.
+
+**Sculpted blocks** shows when the map holds blocks sculpted in 3D, or read
+from a Minecraft world. **Remove in the selection** takes them away there
+(**Remove on the whole map** without a selection), one step to undo. **Above
+the ground**, what stands over the land goes, the buildings, overhangs and
+bumps, and what was dug under it stays; **All**, the caves and pits are filled
+again too, and the land is what the map's heights make it. Structures placed
+with the Structure tool and the objects of the layers are not sculpted blocks
+and stay.
 
 **Around blocks** lists blocks, structures, water, terrains or layers as the
 brushes' Keep away does, with a distance and a soft edge: **Grow around**
@@ -593,13 +616,13 @@ The **Sculpt terrain** group shapes the height of the ground, with the brush pic
 
 - **Raise / Lower**: the left button raises the ground under the brush, the right button lowers it, by the brush's intensity and shape. With a terrain stamp from the Brushes panel, one click stamps a peak (or carves a valley with the right button).
 
-The tools that lower the ground keep water where it was: land lowered beside a lake or a river under its level stops at that level rather than letting the water spread over it, and a pit dug inland stays dry (Flood fills it). Land lowered into the sea is the exception: the sea runs into it, so that digging into the sea deepens and widens it.
+The tools that lower the ground keep water where it was: land lowered beside a lake or a river under its level stops at that level rather than letting the water spread over it, and a pit dug inland stays dry (Flood fills it). Land lowered into the sea is the exception: the sea runs into it, so that digging into the sea deepens and widens it. So is an island: lowered under the level of the river or lake around it, it goes under that water, shore and all, so that an island can be taken out of a stream; land that the water does not ring, such as a river's bank, stops at its level as before.
 
 - **Smooth**: evens out the ground, block by block. Its strength and how far it reaches are in Tool Settings.
 - **Flatten**: levels the land to the height where the stroke starts (below).
 - **Set height**: sets the ground to the **Target height** of Tool Settings (the eyedropper beside it takes the height under the cursor).
 - **Roughen**: roughens the ground; the right button smooths it.
-- **Road**: a road graded into the land (see [Roads](#roads)).
+- **Path**: a path laid in a style and graded into the land (see [Paths](#paths)).
 
 Each stroke is one step to undo. Brushes run tile by tile in parallel, so a brush thousands of blocks across stays smooth. The same tools sculpt in 3D in the 3D Sculpt panel, where Raise / Lower pushes the surface along its slope into overhangs (see [3D Sculpt](#3d-sculpt)).
 
@@ -846,8 +869,8 @@ is worked out a square of 1,024 blocks at a time.
 distance: flat ground takes the first band, the steepest the last, and the
 bands between share the slopes in between, as WorldPainter's Slope Terrain
 Gradient plugin does. The slope is measured as the map's **Slope** view and
-the brush's slope filter measure it (the trend of the hillside over nine
-blocks), so the bands follow what the Slope view shows. In the editor,
+the brush's slope filter at a Slope detail of 4 measure it (the trend of the
+hillside over nine blocks), so the bands follow what the Slope view shows. In the editor,
 **Minimum slope** and **Maximum slope** bound the range: ground flatter than
 the minimum takes the first band, or is left as it is with **Flat ground ▸
 Untouched**; ground steeper than the maximum takes the last. Each band (and
@@ -1229,7 +1252,7 @@ exported. The right button rubs them out.
   other, rubbed out the same way. Escape drops it.
 
 The curve is a shape of its own in Massif's core (`massif_core::curve`), apart
-from the annotations: the River and Road tools are meant to follow one later,
+from the annotations: the River and Path tools are meant to follow one later,
 a river or a road laid along a curve drawn first.
 
 ### Base layers, sub-canopy and tree sizes
@@ -1361,8 +1384,14 @@ into `limestone_slab`, its black terracotta is Black Hardened Clay with a
 `black_hardened_clay_slab`. A slab by eighths from them wins over the game's
 half slab (stone is smoothed by eighths of limestone slab when Conquest is
 read). Only a block's own shapes count: a recipe that cuts sand into grass and
-sand layers makes another block, not sand's layers. A block without a piece
-stays whole. A piece only goes in the air or in still water over the top block
+sand layers makes another block, not sand's layers. The few blocks of the ground
+that neither the game nor Conquest has pieces of take another block's, which the
+mod's profile names (`stand_ins`): moss takes those of Light Green Sphagnum Moss,
+its nearest in colour, with whole blocks of it where the land is level with a
+block, so that the ground stays one colour; rooted dirt takes those of dirt. The
+page says so. Any other block without a piece stays whole, as moss, grass and
+dirt do in the game alone: the page, and the message after **Apply**, name the
+terrains of the map that stay so and how much of the ground they cover. A piece only goes in the air or in still water over the top block
 (in water it is waterlogged), never under an object, but for a trunk whose
 foot reaches down into the block under it (a mod's `down=true`, as Conquest
 Reforged's trees): it stands on the layers, its foot meeting them, as in
@@ -1371,7 +1400,15 @@ raised by a block (WorldPainter's offset of 1, which lifts Conquest trees over
 a cover's layer) stands on the layers too where the ground is laid in them,
 not a block over them, and a plant under its foot gives way to the layers. Under a ground cover's
 plants (or snow), the land keeps its height in layers or slabs and the plants
-stand on them, as on WorldPainter's layers.
+stand on them, as on WorldPainter's layers. Conquest Reforged's plants that sit on layers
+(they have a `layers` property) are one block high and written as high as the
+layers under them, whether those are the ground's own or a cover of layers
+painted under them (a WorldPainter map's: the plants no longer take the place
+of that cover's layers); a cover of them two blocks high, as WorldPainter
+needs it over layers, grows one plant. Importing a WorldPainter map makes such
+a cover a block thinner, one that mixes these plants with leaves, branches
+and bare ground too ([How close the export is to
+WorldPainter's](coming-from-worldpainter.md#how-close-the-export-is-to-worldpainters)).
 
 The **Smoothing** brush (Decor group) paints over the map's setting: **On**
 here, **Off** here, or **A slab** of your choice at the steps with its
@@ -1528,7 +1565,9 @@ at all, typed or picked from the game's blocks — with its colour on the map
 and the **opacity** it shows at, a **density** (the
 share of the painted ground where something grows), a **height** (cane and
 cactus 1 to 3 blocks), **only on soil** (grass, dirt, podzol, moss, mud:
-plants pop off sand and stone in the game) and **where** it grows:
+plants pop off sand and stone in the game; on a terrain that mixes rock
+with moss or grass, such as a mossy stone, they grow on its moss and grass
+blocks alone, and Populate lays its ground plants there) and **where** it grows:
 **Ground**, **Ground & water** (on dry ground and in water no deeper than
 the plant is high, rising out of it and waterlogged where its block can be:
 reeds by a river, one cover for the bank and the shallows), **Under water**
@@ -1607,6 +1646,13 @@ they are.
 
 ### Growing trees
 
+With Conquest Reforged read in Blocks, an object layer whose trees are
+made of the game's blocks has a button under its objects, **Use Conquest
+Reforged's blocks**: each of its trees is grown again in the mod's, where it
+stands, as one step to undo. Reading the mod never does it by itself;
+Populate, run again on the map, does it for the layers it lays, and can only
+be pressed once the mod is read.
+
 **Grow trees…**, in the Objects tool's settings and beside Add objects… in
 a layer's, grows trees from a few settings rather than reading them from
 files. It is the editor of the map's **species of trees**: start from a
@@ -1663,9 +1709,16 @@ on a patch of its ground (grass, or podzol under a conifer, its shadow
 on it), seen in perspective as in the World 3D view: a drag turns it, from above
 or from below, a right or middle drag (or a drag with Shift) moves it, the
 wheel brings it nearer, a double click brings it back. Above it,
-**Procedural** shows the tree as it grows before it is laid in blocks, its
-limbs as tapered tubes whose bark turns with them and its leaves as soft
-clumps; **Minecraft** and **Conquest** show its blocks of that set, each
+**Procedural** shows the tree as it grows before it is laid in blocks,
+drawn by the graphics card. Its trunk flares into buttresses where it meets
+the ground, and its limbs taper and join it smoothly. The bark of its species
+runs along the wood: an oak's ridges and fissures, a pine's plates turning
+orange up the trunk, a beech's smooth grey, a birch's white with dark marks
+and a black foot. Its leaves are lit through by the sun. It stands in a
+meadow whose grass sways in the wind (still when **Reduce motion** is on in
+Settings ▸ Accessibility), under a sky, with soft shadows on the tree and the
+ground. Without a graphics card, its limbs show as tapered tubes and its
+leaves as soft clumps. **Minecraft** and **Conquest** show its blocks of that set, each
 of its own model and textures as the game draws it (a whole block as a
 box, Conquest Reforged's branches, leaves and needles of their models,
 fences and walls joined), whatever the species' Block set (they follow it
@@ -1734,6 +1787,42 @@ The **Water** group holds three tools, which work at any height: the sea's level
 The **lava** setting of a new map, and the **Lava** ground cover, give lava in place of water. Water written to the world holds as the game holds it (see [Water in the game](#water-in-the-game)).
 
 ![Flood in hand: its Tool Settings beside the map](images/flood-tool.png)
+
+### Tree sheets and size classes
+
+**File ▸ Export Tree Sheet…** draws the species of up to three packs side
+by side as one picture, as a field guide's plate of trees: the generator's
+species (**Grown species**), the **Tree pack**'s sixteen kinds, or any
+object layer of the map (schematics imported, a Workshop tree pack
+installed). Each species stands as a group of its sizes on a thin ground
+line, one tree of each size class, with the class under each tree, its
+name in bold and its scientific name in italics when Massif knows it. The
+species are sorted into sections by family — **Conifers**, **Deciduous and
+broadleaf**, **Palms**, **Other trees** — when their names or leaves tell
+it, else by pack. Every tree is drawn three-quarters from the south-west,
+without perspective, each block of its model and textures (a mod's branches
+and leaf plates too, with its blocks loaded in **File ▸ Game & mods…**), in
+the game's light on their faces and the shadows the sun casts through the
+leaves, to the same scale (one block a metre), with a ten-metre scale bar
+at the top right. The sheet is a PNG 2400, 4800 or 9600 pixels wide, on a
+**Light** (cream) or **Dark** background; **Trees** shows **One per size
+class** of each species, and the subtitle says how many of the packs'
+trees that is, or **All** of them. The species of an imported layer are read from its objects' names,
+without the numbers, sizes and colours that tell its trees apart
+(`english_oak_autumnal_l_01` is an English oak).
+
+**Size classes** say how large a tree is, the same for every pack. **M** is
+a tree as large as the game's own oaks and spruces; each class up is about
+1.6 times the one below. A tree's size is its height above the ground, or
+three quarters of its crown's width when that is more (a broad oak counts
+as large as it looks):
+
+| Class | XS | S | M | L | XL | XXL | XXXL | 4XL | 5XL | 6XL |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Size, in blocks | under 3 | 3 to 4 | 5 to 8 | 9 to 14 | 15 to 24 | 25 to 39 | 40 to 64 | 65 to 104 | 105 to 169 | 170 and more |
+
+They are not the map's **tree sizes** (Bushes, Small, Medium and Large
+trees), which rank the trees of one layer among themselves for painting.
 
 ### Flood and drain
 
@@ -2022,46 +2111,103 @@ custom objects that stand in still water and can hold it (fences, slabs,
 stairs, leaves…) are written waterlogged, with no pocket of air. A world
 of lava is written as before.
 
-## Roads
+## Paths
 
-The **Road** tool (Sculpt terrain group) lays a road through points
-clicked on the 2D map and builds it into the land:
+The **Path** tool (Sculpt terrain group) lays a path in a style through
+points clicked on the 2D map or in the 3D views. It shows at once, in the
+blocks it will be made of, and nothing is placed until you build it:
 
-![The Road tool in hand: its Tool Settings beside the map](images/road-tool.png)
+![The Path tool in hand: its Tool Settings beside the map](images/road-tool.png)
 
-- **Click** on the map: where the road starts; each click after adds a
-  point at its end. A smooth curve runs through all of them.
-- **Drag a point** to move it; **drag the road** anywhere between two points
-  to add one there and move it. **Right-click** a point, or press
-  **Delete** (the point last taken hold of), to take it off.
-- **Build road** (or Enter) builds it, one undoable step; **Cancel** (or
-  Esc) drops it. The bar over the map says how long it is, the steepest it
-  climbs and how much of it is on bridges.
+- **Click** where the path starts, then where it goes; each click after adds
+  a point at its end. In 3D, dragging elsewhere still turns the view.
+- **Pull the path** anywhere to curve it: a point is added there and follows
+  the pointer. **Drag a point** to move it.
+- **Turn the wheel over a point** to bend the path rounder or sharper there;
+  **Bend of the point**, in Tool Settings, does it by the number.
+- **Click a point** to pick it: two handles show at the edges of the path.
+  **Drag one** to make the path wider or narrower there; it goes smoothly from
+  one point's width to the next one's. **Alt and the wheel** over a point do it
+  too, a block at a time, and so does **Width** under **Point 2 of 5**, in Tool
+  Settings. **Shift + click** picks several points, set together. **As wide as
+  the path** gives them back the path's own **Width**, which goes on moving
+  every point without one of its own.
+- **Undo** and **Redo** go through the changes to the path one by one.
+- **Right-click** a point, or press **Delete** (the point last taken hold
+  of), to take it off.
+- **Build path** (or Enter) builds it, one undoable step, just as shown;
+  **Cancel** (or Esc) drops it. The bar over the view says how long it is,
+  the steepest it climbs and how much of it is on bridges.
 
-Its settings, in Tool Settings: **Width** of the level way, **Banks** (how
-far its sides ease back into the land), **Steepest slope** (in percent:
-12 % climbs a block every eight), **Surface** and **Bridges over water**
-with the **Deck** they are made of.
+Its settings, in Tool Settings:
 
-- The road follows the land where the land is gentle. Where it is steeper
-  than the limit, the road cuts through the humps and fills the hollows,
-  halfway between, so that it never climbs steeper than the limit. Its two
-  ends meet the land as it is.
-- Across its width the road is level; past it, the banks blend back into
-  the land.
-- **Surface**: a trodden path, a gravel mix, a cobblestone mix, stone
-  bricks or a wooden deck (added to the map's terrains when a road is built
-  with them), any terrain of the map, the noise of the Paint tool, or the
-  ground left as it is. Nothing grows on the road (its ground cover goes),
-  and no object stands on it or along its edges.
-- **Over water**, with bridges, the road crosses on a deck one block thick,
-  a block above the water's surface, laid on a level of its own named
-  **Bridges** (added with the first bridge); the water and the bed stay under
-  it, and the road climbs down to the deck's height on either shore.
-  Without bridges, the road is built up a block over the water.
-- A **selection** holds the road: only what is selected changes, faded along
-  a feathered edge. The **brush filters** choose where its surface is
-  painted (only on grass, not above a height…); the grading ignores them.
+- **The style**, a button with its picture; a click opens the others:
+  Country, Town, Royal, Boardwalk, Forest, Flower, Desert, Snow, Garden
+  stones, Stone and Painted ground (below). Picking one sets its width and
+  its edges. A block your version of the game does not have is replaced by a
+  near one.
+- **Width** of the way, **Banks** (how far its sides ease back into the
+  land), **Steepest slope** (in percent).
+- **Curves**: **Angled** (right angles), **Straight** from point to point, or
+  **Curved**.
+- **Edges**: **Clean**, **Worn** or **Natural**, with ground spilt past them.
+- **Decoration** (**None**, **Some**, **A lot**): plants, bushes, rocks,
+  fences and benches of the style, always clear of the way.
+- **Lights** (**None**, **Few**, **Many**): lamps on alternate sides.
+- **Bridges over water**: a bridge in the style, its railings and piles;
+  without them, the path is built up a block over the water.
+- **Avoid trees**: the path goes round those in its way. Off, they are
+  cleared.
+- **Shuffle** draws its blocks and what stands beside it anew.
+
+**A style of your own** starts from any other: pick one, then **Duplicate to
+edit**. Its settings open under its name, with a stretch of it drawn from
+above in its own blocks, laid as Build would lay it. Three things to choose:
+
+- **Surface**: the blocks it is made of, each with its share. A click on a
+  block opens the others, the mods' too: search by name, or type an id.
+- **Edge**: on or off, and its blocks.
+- **Beside it**: what stands there and how often: rocks, hedges, fences,
+  benches, crates, blocks on one another, or a small **object** of yours (16
+  blocks a side at most), from the map or from a file, its south side turned
+  to the path. A click on one opens its blocks.
+
+**Wear, plants, lamps, steps, bridge** opens the rest: how the blocks are
+laid, how far in it is worn and to what, a line down its middle, the plants,
+the lamps and how far apart, the slabs and stairs it climbs by (each block's
+own, or the ones you choose), and the blocks of its bridges.
+
+**Rename** and the menu beside it (**Duplicate**…) do the rest: **Reset** puts
+it back as the style it was made from, **Delete** takes it off the map, both
+undoable like every change to it. A style is kept with the map; **Save to my
+library** keeps it for your other maps, and **Export** writes it to a file
+(`.massifpath`) to send, which **Import a style**, at the bottom of the styles,
+reads.
+
+**A path you have built never changes with its style.** It is blocks, like any
+other: only the path you are laying out and the ones built after follow a
+change. To give a built path the new look, undo it and build it again.
+
+A block of a mod that is not there is marked, and kept: it is written as it
+is, for the game that has it.
+
+It follows the land where the land is gentle; where it is steeper than the
+limit, it cuts through the humps and fills the hollows. It climbs each block
+by a row of slabs, or by stairs where it is steep. A path that crosses
+another joins it. It stops at a building, a village's road, its gardens and
+its fields, and runs through the flowers a village sows on the ground it
+leaves wild. A village built over a path, or built again with one across it,
+keeps it as it lies and joins its lanes to it. A **selection** holds it: only
+what is selected changes.
+
+**Painted ground** is the road of earlier versions: graded the same way and
+painted with a terrain rather than laid in blocks. Its **Surface** is a
+trodden path, a gravel mix, a cobblestone mix, stone bricks or a wooden deck
+(added to the map's terrains when a road is built with them), any terrain of
+the map, the noise of the Paint tool, or the ground left as it is. Over
+water, it crosses on a **Deck** one block thick, on a level of its own named
+**Bridges**. The **brush filters** choose where its surface is painted; the
+grading ignores them. Roads of maps made before stay as they are.
 
 ## Levels
 
@@ -2336,8 +2482,8 @@ rubbed out or repainted, before anything is exported.
 | Family | What it lays | As |
 |---|---|---|
 | Trees | The tree pack's species of each biome: oaks and birches in forests, birches, dark and pale oaks, cherry trees, spruces and firs in taigas (firs on snow), slender spruces on windswept hills, acacias in savannas, rainforest giants in jungles, willows in swamps; a forest with its clearings, plains with a clump here and there; bushes under some trees | Object layers (Oak and birch forest, Taiga forest, Big oaks…) and the Bushes sub-canopy layer |
-| Ground plants | Grass, tall grass, flowers in patches, ferns and mushrooms in forests, sunflowers, pink petals under cherries, blue orchids in swamps, dry grass in savannas, dead bushes and cacti in deserts and badlands, snow in snowy biomes | Ground covers |
-| Water plants | Seagrass, kelp in deep oceans, coral in warm seas, sugar cane on banks with water at their foot | Ground covers |
+| Ground plants | Grass, tall grass, flowers in patches, ferns in forests, mushrooms there on podzol and mycelium (the game breaks them on grass), sunflowers, pink petals under cherries, blue orchids in swamps, dry grass in savannas, dead bushes and cacti in deserts and badlands, snow in snowy biomes | Ground covers |
+| Water plants | Seagrass, kelp in deep oceans, coral in warm seas, sugar cane on banks, with water beside the block it stands on | Ground covers |
 | Ores | The game's ores for the map's depth (1.18 and later below 0, before 1.18 otherwise), as rich as set; a map's own ores are kept unless Replace is on | Edit ▸ Ores, laid by the export |
 | Villages (off at first) | The game's villages (Plains, Desert, Savanna, Taiga, Snowy) as its village generator spaces them, one in each square of 34 chunks (closer at a higher density), on dry land flat enough, clear of other structures | Structures, as the village brush places them: select, move, draw again with another seed, delete |
 
@@ -2378,6 +2524,9 @@ savanna, or as a jungle by its river, stays bare.
   map's [species](#species-of-trees) (the list the Forest node picks from),
   or one of the map's own object layers (an imported schematic of palms)
   grown in their place.
+- The **Ground plants** family's density past 100 % also grows its covers'
+  plants denser: the game's Grass grows on half the columns it is painted
+  on, all of them at 200 %; back at 100 % or less, as the game.
 - **Ground plants** and **Flowers**: how much of the ground grows plants,
   how many of them are flowers.
 - **Bushes** under the trees; in deserts, **Cacti**: the share of the
@@ -2426,6 +2575,10 @@ tree here and there on Grassland.
 - **Keep away from blocks**: nothing laid within a distance of what is
   listed, as a brush's Keep away (Any structure at first: the villages
   laid in the same run count, so their fences and paths stay clear).
+  Whatever this says, nothing grows on a structure's own blocks or two
+  blocks round them. A built village keeps its houses, its roads, its
+  gardens and its fields clear; the ground it leaves wild round them gets
+  its trees and plants as the rest of the map, whatever it sowed there.
 
 The preview reads a sample of the map and says how much of the land each
 family covers, the layers it paints and how many village sites it found.
@@ -2470,10 +2623,18 @@ of the ground; the water and the ice of Frost stay as they are.
 
 **3D View** shows the whole map in 3D, block by block, with the game's textures. Put it in any area; each 3D View area has its own mode, water and camera.
 
-- Left drag turns the view, right drag moves it. Scroll flies toward the land under the cursor and back; Alt + scroll comes closer around the point the view turns about, Shift + scroll moves the view. Double-click looks at the point under the cursor. The view never goes into the ground or under the sea: turned, moved or flown down against the land, it stays over it, rising over a hill behind it; walking in 3D Sculpt as a ghost still goes through. Seen from under the map, the bottom of the world is bedrock, as the export lays it (grey in Height, Slope and Biome).
-- **W A S D** or the arrows fly over the map, **Q** and **E** go down and up (Shift: faster).
-- The header picks the mode (**Terrain**, **Height**, **Slope**, **Biome**, **Relief**, **True Colour**), **Show water**, **X-ray** (the caves under the ground drawn through it, warm near the surface, cold deep down), **Objects** (the trees, bushes and rocks of the layers shown or hidden: shown by default in Terrain and True Colour, hidden in Height, Slope, Biome and Relief, each family of modes keeping its own choice) and **Density** (the land coloured by how many objects its layers will place, from few in blue to many in red), **Shaders** (the sun: the look of a Minecraft shader pack, with the sun's shadows cast by the hills and the trees, shade where blocks close in, warmer sunlight and the Render side's AgX colours; remembered from one session to the next), **Studio** (the aperture: a plain dark sky, without fog, haze, clouds or shaders, the land whole with its sides; remembered from one session to the next), and buttons to look at the middle of the map view or show the whole map. In Height, Slope and Biome the map's outer sides are drawn in a neutral grey rather than in each edge column's colour all the way down.
-- In the **Terrain** look every block shows its texture from the game and from the mods and resource packs read in the Blocks panel. **Settings ▸ Graphics ▸ Game textures in the 3D views** turns it off.
+- Left drag turns the view, right drag moves it. Scroll flies toward the land under the cursor and back; Alt + scroll comes closer around the point the view turns about, Shift + scroll moves the view. Double-click looks at the point under the cursor.
+- **W A S D** (by their places: Z Q S D on an AZERTY keyboard) or the arrows fly over the map, **Q** and **E** go down and up, at the speed set by the slider at the view's bottom right (blocks a second, 1 to 400), the same near a wall as high over the map; **Shift** three times faster, **Alt** three times slower; the wheel while a flying key is held sets it. The same speed sets how far the mouse moves the camera: a right drag over the land, a turn of the wheel and the glide to a double-clicked point go further and faster at a high speed and slower at a low one (at 20, the default, as before). The 3D views keep one speed and the Render another, both with the project.
+- The eyes never go into a solid block, of the ground or of a structure (its walls, and its roofs' stairs and slabs, its fences, panes and doors as well; not its plants, torches, lanterns or carpets): flying (at any speed), zooming, panning, gliding to a double-clicked point or turning into one, the camera stops at it and slides along it, as a player does, and a block close to the eyes is never cut through. A camera put inside blocks (a path played, the minimap, Spectator turned off underground) goes to the nearest free spot, and the eyes never go under the bottom of the world. The ghost beside the speed (**Spectator**) lets the camera through, as the game's spectator mode, kept with the speed. The same corner says how the camera moves now (**Orbit** round the point looked at, or **Fly** with the keys) and its **Recentre** button puts the whole map in view.
+- The header picks the mode (**Terrain**, **Height**, **Slope**, **Biome**, **Relief**, **True Colour**), **Show water**, **X-ray** (the caves under the ground drawn through it, warm near the surface, cold deep down), **Spawn point** (the house's pin: the pin on the map and in 3D at once, as the same button of the map's header), **Objects** (the trees, bushes and rocks of the layers shown or hidden: shown by default in Terrain and True Colour, hidden in Height, Slope, Biome and Relief, each family of modes keeping its own choice) and **Density** (the land coloured by how many objects its layers will place, from few in blue to many in red), **Shaders** (the sun: the look of a Minecraft shader pack, with the sun's shadows cast by the hills and the trees, shade where blocks close in, warmer sunlight and the Render side's AgX colours; remembered from one session to the next), **Studio** (the aperture: a plain dark sky, without fog, haze, clouds or shaders, the land whole with its sides; remembered from one session to the next), and buttons to look at the middle of the map view or show the whole map. In Height, Slope and Biome the map's outer sides are drawn in a neutral grey rather than in each edge column's colour all the way down. The layers, slabs and stairs of **Smooth terrain** take the colours of these modes as the ground they lie on.
+- In an area too narrow for its header, the modes fold into one menu that shows the current one; narrower still, the last buttons go into the menu of the sliders at the end of the row, where they work the same. The map's header, 3D Sculpt's and the Render Viewport's **Preview** and **Rendered** fold the same way.
+
+Structures (village houses, roads and paths, schematics) show in the 3D views with the game's textures, in Terrain and in True Colour, block for block as the export lays them. Blocks that are not whole cubes keep their shapes: stairs by their facing, half and corner (a roof of stairs is a pitched roof, upside-down stairs make its eaves), slabs low, high or double, fences and fence gates, stone walls, glass panes and iron bars by what they join, doors and trapdoors open or shut, carpets, paths and farmland a sixteenth low, torches, lanterns, ladders, signs and flower pots. The plants of the covers (grass, tall grass, ferns, flowers, bushes, saplings, crops) stand on the ground as the game draws them: two crossed faces cut out of their textures, one block high or two, grass and ferns tinted by the biome. They are drawn within about 220 blocks of the eyes; further off, the ground under them takes a little of their colour.
+
+Within about 175 blocks of the eyes, less in a dense forest, the blocks of the trees, objects and covers whose model is not a cube are drawn as that model, with its own textures and turned as the game turns it by its place: a mod's leaves, branches, roots, slabs and plants (Conquest Reforged's), and the game's leaves and plants as a mod remodels them. Further off they are whole cubes, and plants crossed faces.
+
+The plants of the ground (grass, ferns, flowers) are drawn over the whole map: all of them within 160 blocks of the eyes, then fewer and fewer with distance, each sinking into the ground at its own distance, so that no line shows where they thin out.
+- In the **Terrain** look every block shows its texture from the game and from the mods and resource packs read in the Blocks panel. **Settings ▸ Graphics ▸ Game textures in the 3D views** turns it off, and **Settings ▸ Graphics ▸ Texture pack** draws them with a resource pack's textures (Faithful 64x, Conquest's…), in the Render too. Grass, dirt, sand, stone and the other blocks the game turns or mirrors by position are turned the same way, as their blockstate files (and a pack's) say, so that a field does not show its tiles in a grid; the tops of those that are natural ground (grass, dirt, sand, stone…) are also shifted by a few pixels and made a little lighter or darker (up to 4 %) block by block, so that a pack's grass with clumps one can pick out, such as Faithful 64x's, does not repeat from close by either. The tops of ground and paving (grass, dirt, sand, gravel, podzol, mud, snow, stone, andesite, cobblestone, stone bricks, smooth stone…) are also a few percent lighter or darker (up to 4.5 %), greener or yellower, in soft patches of 40 to 90 blocks, the same in the 3D views and the Render, so that a wide field does not look like one texture repeated; the patches fade away from 100 blocks off and are gone by 320, so that a whole map seen from high shows no blotches.
 - Large maps are drawn coarser far away and every block near the eyes; **Settings ▸ Graphics** sets how much the views load (see [Settings](#settings)).
 
 The **3D Sculpt** panel is a 3D view with the tools (below), and its **Player** mode walks the land as in the game. The **Diorama** shows the map from straight above as the game would. The **Render** side path-traces it.
@@ -2527,7 +2688,8 @@ to the shared one.)
   tree sizes, pockets, combined layers, the Water brush, the slabs — act on
   the columns around the point under the cursor, as they do on the map;
   the Eyedropper and Flood act where
-  the click points. A tool of the map only — the selections, Pan, Road,
+  the click points. The **Path** tool lays its path out here as on the map
+  (see [Paths](#paths)). A tool of the map only — the selections, Pan,
   River, annotations — says so at the top of the view, where the left
   button then turns the view and the right one moves it.
 - The brush faces the way the land faces over its whole area — the mean
@@ -2560,6 +2722,14 @@ to the shared one.)
   terrain** and the map's brushes go as wide as on the map: Paint takes
   whole columns and the matter sculpted in them, about 4 ms a dab at 256
   and 48 ms at 2000.
+  Raise / Lower wider than 64 also goes as wide as on the map on open
+  land, where it raises the columns as the map's Raise / Lower does.
+- **Under an overhang or a mountain** the tools work on the surface the
+  cursor is aimed at, not on the column: on a sea cave's floor, an arch's
+  underside or top, a slab or a shape sculpted in 3D, **Smooth** smooths
+  that matter in 3D and Raise / Lower sculpts it (64 blocks around at
+  most). On open land, a cliff of it too, they work on the columns as on
+  the map.
 - **Player** walks in the view as in Minecraft with Axiom, to see and
   sculpt the land at a player's height: it comes down where the middle of
   the view looks, with Minecraft's body (0.6 × 1.8 blocks, its eyes at
@@ -3482,10 +3652,21 @@ from a height map takes a height too.
 
 **File ▸ Export to Minecraft…** (⌘E) opens the export dialog. Its three tabs, down its right side, set the same export; switch between them before choosing **Export**.
 
+**Profiles**, at the top, keep a way of exporting under a name: the folder and the instance it is in, the version, the game mode, difficulty and rules, cheats, structures, what is around the map, the world border (**Fit the map** is fitted again to each map) and the data packs. **Save as profile…** keeps the dialog as it is; one click on a profile sets it all again, for any map. When you change something, **Update** keeps the change in the profile; the menu beside it renames or deletes it. **Undo** brings back what was updated, renamed or deleted. The name of the world, its spawn point, its ores and the selection are the map's own, and no profile changes them; replacing a world is asked for each time. A map opens with the profile it was last exported with, one never exported with the last profile you used.
+
+**Before exporting**, four figures above the buttons say what to expect:
+
+- **Size**: the world on the disk, its data packs included, its chunks and its region files.
+- **Duration**: from a few tiles of this map, spread over it, exported for good into a temporary folder when the dialog opens; once a world was exported to a disk, how long it took corrects the next figures there. Both stay estimates, and a computer busy with something else takes longer.
+- **Disk**: the room left where the world goes; it turns red when the world needs more.
+- **Game**: the version, and the instance or folder.
+
+Over a world that exists, a line says what is replaced: how many region files, their size, the version it was saved by and when. When the folder of a profile or of your last export is gone, its drive not connected or its instance deleted, the dialog says which, and exports nothing until it is back or you choose another. A folder is made again only if you ask.
+
 #### General
 
-- **Where to save it**: the **Saves folder** (the folder of your last export, else your Minecraft saves, found by itself; **Choose the folder** for another) and the **Name** of the world in Minecraft, made from **Settings ▸ Export ▸ World names** (the map's name by default) and free in that folder (`-2`, `-3` after it otherwise).
-- **Minecraft**: the version to write for, from 1.7.10 to 26.3 and every newer game installed (the installed ones are marked). It opens on the version of your last export. When the folder chosen is in an instance (Prism Launcher, MultiMC, CurseForge, the Modrinth app or Minecraft's own launcher), the version that instance plays is proposed, else that of the world last saved there, with a line saying why (a 1.12 instance: 1.12.2); you can still pick another. A line says what that version's chunks hold (Y −64 to 320 for today's chunks, 0 to 255 before 1.18). With mods on the map, a note says when the version does not suit them, with a button to export for theirs.
+- **Where to save it**: the **Saves folder** (the folder of your last export, else your Minecraft saves, found by itself; **Instances** lists those of your launchers and sets the version too; **Choose the folder** for another) and the **Name** of the world in Minecraft, made from **Settings ▸ Export ▸ World names** (the map's name by default) and free in that folder (`-2`, `-3` after it otherwise). Over a world that exists, **Replace its region files** writes the new one whole beside it first (the disk needs room for both), so that an export cancelled or failed leaves the old world as it was.
+- **Minecraft**: the version to write for, from 1.7.10 to 26.4 and every newer game installed (the installed ones are marked). It opens on the version of your last export. When the folder chosen is in an instance (Prism Launcher, MultiMC, CurseForge, the Modrinth app or Minecraft's own launcher), the version that instance plays is proposed, else that of the world last saved there, with a line saying why (a 1.12 instance: 1.12.2); you can still pick another. A line says what that version's chunks hold (Y −64 to 320 for today's chunks, 0 to 255 before 1.18). With mods on the map, a note says when the version does not suit them, with a button to export for theirs.
 - **Game**: **Allow cheats**, **Structures beyond the map** (Minecraft generates villages, strongholds and the like in the land it makes around the map), and **Only the selection** when there is one (only the tiles of 128 × 128 blocks it reaches are written).
 - **World border**: its **Centre** and **Size**, and **Fit the map** to centre it on the map, just large enough.
 - **Data packs**: zips or folders copied into the world and enabled (**Add data packs**, **Add a data pack folder**, **Remove**).
@@ -3504,7 +3685,7 @@ The map keeps, in its file, what its last export was made with: its rules, **Onl
 
 #### Rules
 
-**Game mode** (Survival, Creative, Adventure, Spectator), **Difficulty** (Peaceful, Easy, Normal, Hard), **Hardcore**, and the **World rules**: a preset or each rule (see [World rules](#world-rules)).
+**Game mode** (Survival, Creative, Adventure, Spectator), **Difficulty** (Peaceful, Easy, Normal, Hard), **Hardcore**, and the **World rules**: a preset or each rule (see [World rules](#world-rules)). **Use for new maps** keeps them as they are for every map not exported yet; a map exported before keeps its own.
 
 [![Rules tab showing Creative mode, Normal difficulty and the Vanilla world rules preset.](assets/workspaces/export-rules.webp)](assets/workspaces/export-rules.webp)
 
@@ -3539,9 +3720,9 @@ they reach, as merging maps region by region wants them. Either way the
 dialog lists the region files it will write (`r.0.-1.mca`…), and the test
 world has those files and no others.
 
-The versions offered go from 1.7.10 to 26.3, and every newer game
+The versions offered go from 1.7.10 to 26.4, and every newer game
 installed on the computer. From 1.18.2 on (1.19, 1.20, 1.21 up to 1.21.11,
-26.1, 26.2, 26.3), the chunks are written as that version writes them
+26.1, 26.2, 26.3, 26.4), the chunks are written as that version writes them
 itself, with its own data version: the game opens them as they are,
 without converting them first, so the first load is quicker and nothing is
 lost in a conversion. A block or a biome the version does not have yet
@@ -3760,8 +3941,10 @@ lanterns, torches, lava…) light what is around them. The map is built as
 the game would get it from an export (its levels, covers, trees and
 objects, ores and water), with the game's textures and models, nearest
 the view first: the image fills in from the middle out. While the view
-stays still it adds a sample a pixel a frame and grows clean; moving, it
-draws a quarter of the pixels and starts again.
+stays still it adds samples one after the other and grows clean; moving, it
+draws a quarter of the pixels and starts again. Samples are drawn in bands
+of rows, a few milliseconds each, so that the window's own frames come in
+between and the interface stays smooth.
 
 Mods' blocks are drawn with their own models too: the JSON models of the
 game's kind and the OBJ models mods load with Forge's or Porting Lib's
@@ -3780,50 +3963,57 @@ camera and the output beside it; **Animation** the viewport over the
 timeline. Areas split, swap, float and change as on the other sides. One
 area draws the viewport at a time; a second one says where it is.
 
+- **Preview** and **Rendered**, in the viewport's header, as Blender's
+  viewport shading. **Preview** (the default) draws the view as the 3D
+  View does, from the same camera, under the same sun, with the same
+  textures, at the screen's frame rate: set the shot and the camera path's
+  keyframes up there. **Rendered** shows the path tracer's image, its
+  samples adding up. **Save image…** and **Render animation…** always
+  trace, whatever the switch says. The choice is kept with the project.
+  A frame of Preview took 5.6 ms, against 16.2 ms for a sample of Rendered
+  (1600 × 900, a 512-block map, drawn and read back).
+
 - The Render side loads the map around the camera, as far as the views'
   view distance (Settings): a map within it is loaded whole once and
   stays however the camera turns; on a larger map, when the camera goes
   far, the part around it is built in the background while the land
   already there stays shown, and takes its place once whole.
-- A **drag** grabs the land: the camera moves over it, level, the point
-  under the pointer where the drag began staying under it, as a map
-  dragged. The **middle button**, or **Alt** with the left, turns about
-  that point, as Blender's; **Shift-drag** slides across the view, the
-  point held following the pointer, the **wheel** (or a pinch) comes
-  closer to the point under the pointer, a share of the way each step, so
-  that two blocks over the grass and two kilometres over the map are both
-  in hand. **Double-click** (or **.**) comes in close on the point there;
-  on the sky, the whole map. **Numpad 1, 3, 7** look from the front, the
-  right, above (with **Ctrl**, the other side); **Shift-click** focuses the
-  lens there. The left drag moves the camera whatever else is on: while
-  walking, with the camera unlocked, after a double-click or looking
-  around. Moving the camera by hand stops a camera path playing.
+- The view moves as the **3D View** does, with the same buttons and keys:
+  a **left drag** turns it, a **right drag** (or the middle button) moves it
+  over the land, the **wheel** comes toward the land under the pointer,
+  **Alt** + wheel closer around the point it turns about, **Shift** +
+  wheel forward or back. **Double-click** looks at the point there; **.**
+  comes in close on it (on the sky, the whole map). **Numpad 1, 3, 7** look
+  from the front, the right, above (with **Ctrl**, the other side);
+  **Shift-click** focuses the lens there. Moving the camera by hand stops a
+  camera path playing.
 - The **map** button at the view's top right shows a minimap of the whole
   map (remembered): the camera on it with what it sees, and the Timeline's
   path. A click on it puts the camera over that place, its height and its
   way kept; a drag slides it. It is not drawn while an image or an
   animation is being saved.
-- Walk as with Blender's walk navigation: hold the **right button** to look
-  around from where the camera stands, **W A S D** (by their places: Z Q S
-  D on an AZERTY keyboard) to move where you look, **E** or **Space** up and
-  **Q** or **C** down, as flying in the game, at a speed by the distance to
-  what is ahead, **Shift** four times faster, **Alt** four times slower, the
-  **wheel** with the right button held to set it. While a Timeline is
-  shown, **Space** plays and pauses instead; a field being typed in keeps
-  its keys.
+- **W A S D** (by their places: Z Q S D on an AZERTY keyboard) or the
+  arrows fly, **E** up and **Q** down, at the speed of the slider at the
+  view's bottom right (see the 3D View), the Render's own, kept with the
+  project. **Space** is never a way up: while a Timeline is shown it plays
+  and pauses. A field being typed in keeps its keys.
   The view stays denoised at half its resolution while it moves.
-- **Camera** ▸ **Position**: the eye's **Location** to the tenth of a block,
-  its **Turn** and **Tilt**. **Lock Camera to View** (on at first): off,
-  the view moves alone and stills, keyframes and the video keep to the
-  camera; **Align Camera to View** (Ctrl+Alt+Numpad 0) puts it where the
-  view is, **View through Camera** (Numpad 0) the view where it is.
-- **Sun and sky**: a **Look** to start from (Clear noon, Fair weather,
-  Golden hour, Blue hour, Foggy morning, Night, Valley mist: a thin bright
-  mist in the low ground at sunrise, the air clear above; the fog and the
+- The Render Viewport is the camera: moving it moves what stills,
+  keyframes and the video show. **Camera** ▸ **Copy from 3D View** puts it
+  where the 3D View looks from, **Reset view** shows the whole map again,
+  and **Exact position** (folded) gives the eyes' **Position X**, **Y**,
+  **Z** to the tenth of a block and the way they look, **Heading** and
+  **Pitch**.
+- **Sun and sky**: a **Look** to start from (Clear noon: a deep blue sky
+  over clear air; Fair weather: cumulus with blue between them; Golden
+  hour: the sun low and warm in a haze that glows round it, scattered
+  clouds lit gold; Blue hour; Foggy morning; Night; Valley mist: a thin
+  bright mist in the low ground at sunrise, the air clear above; the fog and the
   mist lie on the floor of the map's valleys, measured from the scene,
-  whatever the map's height), then the **Time**, the
-  **Day** of the year and the **Latitude** put the sun; **North** turns the
-  map under it. **Sun** and **Sky** set their light. At night, a moon.
+  whatever the map's height), then the **Time** puts the sun, and **Sun**
+  and **Sky** set their light. Folded under **Place and season**, the
+  **Day** of the year and the **Latitude** put the sun too, and **North**
+  turns the map under it. At night, a moon.
 - A **Look** sets everything of the sky it owns: the hour, the sun's and
   the sky's strength, the air, the haze, the fog, the clouds and the
   exposure (the Blue hour and the Night exposed for their dim light, as a
@@ -3836,6 +4026,13 @@ area draws the viewport at a time; a second one says where it is.
   Blender's automatic pixel size, a quarter of the rays; the graphics card
   is sent one sample at a time, and none while Massif is in the
   background, so that the rest of the app stays smooth.
+- While the map is still being built (the Render side opened on a large
+  map), the view does not start over with each piece of it that comes in:
+  it keeps a running mean of its last 8 samples, the new pieces fading in,
+  so that it is denoised from its first second. Once the map is built it
+  starts over once, the image shown kept until the new one is as clean.
+  Measured on a map of 3,072 blocks a side, the view's grain in its first
+  four seconds is half what it was, or less.
 - **Atmosphere**: the **Air**'s blue, **Haze**, a **Fog** (set by its
   **Visibility**, how far one sees through it, 40 to 4000 blocks) that fills the
   low ground first (its **height** and how fast it **fades** above),
@@ -3843,16 +4040,25 @@ area draws the viewport at a time; a second one says where it is.
   horizon.
 - **Clouds**: their **Cover** (0: none), **Height**, **Thickness**,
   **Density**, **Size**, and how far the **Wind** has moved them; they
-  shade the land.
-- **Camera** ▸ **Lens**: the **Angle** of view, the **Aperture** (0: all
-  sharp) and the **Focus** distance, for a depth of field. **Position**:
-  the point it **looks at**, its **Turn**, **Tilt** and **Distance**, and
-  **Frame the whole map**.
-- **Image**: how much the glowing blocks **Glow**, the light's
+  shade the land. They are cumulus: domes as tall as they are thick, flat
+  underneath, their crowns billowing, gathered in fields with clear sky
+  between them, and thinning into the haze far off rather than piling up
+  along the horizon. They are lit as cloud-lab lights its clouds: the sun
+  through them with a strong forward glow, the light scattered many times
+  inside, the sky's light more on their tops and open sides, the land's
+  from below.
+- **Camera** ▸ **Lens**: the **Field of view**. **Depth of field**: the
+  **Blur** of what is not in focus (0: all sharp) and the distance it is
+  **Sharp at**, which **Pick the sharp point** then a click in the view
+  (or a Shift-click at any time) sets.
+- **Image**: how much the glowing blocks **Glow** (their light is as
+  much fainter than the sun's as a lantern's is: by day it hardly shows,
+  from dusk on it lights the walls and paths around, the looks of the
+  evening and the night being exposed for the dark), the light's
   **Bounces**, **Clamp indirect** (the most light a bounce brings, 10 at
   first: rare bright paths cut down, so that the image settles sooner with
   fewer bright specks, for a little less light; 0 for no limit),
-  and **Denoise**.
+  and **Denoise the viewport**.
 - **Color Management**, as Blender's: the **Display Device** (sRGB), the
   **View Transform** (Standard, Khronos PBR Neutral, **AgX** at first,
   Filmic, Filmic Log, False Color, Raw), its **Look** (AgX: None, Punchy,
@@ -3864,7 +4070,7 @@ area draws the viewport at a time; a second one says where it is.
   compresses only the brightest; False Color shows the exposure in bands
   (grey is mid grey, green a stop under, yellow two over, red the
   brightest). Written from the transforms' public descriptions.
-- **Denoise** (on at first) smooths the grain of the first samples away
+- **Denoise the viewport** (on at first) smooths the grain of the first samples away
   while they add up, as Cycles' viewport denoising does: an edge-avoiding
   filter guided by what each pixel's rays first meet (its colour, which
   way it faces, how far it is), which keeps the textures and the edges of
@@ -3886,7 +4092,38 @@ area draws the viewport at a time; a second one says where it is.
   kept up close), and leaves and glass far off add up to how much of them
   is solid, so that woods seen from afar settle smooth instead of
   flickering in a pattern of pixels.
-- **Grass** (first in Render Output): as the game's **Blocks**, or as
+- **Style** (first in Render Output): **Natural** (the light as traced),
+  **Comic**, **Neon**, **Old Map**, **Paper Cut** or **Ukiyo-e**, saved with
+  the map. The five others are not made from the traced
+  image: the graphics card draws them from the map itself, its blocks,
+  their textures and what lies in the shadow, so that their lines follow
+  the real shapes. Comic is a print: each colour of the game in four flat
+  inks, the shade hatched, outlines of ink wider and thinner along the
+  way, contour lines over the hills (one in a few bright yellow), strands
+  and foam where water falls, a sky of wavy bands with a large sun where
+  the sun is and cut-out clouds, more of them with Cloud cover. Low
+  plants take the colours of the ground they grow on, and windows light
+  up when the sun is low. Neon is a cosmic night at any hour: ultramarine
+  ground with patches of magenta, water veined with light, bright edges,
+  a nebula and stars over it, and a wide glow; windows are lit, and the
+  glowing blocks light what is around them, as strong as Render Output's
+  **Glow** says. Old Map is an engraved map on parchment, tinted by hand:
+  white houses with close hatching on the shaded side, woods in four washes,
+  hachures down the slopes, lines along the shores and a scale round the
+  sheet; by night the sheet is dark as tea, with an engraved moon and a few
+  stars. Paper Cut is made of sheets of coloured paper, one before the
+  other, each with its edge and the shadow it throws. Ukiyo-e is a Japanese
+  woodblock print: flat colours that fade into each other, the grain of the
+  wood, mist between the hills. Under it, **Monochrome** prints it in shades
+  of one **Ink** (Prussian Blue, Sumi Black, Dark Indigo, Vermilion or Moss
+  Green), only the sun and the lit windows of another colour. All follow the
+  camera and the sun's direction; the
+  exposure, the Color Management and the haze are left aside, and so are
+  the denoiser and the samples past 32, which only smooth the edges. What
+  they draw is fixed to the map and to the sky, and alike at any size.
+  The view, the stills and the animations are in the style; an OpenEXR
+  keeps the light as traced.
+- **Grass** (after Style in Render Output): as the game's **Blocks**, or as
   **Blades** of grass: over every grass block (not snowy), in the place of
   the short grass and the ferns, a meadow of thin blades made up as the
   image is drawn. The field is combed, as by the wind, the way a broad
@@ -3901,17 +4138,19 @@ area draws the viewport at a time; a second one says where it is.
   Blades cost time: a sample at the grass's height took some four times as
   long as with the game's grass on this Mac. Changing between Blocks and
   Blades builds the scene again.
-- **Image to save**: a **Size** (the view's, HD, 4K or 8K), the
-  **Samples a pixel** (more: cleaner and slower) and **Denoise** (for an
-  image of few samples: past some 128 it changes nothing), then **Save image…**
-  asks where and draws the image a band of rows at a time, the view showing
-  it as it comes, with its progress and **Cancel**; it is written as a PNG,
-  or as an **OpenEXR** when that format is picked in the dialog: the light
+- **Image**, first in the panel: a **Size** (the view's, HD, 4K or 8K),
+  the **Format** (PNG or OpenEXR), **Save to** (a folder, where each image
+  is saved under the naming of Settings without asking; Ask each time
+  opens the dialog), the **Samples a pixel** (more: cleaner and slower) and
+  **Denoise the saved image** (for an image of few samples: past some 128 it changes
+  nothing), then **Save image…** draws the image a band of rows at a time,
+  the view showing it as it comes, with its progress and **Cancel**; it is
+  written as a PNG, or as an **OpenEXR**: the light
   as traced, linear and before Colour Management's view, look and exposure,
   in half floats (`R`, `G`, `B`, `A`), above 1 where it is brighter than
   white, with the denoiser's guides as layers of the same file:
   `Depth.Z` (blocks from the camera, 32-bit), `Normal.X/Y/Z` and
-  `Albedo.R/G/B`. It is denoised by Open Image Denoise when **Denoise** is
+  `Albedo.R/G/B`. It is denoised by Open Image Denoise when **Denoise the saved image** is
   on and it is there. A size larger than the graphics card can draw is
   refused.
 - **Scene**: tiles built, chunks, the time they took, the graphics
@@ -3939,9 +4178,9 @@ area draws the viewport at a time; a second one says where it is.
   the values there, and the video draws them. Their keys show on the
   Timeline as small diamonds under the camera's.
 - The Render panels are in Blender's sections, each folded away by a
-  click on its title: **Sampling** (the **Viewport samples** the view
-  stops at, **Denoise**, **Clamp indirect**), **Light Paths** (bounces,
-  glow), **Color Management**, **Grass**, **Output: image** and **Output:
+  click on its title: **Style**, **Sampling** (the **Viewport samples** the view
+  stops at, **Denoise the viewport**, **Clamp indirect**), **Light Paths** (bounces,
+  glow), **Color Management**, **Grass**, **Image** and **Output:
   animation**.
 - The Timeline answers Blender's keys (not while a field is being typed
   in): **Space** plays and pauses, **I** (or **K**) keeps a keyframe at
@@ -4022,7 +4261,10 @@ on Windows, `~/.local/state/massif/Autosave` on Linux). It is taken between
 two strokes and written in the background, on threads that give way to the
 rest of Massif: on a map of 44,544 × 33,536 blocks (91,176 tiles, a 1 GB
 file), the editor stops for 3 to 8 milliseconds to take it, and the frames
-keep their pace while it is written (5 to 12 seconds).
+keep their pace while it is written. After the first, a copy writes only what
+changed since the one before, and one being written stops when you save. The
+last copy's file of a large map stays there while the map is open, for the
+next to write over, where the disk has three times its size free.
 
 ![The Restore unsaved changes? window after a forced quit](images/restore-unsaved.png)
 
@@ -4080,7 +4322,7 @@ The dialog of Run Script… shows the script's parameters (from its descriptor),
 
 - [Scripting](scripting.md): the dialog, WorldPainter's scripts, and every function of the Lua API, with examples.
 - [MassifScript](massifscript.md): the language, the editor, Copy for AI, and [the reference of every node](massifscript-reference.md).
-- An **MCP server** for MassifScript, so that an AI assistant could build and change graphs in Massif directly, is planned but not shipped: today, Copy for AI and pasting the answer back is the way.
+- The **MCP server**, `massif-cli mcp`, lets an AI assistant (Claude Desktop, Claude Code, any MCP client) make worlds, build terrain graphs, look at the result and export it, on files: see [Massif for AI agents](ai-tools.md).
 
 ![File ▸ Run Script…: a Lua script's parameter and its output after a run](images/run-script.png)
 
@@ -4093,12 +4335,16 @@ The dialog of Run Script… shows the script's parameters (from its descriptor),
 | `massif-cli new <out.massif> [--size WxD] [--landform NAME] [--seed N] [--name TEXT] [--limits MIN..MAX] [--relief BLOCKS]` | A new map (size in tiles of 128 blocks, 8x8 by default; landform flat, plains, hills, mountains or islands). |
 | `massif-cli info <world.massif>` | What the map holds. |
 | `massif-cli verify <world.massif>` | Checks the file. |
-| `massif-cli export <world.massif> <folder> [--version V] [--void] [--survival] [--no-ores] [--overwrite] [--rules frozen\|survival-safe\|vanilla\|map] [--regions x,z:x,z]` | Exports to Minecraft (1.18.2 by default). |
+| `massif-cli export <world.massif> <folder> [--version V] [--void \| --blend] [--survival] [--no-ores] [--overwrite] [--rules frozen\|survival-safe\|vanilla\|map] [--regions x,z:x,z]` | Exports to Minecraft (1.18.2 by default). |
 | `massif-cli rules <preset> [--version V]` | Prints the game rules a preset writes. |
 | `massif-cli import <old.world> <out.massif>` | Imports a WorldPainter world. |
 | `massif-cli import-minecraft <world folder> <out.massif> [--above keep\|trees\|drop] [--area X0,Z0,X1,Z1] [--nether\|--end] [--mixes] [--caves] [--no-covers]` | Imports a Minecraft world. |
 | `massif-cli probe <world.massif> [<x> <z>…] [--random N]` | What the export writes at columns, as JSON. |
 | `massif-cli analyse <world.massif>` | The survival check, as a report. |
+| `massif-cli render <world.massif> <out.png> [--view …] [--area X,Z,SIZE]` | The map from above as a picture: relief, height, biome, terrain, water, trees or slope. |
+| `massif-cli spawn <world.massif> [<x> <z>]` | Sets the spawn where a player stands safely, or checks the one the map has. |
+| `massif-cli mcp` | Serves every command to an AI assistant over MCP ([Massif for AI agents](ai-tools.md)). |
+| `massif-cli stats <world.massif>` | Land and water, landmasses, heights, biomes, terrains and trees, as JSON. |
 | `massif-cli water`, `rivers`, `lakes`, `spring` | Water: a report, rivers and lakes over the whole map, a river from a source. |
 | `massif-cli crop <world.massif> <out.massif> <x0> <z0> <x1> <z1>` | A part of the map as a map of its own. |
 | `massif-cli caves <world.massif> <out.massif> [--biomes] [--seed N] [--keep]` | Caves over the whole map. |
@@ -4109,6 +4355,8 @@ The dialog of Run Script… shows the script's parameters (from its descriptor),
 | `massif-cli terrain schema\|catalog\|validate\|patch\|render\|stream\|migrate\|build` | Works on Terrain Generator graphs (JSON): their schema, every node, checks, edits, pictures, building them into a map. |
 | `massif-cli mscript guide\|build\|check\|decompile` | MassifScript: the guide for an AI, a script to a graph, checks, a graph to a script. |
 
+[Massif for AI agents](ai-tools.md) describes the commands an AI agent uses, with examples: the catalogue a node at a time, pictures, the spawn and statistics.
+
 ## Settings
 
 **Settings** (⌘, — in the **Massif** menu, the first, on every system — or
@@ -4116,7 +4364,11 @@ the home screen's sidebar) has ten sections, in a window of
 their own:
 
 - **Appearance**: the theme (**Follow the system**, the default, **Light**
-  or **Dark**; also in the **View** menu), the accent colour (the colour of what is
+  or **Dark**; also in the **View** menu), the **App icon** (**Match theme**,
+  the default, shows the anthracite menhir in the dark theme and the crème one
+  in the light, switching as the theme does; **Anthracite** or **Crème** keep
+  one; it is the Dock icon on macOS and the window and taskbar icon on Windows
+  and Linux, and while Massif is closed it shows the anthracite one), the accent colour (the colour of what is
   chosen, of the main buttons and of the home screen's art: eight colours, or
   any other), the **Loader** shown while Massif works (eight grids of dots
   lighting in patterns — Orbit, Ripple, Scan, Rain, Bars, Spiral, Sweep,
@@ -4175,11 +4427,17 @@ their own:
 - **Memory**: a limit (automatic, 1, 2, 4 or 8 GB) for what is kept decoded
   — three fifths for the map's tiles, measured at the size they take, the
   rest for the column data and images of the map view —, beyond which what
-  was used least is put away, compressed; and what is in use now.
+  was used least is put away, compressed; and what is in use now. On Linux
+  and Windows, whatever the limit, the terrain generator goes by what the
+  other programs leave: Apply takes half of it at most (a gigabyte at
+  least) and the Generator Viewer nine tenths. With less than a tenth of the
+  computer's memory free (a gigabyte at most), Massif gives back what it can
+  make again, and says so when half of that is left.
 - **Autosave**: on or off, and how often: every 1, 2, 5 (the default), 10
   or 15 minutes of changes not saved (see [Autosave](#autosave)).
 - **Updates**: **Check for new versions**, on by default (see
-  [New versions](#new-versions)), and the version skipped, to be told of
+  [New versions](#new-versions)), **When one is out** (tell you, the default,
+  or update by itself at the next quit), and the version skipped, to be told of
   again.
 - **Graphics**: how much the graphics card is asked to do. **Low**,
   **Medium** and **High** set everything at once; a change to any setting
@@ -4195,7 +4453,15 @@ their own:
   the player's view; off, a flat colour a block, as Low draws them; when no
   Minecraft is found, or the graphics card cannot draw them, the views draw
   the flat colours and a line under the switch says why, also written in
-  `startup.log`), and
+  `startup.log`), the **Texture pack** (a resource pack, a `.zip` with
+  **Choose…** or a folder with **Folder…**, whose block textures the 3D
+  views and the Render draw in place of the game's, at their size: 16, 32,
+  64 or 128 pixels a side; a texture the pack lacks keeps the game's, an
+  animated one its first frame; the row names the pack and its size, its
+  description under it, and **Reset** brings the game's own back; when its
+  textures would take more than 256 MB of the graphics card the 3D views
+  draw them at half their size, and the Render at 64 pixels at most, and a
+  line says so), and
   how much of the map the 3D view keeps on the graphics card (about 320 MB, 800 MB or
   2 GB): a larger map is drawn with a column every 2, 4 or 8 blocks, all of
   it, coarser — on a huge map with much water, far faster than every block.
@@ -4387,7 +4653,7 @@ In the 3D view:
 |---|---|
 | Left drag / right drag | Turn / move the view |
 | Scroll, pinch | Come closer / go back |
-| W A S D or arrows, Q / E | Fly over the map, down / up (Shift: faster) |
+| W A S D or arrows, Q / E | Fly over the map, down / up, at the speed in the corner (Shift: faster, Alt: slower; the wheel while flying sets it) |
 | Double-click | Look at the point under the cursor |
 | Header buttons | Look at the middle of the map view; show the whole map |
 | The dot on the 2D map | Where the 3D view is (the point it turns about, or the player, ringed), with a wedge the way it looks; it follows the view live, and dragging it moves the 3D view there. With the grid shown, a small faint plus marks the world's origin, x 0, z 0 |
@@ -4408,6 +4674,10 @@ The map and the 3D view are made to follow the hand:
   tile (a few columns a tile), then reads every column, the nearest first;
   a part not built yet is never drawn black. Its threads for the
   tiles are at most 16, below the interface's priority on Windows.
+- The Render and the Diorama give back what they hold after three minutes
+  out of sight, at once when the computer is short of memory, and never
+  while an image or an animation is drawn or written; shown again, they are
+  as they were left.
 - A drag of the map let go while moving glides on, slowing down within a
   quarter of a second (any click stops it); the zoom buttons and keys and
   **Fit the whole map** glide to where they go in about 150 ms, around the
@@ -4435,17 +4705,66 @@ Once a day at most, a moment after it starts and without holding it up,
 Massif asks GitHub which release of Massif is the latest. The request
 carries Massif's version and nothing else: nothing about you, your computer
 or your maps. The answer is kept a day in `update.json`, next to
-`startup.log`; offline, or if GitHub does not answer, Massif says nothing.
+`startup.log`; offline, Massif says nothing. If
+GitHub gives no answer Massif can read, its own site is asked the same
+(`m-u-c-k-a.github.io/Massif`).
 
 When the latest release is newer than the version running, a small pill,
-**0.6.1 is out**, shows at the right of the top bar, and a line, **Massif
+**Massif 0.6.1 is out**, shows at the right of the top bar, and a line, **Massif
 0.6.1 is out**, above **Settings** on the home screen. Either opens the
-release's notes: what is new in every version since yours. **Open the
-release page** opens it in your browser, to download the new version and
-install it as you did this one; Massif never downloads or installs anything
-itself. **Skip this version** stops telling of that one (a newer one is
-told of again), and **Later** keeps the pill. **Settings ▸ Updates** turns
-the check off, or tells of a skipped version again.
+release's notes: what is new in every version since yours.
+
+- **Update now** downloads the new version while you go on working. The pill
+  and the dialog say how far it is, and **Stop** gives it up and deletes what
+  came.
+- **Restart to update** then closes Massif, puts the new version in its place
+  and opens it again on the same map, at the same spot. If the map has
+  changes that are not saved, Massif asks first, as when you quit. **When I
+  quit** closes the dialog: the new version takes its place the next time
+  you quit, and Massif is not opened again.
+- **Later** keeps the pill. **Skip this version** stops telling of that one
+  (a newer one is told of again).
+
+**Settings ▸ Updates ▸ When one is out** chooses between **Tell me**, the
+default, and **Update by itself**: each new version is then downloaded as soon
+as it is out and put in place when you quit. Massif never closes by itself.
+**Tell me** is the default because an update is about 100 MB and changes a
+program you may be in the middle of a map with; the dialog of any update
+offers the other. The same page turns the check off, or tells of a skipped
+version again. Betas are offered to those who run a beta only.
+
+**What is checked.** The file comes over https, from Massif's own releases on
+GitHub, and its size and SHA-256 must be those GitHub gives for it. It is
+unpacked in a folder of its own beside Massif, and the new program is run once
+to say its version before anything is touched. The version you had is kept
+until the new one has opened well: if it does not open, the old one is put
+back, and tells you so. A power cut or a full disk at any moment leaves you
+with one version or the other, whole. Your maps and settings are never
+touched, and neither are files of yours in Massif's folder. The releases are
+not signed by a certificate of Massif's: the update trusts GitHub, as your
+first download did.
+
+**By system:**
+
+- **macOS**: Massif.app is exchanged for the new one, wherever you keep it.
+  As the builds are not signed by an Apple developer, macOS may ask again,
+  after an update, for access to folders such as Documents.
+- **Windows** and the Linux **archive**: the folder's files are replaced; the
+  folder keeps its name, even if it holds a version number.
+- **AppImage**: the file is replaced and keeps its name.
+- **.deb**: Massif downloads the new package to your downloads and opens it
+  for the system to install, which asks for the administrator's password; or
+  run `sudo apt install ./massif_X.Y.Z_amd64.deb` there. Then quit Massif and
+  open it again.
+
+**When Massif cannot replace itself**, the dialog says why and offers the
+release's page instead: it runs from the disk image, or from the temporary
+place where macOS puts an app that was not moved after its download; its
+folder cannot be written in; a package manager installed it; it is Massif
+Preview; or it was built from the source.
+
+What an update did is in `update.log`, next to `startup.log`, and in the file
+**Help ▸ Report a Problem…** makes.
 
 ## In the Finder and Explorer
 
@@ -4623,6 +4942,11 @@ it run (an antivirus, or a zip not fully extracted).
   how long it took.
 - Massif draws with Vulkan, DirectX 12 or OpenGL on Windows, Metal on macOS,
   and Vulkan or OpenGL on Linux. Updating the graphics driver often helps.
+  With DirectX 12 its shaders are compiled by Microsoft's own compiler
+  (`dxcompiler.dll`, version 1.10.2611, beside `Massif.exe`, its licences
+  with it): leave it there. A card without shader model 6 draws the map and
+  the 3D view with the older compiler Windows comes with; Render is not
+  available on it, unless its driver has Vulkan.
   To choose one, set `WGPU_BACKEND` to `dx12`, `vulkan` or `gl` where
   Massif is started; `WGPU_POWER_PREF=low` picks the integrated graphics
   card of a laptop rather than the dedicated one. On Windows, type `cmd` in

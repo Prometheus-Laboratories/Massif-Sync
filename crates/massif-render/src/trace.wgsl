@@ -35,6 +35,10 @@
 @group(0) @binding(17) var specular_maps: texture_2d_array<f32>;
 // The models' textures larger than the game's, 64 pixels a side.
 @group(0) @binding(18) var fine_atlas: texture_2d_array<f32>;
+// The clouds' noise (see cloud_noise.rs): Perlin-Worley billows in red,
+// Worley cells at three frequencies in green, blue and alpha; it repeats.
+@group(0) @binding(19) var cloud_noise: texture_3d<f32>;
+@group(0) @binding(20) var cloud_sampler: sampler;
 
 const UNIFORM: u32 = 0x80000000u;
 const CLASS_CUTOUT: u32 = 2u;
@@ -43,6 +47,11 @@ const CLASS_SHAPED: u32 = 5u;
 const CLASS_BLADES: u32 = 6u;
 const MAX_STEPS: i32 = 1536;
 const EPS: f32 = 0.004;
+// The glowing blocks' light against the sun's (6 at noon): a lantern a
+// block away gives a fifth of the sun's light, its face a third of the
+// brightness of a sunlit wall; they show from dusk on and by night, exposed
+// for the dark as the looks of the sky are (40 to 60).
+const GLOW: f32 = 0.05;
 // How far a ray that leaves the scene goes through the fog.
 const FAR: f32 = 30000.0;
 
@@ -557,6 +566,34 @@ fn face_uv(m: vec4<u32>, p: vec3<f32>, axis: i32, rd: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(uv, f32(layer));
 }
 
+// A hash of a block's position: which of its turns it takes (the same as
+// the 3D views').
+fn turn_hash(c: vec3<i32>) -> u32 {
+    var h = (u32(c.x) * 73856093u) ^ (u32(c.y) * 19349663u) ^ (u32(c.z) * 83492791u);
+    h ^= h >> 13u;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15u;
+    return h;
+}
+
+// uv turned `quarters` (tops only: sides stay upright) and mirrored.
+fn turn_uv(uv0: vec2<f32>, quarters: u32, mirrored: bool, top: bool) -> vec2<f32> {
+    var uv = uv0;
+    if (mirrored) {
+        uv.x = 1.0 - uv.x;
+    }
+    if (top) {
+        if (quarters == 1u) {
+            uv = vec2<f32>(1.0 - uv.y, uv.x);
+        } else if (quarters == 2u) {
+            uv = vec2<f32>(1.0 - uv.x, 1.0 - uv.y);
+        } else if (quarters == 3u) {
+            uv = vec2<f32>(uv.y, 1.0 - uv.x);
+        }
+    }
+    return uv;
+}
+
 // The first block along a ray from ro (inside the scene or not) that stops
 // it, up to tmax.
 // Modes of trace: what the eyes and the bounces see (water stops them, at
@@ -1031,36 +1068,52 @@ fn value_noise(p: vec3<f32>) -> f32 {
     return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
 }
 
-fn fbm(p: vec3<f32>, octaves: i32) -> f32 {
-    var sum = 0.0;
-    var amp = 0.5;
-    var norm = 0.0;
-    var q = p;
-    for (var k = 0; k < octaves; k++) {
-        sum += amp * value_noise(q);
-        norm += amp;
-        q = q * 2.03 + vec3<f32>(17.1, 3.7, 9.3);
-        amp *= 0.5;
-    }
-    return sum / norm;
+fn remap01(v: f32, lo: f32, hi: f32) -> f32 {
+    return clamp((v - lo) / max(hi - lo, 1e-4), 0.0, 1.0);
 }
 
 fn clouds_on() -> bool {
     return P.clouds.w > 0.0 && P.clouds.x > 0.0;
 }
 
-// The clouds' extinction at x: billows of noise, flat underneath and
-// rounded on top, as many as the cover asks for.
+// The clouds' extinction at x: Perlin-Worley billows from the noise
+// texture, flat underneath and rounded on top, as many as the cover asks
+// for; with `octaves` above 3, their edges worn by finer cells, into wisps
+// underneath and cauliflower on top (as cloud-lab's and Nubis's clouds).
 fn cloud_density(x: vec3<f32>, octaves: i32) -> f32 {
     let h = (x.y - P.clouds.y) / P.clouds.z;
     if (h <= 0.0 || h >= 1.0) {
         return 0.0;
     }
-    let profile = smoothstep(0.0, 0.12, h) * smoothstep(1.0, 0.35, h);
     let q = (x + vec3<f32>(P.wind.x, 0.0, P.wind.y)) * P.wind.z;
-    let shape = fbm(vec3<f32>(q.x, q.y * 2.0, q.z), octaves);
-    let cover = P.clouds.x;
-    let d = clamp((shape * mix(0.6, 1.0, profile) - (1.0 - cover)) / max(cover, 0.05), 0.0, 1.0) * profile;
+    // Where the sky holds clouds: wide patches of more and less cover, so
+    // they gather in fields and leave clear gaps rather than scatter
+    // evenly, and tower where they gather.
+    let field = smoothstep(0.2, 0.8, textureSampleLevel(cloud_noise, cloud_sampler, q * vec3<f32>(0.045, 0.0, 0.045) + vec3<f32>(0.5, 0.5, 0.5), 0.0).g);
+    // The red's cells are a quarter of the texture: one cloud size.
+    let n = textureSampleLevel(cloud_noise, cloud_sampler, q * vec3<f32>(0.25, 0.12, 0.25), 0.0);
+    let low = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+    let cover = clamp(P.clouds.x * mix(0.5, 1.5, field), 0.0, 1.0);
+    var blob = remap01(remap01(n.r, low * 0.6, 1.0), 1.0 - cover, 1.0);
+    if (blob <= 0.0) {
+        return 0.0;
+    }
+    // Finer cells bite into the cloud's surface, its sides and its crown, so
+    // that it billows: cauliflower on top, ragged underneath.
+    var bite = 0.0;
+    if (octaves > 3) {
+        let e = textureSampleLevel(cloud_noise, cloud_sampler, q * vec3<f32>(1.6, 1.6, 1.6) + vec3<f32>(0.37, 0.11, 0.61), 0.0);
+        let f = textureSampleLevel(cloud_noise, cloud_sampler, q * vec3<f32>(5.3, 5.3, 5.3) + vec3<f32>(0.71, 0.29, 0.13), 0.0);
+        let cells = (e.g * 0.625 + e.b * 0.25 + e.a * 0.125) * 0.7 + (f.g * 0.625 + f.b * 0.25 + f.a * 0.125) * 0.3;
+        bite = 1.0 - cells;
+    }
+    blob -= bite * 0.3;
+    if (blob <= 0.0) {
+        return 0.0;
+    }
+    // Each cloud a dome: as tall as it is strong, its base flat.
+    let crown = mix(0.4, 1.0, field) * sqrt(blob) * (1.0 - 0.35 * bite);
+    let d = smoothstep(0.0, 0.06, h) * clamp((crown - h) / max(crown, 1e-3) * 5.0, 0.0, 1.0) * smoothstep(0.0, 0.15, blob);
     return d * P.clouds.w;
 }
 
@@ -1099,9 +1152,34 @@ fn cloud_shadow(x: vec3<f32>, seed: ptr<function, u32>) -> f32 {
     return exp(-depth);
 }
 
+// The clouds' optical depth from x toward the sun: steps growing as they
+// go, fine near x where the light's shape shows, coarse far off (as
+// cloud-lab's light cache), `j` their jitter.
+fn cloud_sun_depth(x: vec3<f32>, j: f32) -> f32 {
+    let end = cloud_span(x, P.sun.xyz).y;
+    var t = 0.0;
+    var dt = P.clouds.z * 0.012;
+    var depth = 0.0;
+    for (var k = 0; k < 7; k++) {
+        let s = min(dt, end - t);
+        if (s <= 0.0) {
+            break;
+        }
+        depth += cloud_density(x + P.sun.xyz * (t + s * j), 3) * s;
+        t += s;
+        dt *= 2.0;
+    }
+    return depth;
+}
+
 // A ray meeting the clouds before t_end: where, and the light they send
-// back there (the sun through them, scattered many times as octaves of
-// fading phases, and the sky's light); t < 0: it went through.
+// back there; t < 0: it went through. The light is cloud-lab's model: the
+// sun through the cloud with a phase of three lobes (forward, sharply
+// forward, back) over an even share, the light scattered many times as
+// three orders that see shorter optical depths and broader lobes
+// (Wrenninge's), the sky's light as much as the sky is open above and more
+// near the tops, the land's light from below, and the side away from the
+// sun darker where enclosed.
 struct CloudHit {
     t: f32,
     light: vec3<f32>,
@@ -1129,29 +1207,38 @@ fn cloud_hit(ro: vec3<f32>, rd: vec3<f32>, t_end: f32, seed: ptr<function, u32>)
             return out;
         }
         let x = ro + rd * t;
-        let d = cloud_density(x, 5);
+        // Far clouds thin out into the haze rather than piling up into a
+        // band along the horizon (as cloud-lab bounds its clouds).
+        let fade = smoothstep(14.0, 4.0, t * P.wind.z);
+        let d = cloud_density(x, 5) * fade;
         if (rand(seed) * most < d) {
-            let c = dot(rd, P.sun.xyz);
-            let through = cloud_shadow(x, seed);
-            var sun = vec3<f32>(0.0);
-            var a = 1.0;
-            var b = 1.0;
-            for (var o = 0; o < 4; o++) {
-                let g = 0.8 * b;
-                let phase = mix(hg_phase(c, g), hg_phase(c, -0.2 * b), 0.3);
-                sun += a * phase * pow(through, b);
-                a *= 0.5;
-                b *= 0.5;
-            }
+            let mu = dot(rd, P.sun.xyz);
+            let tau = cloud_sun_depth(x, rand(seed));
+            let phase = (0.22 / (4.0 * PI) + 0.335 * hg_phase(mu, 0.64) + 0.043 * hg_phase(mu, 0.89) + 0.13 * hg_phase(mu, -0.28)) / 0.728;
+            // Powder: light enters a cloud's edge before it scatters toward
+            // the eye, so the sides away from the sun and the bases darken
+            // where the cloud is thin (Schneider's).
+            let powder = mix(1.0 - 0.6 * exp(-2.0 * tau), 1.0, 0.5 + 0.5 * mu);
+            let beam = phase * exp(-tau) * powder;
+            let multiple = ((0.406 + 0.103 * mu) * exp(-0.32 * tau) + (0.221 + 0.02 * mu) * exp(-0.094 * tau) + 0.068 * exp(-0.034 * tau)) / (4.0 * PI * 0.728);
             let h = clamp((x.y - P.clouds.y) / P.clouds.z, 0.0, 1.0);
-            let sky_light = sky(vec3<f32>(0.0, 1.0, 0.0)) * mix(0.35, 1.0, h);
+            let th = P.clouds.z;
+            let above = cloud_density(x + vec3<f32>(0.0, 0.1 * th, 0.0), 3) * 0.2 * th + cloud_density(x + vec3<f32>(0.0, 0.35 * th, 0.0), 3) * 0.35 * th;
+            let open = exp(-0.7 * above);
+            let sky_up = sky(vec3<f32>(0.0, 1.0, 0.0));
+            let land = 0.25 * (SUN_LIGHT * max(P.sun.y, 0.0) / PI + sky_up);
+            let fill = sky_up * (0.09 + 0.18 * h + (0.38 + 0.6 * h) * open) + land * (0.45 + 0.35 * (1.0 - h));
+            let back = smoothstep(0.03, 0.91, -mu);
+            let shoulder = mix(1.0, 0.65 + 0.35 * open, back);
             out.t = t;
-            out.light = 0.96 * (SUN_LIGHT * sun * 4.0 * PI * 0.25 + sky_light);
+            out.light = 0.88 * (SUN_LIGHT * (beam + CLOUD_MULTIPLE * multiple) + fill) * shoulder;
             return out;
         }
     }
     return out;
 }
+
+const CLOUD_MULTIPLE: f32 = 3.0;
 
 // ---- surfaces -------------------------------------------------------------
 
@@ -1170,7 +1257,7 @@ fn schlick(f0: vec3<f32>, c: f32) -> vec3<f32> {
 }
 
 fn ggx_d(nh: f32, a2: f32) -> f32 {
-    let d = nh * nh * (a2 - 1.0) + 1.0;
+    let d = max(1.0 - min(nh*nh,1.0) * (1.0 - a2), a2);
     return a2 / (PI * d * d);
 }
 
@@ -1186,7 +1273,8 @@ fn brdf(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, e: vec3<f32>) -> v
     if (nl <= 0.0 || nv <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let h = normalize(v + l);
+    let hv = v + l;
+    let h = hv * inverseSqrt(max(dot(hv,hv),1e-12));
     let f = schlick(s.f0, dot(v, h));
     let a2 = max(s.alpha * s.alpha, 1e-6);
     let spec = f * ggx_d(max(dot(n, h), 0.0), a2) * smith_g1(nl, a2) * smith_g1(nv, a2) / (4.0 * nl * nv);
@@ -1223,6 +1311,9 @@ fn wave_height(p: vec2<f32>) -> f32 {
 
 // The water's surface turned by its waves.
 fn wave_normal(p: vec2<f32>) -> vec3<f32> {
+    if (P.water.y <= 1e-5 || P.water.x <= 0.0) {
+        return vec3<f32>(0.0, 1.0, 0.0);
+    }
     let e = 0.1 / P.water.y;
     let h = wave_height(p);
     let dx = (wave_height(p + vec2<f32>(e, 0.0)) - h) / e;
@@ -1288,19 +1379,25 @@ fn block_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, s: Surface, seed: ptr<f
     let q = vec3<f32>(f32(lights[at]), f32(lights[at + 1u]), f32(lights[at + 2u])) + jitter;
     let glow = materials[lights[at + 3u] * 3u + 1u].x;
     let to = q - p;
-    let d2 = max(dot(to, to), 0.25);
-    let d = sqrt(d2);
+    let distance2 = dot(to, to);
+    if (distance2 < 1e-8) { return vec3<f32>(0.0); }
+    let d2 = max(distance2, 0.25); // limit irradiance, never shorten a direction
+    let d = sqrt(distance2);
     let l = to / d;
     if (dot(n, l) <= 0.0) {
         return vec3<f32>(0.0);
     }
     // Up to the light's own block, which it lights from inside.
-    let shadow = trace(p, l, max(d - 0.75, 0.0), SHADOW);
+    // Stop at the near face of the emitter's voxel along this ray.
+    let inside = select(vec3<f32>(1.0) - jitter, jitter, l > vec3<f32>(0.0));
+    let lengths = inside / max(abs(l), vec3<f32>(1e-7));
+    let exit_length = min(lengths.x, min(lengths.y, lengths.z));
+    let shadow = trace(p, l, max(d - exit_length - EPS, 0.0), SHADOW);
     if (shadow.found) {
         return vec3<f32>(0.0);
     }
     let level = f32(glow >> 24u) / 15.0;
-    let intensity = level * level * 24.0 * P.media.z;
+    let intensity = level * level * 24.0 * GLOW * P.media.z;
     return brdf(s, n, v, l, unpack_rgb(glow) * intensity / d2) * f32(count);
 }
 
@@ -1403,6 +1500,7 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
         var tangent = vec3<f32>(1.0, 0.0, 0.0);
         var bitangent = vec3<f32>(0.0, 0.0, 1.0);
         var blade = 1.0;
+        var variant = 0u;
         let is_blade = hit.axis == -2;
         // A model's face with a texture of the fine atlas.
         var fine = false;
@@ -1426,10 +1524,31 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
             }
             tint = col;
         } else if (hit.axis >= 0) {
-            n[hit.axis] = -sign(rd[hit.axis]);
+            // Not `n[hit.axis] = …`: DirectX 12's compiler refuses to write
+            // to a part picked by a variable in a loop.
+            n = select(vec3<f32>(0.0), -sign(rd), vec3<i32>(0, 1, 2) == vec3<i32>(hit.axis));
             uvl = face_uv(m, p, hit.axis, rd);
+            // The turn the game picks for the block's position (grass,
+            // sand, stone…), as the 3D views do.
+            let turns = look.z >> 16u;
             let top = hit.axis == 1 && rd.y < 0.0;
+            let cell_key = turn_hash(vec3<i32>(floor(p - n * 0.01)));
+            if ((turns & 4u) != 0u) {
+                variant = (turns >> (4u + 3u * (cell_key >> 30u))) & 7u;
+            }
+            if (variant != 0u) {
+                uvl = vec3<f32>(turn_uv(uvl.xy, variant & 3u, (variant & 4u) != 0u, hit.axis == 1), uvl.z);
+            }
+            if (top && (turns & 4u) != 0u && (look.z & 2u) != 0u) {
+                uvl = vec3<f32>(fract(uvl.xy + ground_shift(vec2<i32>(floor(p.xz)))), uvl.z);
+            }
             tint = unpack_rgb(select(m.w, m.z, top));
+            // Natural ground a little lighter or darker in wide patches,
+            // as the 3D views draw it.
+            if (top && (look.z & 2u) != 0u) {
+                let gd = distance(p, P.eye.xyz);
+                tint *= ground_patch(p.xz, gd) * ground_jitter(vec2<i32>(floor(p.xz)), gd);
+            }
             if (hit.axis == 0) {
                 tangent = vec3<f32>(0.0, 0.0, select(1.0, -1.0, rd.x < 0.0));
                 bitangent = vec3<f32>(0.0, -1.0, 0.0);
@@ -1455,16 +1574,21 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
         if (realistic && class_of(m) == CLASS_WATER) {
             // Water's surface: a mirror or a window, as Fresnel says; its
             // waves on top.
+            let geometric = n;
+            let eta = select(1.0 / 1.33, 1.33, in_water);
             if (hit.axis == 1) {
                 let w = wave_normal(p.xz);
-                n = select(-w, w, n.y > 0.0);
+                let perturbed = select(-w, w, n.y > 0.0);
+                if (dot(rd,perturbed) < 0.0 && dot(geometric,reflect(rd,perturbed)) > 0.0
+                        && dot(geometric,refract(rd,perturbed,eta)) <= 0.0) {
+                    n = perturbed;
+                }
             }
             guide(vec3<f32>(1.0), n, hit.t);
             let c = clamp(-dot(rd, n), 0.0, 1.0);
-            let eta = select(1.0 / 1.33, 1.33, in_water);
             let f = fresnel(c, eta);
             let t = refract(rd, n, eta);
-            let off = n * max(EPS, max(abs(p.x), max(abs(p.y), abs(p.z))) * 3e-7);
+            let off = geometric * max(EPS, max(abs(p.x), max(abs(p.y), abs(p.z))) * 3e-7);
             if (rand(seed) < f || dot(t, t) == 0.0) {
                 rd = reflect(rd, n);
                 ro = p + off;
@@ -1481,7 +1605,16 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
         // The ground under blades of grass: the grass's colour in their
         // shade, its texture averaged (between thin blades, its pixels
         // would show as a pattern).
-        let under = hit.axis == 1 && rd.y < 0.0 && look.z == 1u;
+        let under = hit.axis == 1 && rd.y < 0.0 && (look.z & 1u) == 1u;
+        // A whole block's face in a pack's larger texture: its fine layer.
+        if (!fine && !under && hit.axis >= 0 && P.history.y != 0u) {
+            let li = u32(uvl.z);
+            let w = materials[P.history.y + li / 4u][li % 4u];
+            if (w != 0u) {
+                fine = true;
+                uvl.z = f32(w - 1u);
+            }
+        }
         var tex: vec4<f32>;
         if (fine) {
             tex = textureSampleLevel(fine_atlas, atlas_sampler, uvl.xy, i32(uvl.z), fine_lod(hit.t, abs(dot(n, rd))));
@@ -1503,9 +1636,20 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
         var f0 = 0.04;
         if (P.wet.w > 0.5 && !fine) {
             let nm = textureSampleLevel(normal_maps, atlas_sampler, uvl.xy, i32(uvl.z), lod);
-            let xy = nm.rg * 2.0 - 1.0;
+            // Undo the UV transform in the normal's tangent plane.
+            var xy = nm.rg * 2.0 - 1.0;
+            if (hit.axis == 1) {
+                switch (variant & 3u) {
+                    case 1u: { xy = vec2<f32>(xy.y, -xy.x); }
+                    case 2u: { xy = -xy; }
+                    case 3u: { xy = vec2<f32>(-xy.y, xy.x); }
+                    default: {}
+                }
+            }
+            if ((variant & 4u) != 0u) { xy.x = -xy.x; }
             let local = vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 0.0)));
-            let bent = normalize(tangent * local.x + bitangent * local.y + n * local.z);
+            let vec_n = tangent * local.x + bitangent * local.y + n * local.z;
+            let bent = vec_n * inverseSqrt(max(dot(vec_n,vec_n),1e-10));
             if (dot(bent, -rd) > 0.02) {
                 ns = bent;
             }
@@ -1534,10 +1678,13 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
         }
         surf.alpha = max(rough * rough, 0.002);
         surf.f0 = mix(vec3<f32>(mix(f0, 0.02, pud)), surf.albedo, metal);
-        surf.diffuse = surf.albedo * (1.0 - metal) * occlusion;
+        // Allocate a share of the diffuse budget to thin transmission.
+        let leaf = ((look.z >> 16u) & 2u) != 0u;
+        let transmit = select(0.0, select(0.18, 0.28, is_blade), leaf || is_blade);
+        surf.diffuse = surf.albedo * (1.0 - metal) * occlusion * (1.0 - transmit);
         guide(surf.albedo, ns, hit.t);
         if (emission > 0.0) {
-            sum += capped(throughput * surf.albedo * emission * 4.0 * P.media.z, bounce);
+            sum += capped(throughput * surf.albedo * emission * 4.0 * GLOW * P.media.z, bounce);
         }
         if (((m.y >> 21u) & 1u) != 0u) {
             // A glowing block seen: by the eyes, or by a bounce from too far
@@ -1547,7 +1694,7 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
                 // Its bright pixels glow (a torch's flame, not its stick).
                 let level = f32(glow >> 24u) / 15.0;
                 let bright = smoothstep(0.35, 0.7, max(tex.r, max(tex.g, tex.b)));
-                sum += capped(throughput * surf.albedo * (8.0 * level * bright * P.media.z), bounce);
+                sum += capped(throughput * surf.albedo * (8.0 * level * bright * GLOW * P.media.z), bounce);
             }
         }
         let v = -rd;
@@ -1572,14 +1719,16 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
                 }
                 sum += capped(throughput * brdf(surf, ns, v, l, light), bounce);
             }
-        } else if (is_blade && P.sun.y > -0.05) {
+        } else if (transmit > 0.0 && dot(n,l) < 0.0 && P.sun.y > -0.05) {
             // The sun behind a blade: through it, its green glow (a thin
             // leaf lets some half of the light through, tinted by itself).
             let back = p - n * max(EPS, max(abs(p.x), max(abs(p.y), abs(p.z))) * 3e-7);
             let shadow = trace(back, l, 1e30, SHADOW);
             if (!shadow.found) {
-                let light = SUN_LIGHT * sun_through_media(back.y);
-                sum += capped(throughput * surf.albedo * surf.albedo * light * (0.5 * abs(dot(n, l)) / PI), bounce);
+                var light = SUN_LIGHT * sun_through_media(back.y);
+                if (bounce == 0u) { light *= cloud_shadow(back, seed); }
+                let trans_weight = transmit * (1.0 - metal) * occlusion * abs(dot(n,l)) / PI;
+                sum += capped(throughput * surf.albedo * surf.albedo * light * trans_weight, bounce);
             }
         }
         if (bounce == P.info.z) {
@@ -1602,8 +1751,11 @@ fn radiance(ro_in: vec3<f32>, rd_in: vec3<f32>, seed: ptr<function, u32>) -> vec
             rd = l2;
             mirror = surf.alpha < 0.01;
         } else {
-            throughput *= surf.diffuse * (vec3<f32>(1.0) - f) / (1.0 - p_spec);
             rd = cosine_sample(ns, seed);
+            // Use the same half-vector Fresnel term as direct lighting.
+            let hv = v + rd;
+            let hv_cos = dot(v, hv) * inverseSqrt(max(dot(hv, hv),1e-12));
+            throughput *= surf.diffuse * (vec3<f32>(1.0) - schlick(surf.f0,hv_cos)) / (1.0 - p_spec);
             if (dot(rd, n) <= 0.0) {
                 break;
             }
@@ -1633,7 +1785,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (px.x >= w || px.y >= h) {
         return;
     }
-    var seed = pcg(gid.x * 1973u + gid.y * 9277u + P.size.z * 26699u) | 1u;
+    var seed = pcg(gid.x * 1973u + (gid.y + P.history.z) * 9277u + P.size.z * 26699u) | 1u;
     SUN_LIGHT = sun_through_air();
     let block = f32(1u << shift);
     // Where in its pixel the ray goes: spread as a Gaussian of 0.5 pixel
@@ -1664,11 +1816,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     LOD_U = rand(&seed);
     SHARP = true;
     G_SET = false;
-    var l = min(radiance(eye, dir, &seed), vec3<f32>(32.0));
+    var l = radiance(eye, dir, &seed);
     if (!finite(l)) {
         l = vec3<f32>(0.0);
     }
-    if (!G_SET) {
+    // Preserve hue at the existing radiance limit rather than clipping channels.
+    l = max(l,vec3<f32>(0.0));
+    l *= 32.0 / max(32.0,max(l.x,max(l.y,l.z)));
+    if (!G_SET || !finite(G_NORMAL) || !finite(G_ALBEDO)) {
+        G_SET = false;
         guide(vec3<f32>(1.0), vec3<f32>(0.0), FAR);
     }
     let albedo = clamp(G_ALBEDO, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1688,7 +1844,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var g_depth = G_DEPTH;
             var g_normal = gn;
             if (P.size.w != 0u) {
-                a += bitcast<vec4<f32>>(accum[i * 2u]);
+                var before = bitcast<vec4<f32>>(accum[i * 2u]);
+                // A running mean of the last P.history.x samples (the map
+                // being built): what was drawn before fades out.
+                let cap = f32(P.history.x);
+                if (cap > 0.0 && before.w >= cap) {
+                    before *= (cap - 1.0) / before.w;
+                }
+                a += before;
                 // Running means: the new sample's share is 1 / samples.
                 let g = accum[i * 2u + 1u];
                 let k = 1.0 / a.w;

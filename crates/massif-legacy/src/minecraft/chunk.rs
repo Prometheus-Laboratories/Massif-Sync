@@ -34,6 +34,8 @@ impl Blocks {
 pub enum Biomes {
     None,
     /// 4×4×4 cells per section (by section y): `(y * 4 + z) * 4 + x`.
+    /// From 26.4 the game keeps one a block; each cell then has that of
+    /// its middle.
     Cells(Vec<(i32, [u16; 64])>),
     /// One per column, before 1.15: `z * 16 + x`.
     Columns(Box<[u16; 256]>),
@@ -180,7 +182,7 @@ struct Root {
     x: Option<i32>,
     #[serde(rename = "zPos", default)]
     z: Option<i32>,
-    // 26.4 names it in lower case.
+    // (`status` from 26.4.)
     #[serde(rename = "Status", alias = "status", default)]
     status: Option<String>,
     #[serde(default)]
@@ -191,6 +193,8 @@ struct Root {
 
 /// Whether a chunk of this status holds its land, its surface and what
 /// grows on it (from `features` on); an unknown status counts as done.
+/// (26.3 made `noise`, `surface` and `carvers` one, `terrain`; 26.4 has
+/// `noise_biomes` before `biomes`.)
 pub fn finished(status: &str) -> bool {
     let s = status.strip_prefix("minecraft:").unwrap_or(status);
     !matches!(s, "empty" | "structure_starts" | "structure_references" | "noise_biomes" | "biomes" | "terrain" | "noise" | "surface" | "carvers" | "liquid_carvers" | "carved" | "base")
@@ -283,6 +287,7 @@ fn section_blocks(palette: &[u16], data: Option<&[i64]>, least_bits: usize) -> B
 /// Read a chunk's NBT. `legacy` turns a block number and its data (before
 /// 1.13) into a state.
 pub fn decode(nbt: &[u8], legacy: &dyn Fn(u16, u8) -> Option<String>, biome_name: &dyn Fn(i32) -> String) -> Result<Decoded, ChunkError> {
+    massif_objects::check_nbt(nbt).map_err(ChunkError::Damaged)?;
     let root: Root = fastnbt::from_bytes(nbt).map_err(|e| ChunkError::Damaged(e.to_string()))?;
     let data_version = root.data_version.unwrap_or(0);
     let mut states: Vec<String> = Vec::new();
@@ -425,14 +430,17 @@ pub fn decode(nbt: &[u8], legacy: &dyn Fn(u16, u8) -> Option<String>, biome_name
             if p.len() > 1
                 && let Some(data) = &b.data
             {
-                // One per 4×4×4 cell; from 26.4 one per block, too many
-                // for 64 longs, of which each cell takes a middle one.
-                let each_block = data.len() >= 64;
-                let mut raw = vec![0u16; if each_block { 4096 } else { 64 }];
-                unpack(data, bits_for(p.len(), 1), raw.len(), &mut raw);
-                for (k, v) in c.iter_mut().enumerate() {
-                    let at = if each_block { (k >> 4 << 10) + ((k >> 2 & 3) << 6) + ((k & 3) << 2) + 0x222 } else { k };
-                    *v = p.get(raw[at] as usize).copied().unwrap_or(p[0]);
+                let bits = bits_for(p.len(), 1);
+                let mut raw = [0u16; 64];
+                if data.len() >= 4096usize.div_ceil(64 / bits) {
+                    let mut fine = Box::new([0u16; 4096]);
+                    unpack(data, bits, 4096, &mut fine[..]);
+                    raw = std::array::from_fn(|i| fine[(((i / 16 * 4 + 2) * 16) + i / 4 % 4 * 4 + 2) * 16 + i % 4 * 4 + 2]);
+                } else {
+                    unpack(data, bits, 64, &mut raw);
+                }
+                for (v, r) in c.iter_mut().zip(raw) {
+                    *v = p.get(r as usize).copied().unwrap_or(p[0]);
                 }
             }
             cells.push((s.y as i32, c));
@@ -447,6 +455,29 @@ pub fn decode(nbt: &[u8], legacy: &dyn Fn(u16, u8) -> Option<String>, biome_name
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chunks at the edge of a world of 26.3 or 26.4, their land not
+    /// done: left out, whichever name the status goes by.
+    #[test]
+    fn unfinished_chunks_of_every_version_are_left_out() {
+        use fastnbt::Value;
+        for (key, status, done) in [("Status", "carvers", false), ("Status", "terrain", false), ("status", "noise_biomes", false), ("status", "terrain", false), ("status", "features", true), ("status", "full", true)] {
+            let root = Value::Compound([("DataVersion", Value::Int(5136)), ("xPos", Value::Int(0)), ("zPos", Value::Int(0)), (key, Value::String(format!("minecraft:{status}")))].map(|(k, v)| (k.to_string(), v)).into());
+            let got = decode(&fastnbt::to_bytes(&root).unwrap(), &|_, _| None, &|n| n.to_string());
+            assert_eq!(!matches!(got, Err(ChunkError::Unfinished)), done, "{key} {status}");
+        }
+    }
+
+    /// A chunk whose tags nest without end is a damaged chunk.
+    #[test]
+    fn a_chunk_nested_too_deep_is_damaged() {
+        let mut nbt = vec![10, 0, 0];
+        for _ in 0..200_000 {
+            nbt.extend([10, 0, 0]);
+        }
+        nbt.extend(vec![0; 200_001]);
+        assert!(matches!(decode(&nbt, &|_, _| None, &|_| String::new()), Err(ChunkError::Damaged(_))));
+    }
 
     #[test]
     fn reads_the_biomes_of_each_block() {

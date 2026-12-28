@@ -485,9 +485,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
 ]
@@ -2339,12 +2339,13 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "massif-anvil"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "fastanvil",
  "fastnbt",
  "flate2",
  "libc",
+ "log",
  "massif-assets",
  "massif-core",
  "massif-format",
@@ -2359,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "massif-app"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -2389,6 +2390,7 @@ dependencies = [
  "massif-structures",
  "massif-terrain",
  "massif-thumbnails",
+ "massif-update",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -2411,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "massif-assets"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "flate2",
  "image",
@@ -2423,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "massif-cli"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "image",
  "massif-anvil",
@@ -2442,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "massif-core"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "blake3",
  "exr",
@@ -2463,20 +2465,22 @@ dependencies = [
 
 [[package]]
 name = "massif-format"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "crc32c",
+ "libc",
  "massif-core",
  "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
 [[package]]
 name = "massif-legacy"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "fastnbt",
  "flate2",
@@ -2493,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "massif-objects"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "fastnbt",
  "flate2",
@@ -2503,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "massif-packages"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "blake3",
  "massif-core",
@@ -2516,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "massif-render"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "bytemuck",
  "exr",
@@ -2540,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "massif-script"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "fastnbt",
  "flate2",
@@ -2561,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "massif-structures"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "fastanvil",
  "fastnbt",
@@ -2577,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "massif-terrain"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "bytemuck",
  "image",
@@ -2596,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "massif-thumbnails"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "image",
  "massif-core",
@@ -2606,8 +2610,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "massif-update"
+version = "1.6.1"
+dependencies = [
+ "flate2",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "massif-vcs"
-version = "1.5.2"
+version = "1.6.1"
 dependencies = [
  "log",
  "massif-core",
@@ -4382,9 +4398,9 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "041d3b724dec5e8a8d664028967a027b9a02b304101e83f4db79af17efc8d860"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
