@@ -1124,6 +1124,22 @@ fn turn_side(side: &str, turn: u8, mirror: bool) -> &str {
     SIDES[(k + turn as usize) % 4]
 }
 
+/// Conquest Reforged's pieces whose `facing` names a corner of the block, not
+/// a side: the branches laid cornerwise (north is their north-west), quarter
+/// logs, corner posts and eighth slabs (theirs, or the one across from it).
+const CORNERS: [&str; 8] = ["_vertical_quarter", "_vertical_corner", "_eighth_slab", "_22_corner", "_45_corner", "_67_corner", "_tip_45", "_tip_2_45"];
+
+fn faces_corner(name: &str) -> bool {
+    name.strip_prefix("conquest:").is_some_and(|n| CORNERS.iter().any(|c| n.ends_with(c)) || n.contains("diagonal_") && n.contains("pine_") && !n.contains("_branch_"))
+}
+
+/// The corner a facing names turned like [`turn_side`]: mirrored, the
+/// north-west is the north-east's, and the south-east the south-west's.
+fn turn_corner(facing: &str, turn: u8, mirror: bool) -> &str {
+    let Some(k) = SIDES.iter().position(|s| *s == facing) else { return facing };
+    SIDES[((k ^ usize::from(mirror)) + turn as usize) % 4]
+}
+
 /// A rail's shape (`north_east`, `ascending_west`…) turned.
 fn turn_rail(shape: &str, turn: u8, mirror: bool) -> String {
     if let Some(side) = shape.strip_prefix("ascending_") {
@@ -1160,6 +1176,7 @@ pub fn transform_state(state: &str, turn: u8, mirror: bool) -> String {
     let mut out = Vec::with_capacity(props.len());
     for &(k, v) in &props {
         let value: String = match k {
+            "facing" if mirror && faces_corner(name) => turn_corner(v, turn, mirror).to_owned(),
             "facing" | "horizontal_facing" => turn_side(v, turn, mirror).to_owned(),
             "axis" if turn % 2 == 1 => match v {
                 "x" => "z".into(),
@@ -1223,14 +1240,41 @@ struct Room<'a> {
     mat: &'a Materializer<'a>,
     seed: u64,
     dim: &'a crate::world::Dimension,
-    covers: Vec<bool>,
+    /// Of each cover, how its plants take the room; `None` for one that
+    /// takes none.
+    covers: Vec<Option<Taking>>,
     tiles: std::cell::RefCell<std::collections::HashMap<TilePos, Option<crate::level::TileRef<'a>>>>,
+    /// Of the objects tried, by number: their blocks that need room, and
+    /// the columns of theirs that have one low enough to meet a cover.
+    solids: std::cell::RefCell<std::collections::HashMap<u32, std::rc::Rc<Solid>>>,
+}
+
+/// How the blocks of a cover take room, read from their names once.
+struct Taking {
+    /// Its plants grow on layers ([`crate::registry::CoverDef::perches`]).
+    perches: bool,
+    /// One of its blocks is snow.
+    snow: bool,
+    /// Of each of its plants, whether it is nothing.
+    nothing: Vec<bool>,
+}
+
+/// The blocks of an object that need room.
+struct Solid {
+    /// By number in its palette.
+    blocks: Vec<bool>,
+    /// Its columns `(x, z)` with one low enough to meet a cover, row by row.
+    low: Vec<(i32, i32)>,
 }
 
 impl<'a> Room<'a> {
     fn new(reg: &'a Registry, mat: &'a Materializer<'a>, seed: u64, dim: &'a crate::world::Dimension) -> Self {
-        let covers = reg.covers.iter().map(|d| d.smooth && !d.removed && !d.plants.is_empty()).collect();
-        Self { reg, mat, seed, dim, covers, tiles: Default::default() }
+        let covers = reg
+            .covers
+            .iter()
+            .map(|d| (d.smooth && !d.removed && !d.plants.is_empty()).then(|| Taking { perches: d.perches(), snow: d.plants.iter().any(|p| p.0.starts_with("minecraft:snow")), nothing: d.plants.iter().map(|p| is_nothing(&p.0)).collect() }))
+            .collect();
+        Self { reg, mat, seed, dim, covers, tiles: Default::default(), solids: Default::default() }
     }
 
     /// The heights the covers' blocks take on a column, from and to.
@@ -1239,9 +1283,9 @@ impl<'a> Room<'a> {
         let mut tiles = self.tiles.borrow_mut();
         let tile = tiles.entry(pos).or_insert_with(|| self.dim.ground().view(pos)).as_ref()?;
         let i = local_index(x, z);
-        let smooth = |c: u16| c != 0 && self.covers.get(c as usize - 1).copied().unwrap_or(false);
+        let smooth = |c: u16| self.covers.get((c as usize).checked_sub(1)?)?.as_ref();
         let under = if tile.stacked.has(i) { tile.stacked.covers_under(i) } else { Vec::new() };
-        let covers: Vec<&crate::registry::CoverDef> = under.into_iter().chain([tile.cover.get(i)]).filter(|&c| smooth(c)).filter_map(|c| self.reg.cover(c)).collect();
+        let covers: Vec<(&crate::registry::CoverDef, &Taking)> = under.into_iter().chain([tile.cover.get(i)]).filter_map(|c| smooth(c).and_then(|t| Some((self.reg.cover(c)?, t)))).collect();
         if covers.is_empty() {
             return None;
         }
@@ -1249,7 +1293,7 @@ impl<'a> Room<'a> {
         let y1 = crate::compose::block_top(top);
         let over = top - y1 as f32;
         let mut h = y1;
-        for d in covers.iter().filter(|d| !d.perches() && !d.plants.iter().any(|p| p.0.starts_with("minecraft:snow"))) {
+        for (d, _) in covers.iter().filter(|(_, t)| !t.perches && !t.snow) {
             let eighths = (((over + d.height[0].max(1) as f32) * 8.0).round() as i32).max(1);
             h = h.max(y1 + (eighths + 7) / 8);
         }
@@ -1266,11 +1310,11 @@ impl<'a> Room<'a> {
             h
         };
         let base = h;
-        for d in covers.iter().filter(|d| d.perches()) {
+        for (d, t) in covers.iter().filter(|(_, t)| t.perches) {
             let thick = d.height[0].max(1) as i32;
             let count = if bare { (((over + (thick + 1) as f32) * 8.0).round() as i32 + 7) / 8 } else if d.piled { thick } else { 1 };
             for k in 0..count {
-                let grown = d.growth_at(x, base + k, z, self.seed).and_then(|g| d.plants.get(g.plant)).is_some_and(|p| !is_nothing(&p.0));
+                let grown = d.growth_at(x, base + k, z, self.seed).and_then(|g| t.nothing.get(g.plant)).is_some_and(|nothing| !nothing);
                 if grown {
                     h = h.max(base + k + 1);
                 }
@@ -1285,22 +1329,31 @@ impl<'a> Room<'a> {
         if def.rules.as_deref().is_none_or(|r| r.collision == Collision::Nothing) {
             return true;
         }
-        let solid: Vec<bool> = def.palette.iter().map(|s| !is_nothing(s) && (!s.starts_with("minecraft:") || crate::registry::plant_color(s).is_none() && !s.starts_with("minecraft:water") && !s.starts_with("minecraft:vine") && !s.split('[').next().unwrap_or(s).ends_with("_leaves"))).collect();
+        let solid = self.solid(p.object, def);
         let base = p.y - def.anchor[1] as i32;
-        for bz in 0..def.size[2] as i32 {
-            for bx in 0..def.size[0] as i32 {
-                let (x, _, z) = p.world(def, bx, 0, bz);
-                let low = (0..def.size[1] as i32).take(24 + def.anchor[1] as usize).any(|by| solid[def.at(bx as usize, by as usize, bz as usize) as usize]);
-                if !low {
-                    continue;
-                }
-                let Some((from, to)) = self.taken(x, z) else { continue };
-                if (from.max(base)..to.min(base + def.size[1] as i32)).any(|y| solid[def.at(bx as usize, (y - base) as usize, bz as usize) as usize]) {
-                    return false;
-                }
+        for &(bx, bz) in &solid.low {
+            let (x, _, z) = p.world(def, bx, 0, bz);
+            let Some((from, to)) = self.taken(x, z) else { continue };
+            if (from.max(base)..to.min(base + def.size[1] as i32)).any(|y| solid.blocks[def.at(bx as usize, (y - base) as usize, bz as usize) as usize]) {
+                return false;
             }
         }
         true
+    }
+
+    /// The blocks of object `n`, `def`, that need room.
+    fn solid(&self, n: u32, def: &ObjectDef) -> std::rc::Rc<Solid> {
+        if let Some(known) = self.solids.borrow().get(&n) {
+            return known.clone();
+        }
+        let blocks: Vec<bool> = def.palette.iter().map(|s| !is_nothing(s) && (!s.starts_with("minecraft:") || crate::registry::plant_color(s).is_none() && !s.starts_with("minecraft:water") && !s.starts_with("minecraft:vine") && !s.split('[').next().unwrap_or(s).ends_with("_leaves"))).collect();
+        let low = (0..def.size[2] as i32)
+            .flat_map(|bz| (0..def.size[0] as i32).map(move |bx| (bx, bz)))
+            .filter(|&(bx, bz)| (0..def.size[1] as i32).take(24 + def.anchor[1] as usize).any(|by| blocks[def.at(bx as usize, by as usize, bz as usize) as usize]))
+            .collect();
+        let made = std::rc::Rc::new(Solid { blocks, low });
+        self.solids.borrow_mut().insert(n, made.clone());
+        made
     }
 }
 
@@ -1895,6 +1948,21 @@ mod tests {
         assert_eq!(transform_state("conquest:oak_beam[shape=two_l]", 1, false), "conquest:oak_beam[shape=two_l]");
         assert_eq!(transform_state("conquest:oak_beam[shape=two_l]", 0, true), "conquest:oak_beam[shape=two_r]");
         assert_eq!(transform_state("conquest:wall[north=low,east=true,south=false,west=false]", 1, false), "conquest:wall[north=false,east=low,south=true,west=false]");
+        // Its pieces that face a corner: a branch that rises to the
+        // north-west rises to the north-east once mirrored, where one that
+        // rises to the north still does.
+        for piece in ["diagonal_oak_branch_45_corner", "thick_diagonal_oak_branch_67_corner", "oak_branch_tip_2_45", "oak_log_vertical_quarter", "oak_log_eighth_slab", "diagonal_pine_underbranches"] {
+            for (facing, mirrored, turned) in [("north", "east", "south"), ("east", "north", "east"), ("south", "west", "north"), ("west", "south", "west")] {
+                let of = |f: &str| format!("conquest:{piece}[facing={f},toggle=1]");
+                assert_eq!(transform_state(&of(facing), 0, true), of(mirrored));
+                assert_eq!(transform_state(&of(facing), 1, true), of(turned), "mirrored, then turned");
+            }
+            assert_eq!(transform_state(&format!("conquest:{piece}[facing=north]"), 1, false), format!("conquest:{piece}[facing=east]"));
+        }
+        for piece in ["diagonal_oak_branch_45", "diagonal_orange_pine_branch_67", "oak_log_vertical_slab", "oak_branch_tip"] {
+            assert_eq!(transform_state(&format!("conquest:{piece}[facing=north]"), 0, true), format!("conquest:{piece}[facing=north]"));
+            assert_eq!(transform_state(&format!("conquest:{piece}[facing=east]"), 0, true), format!("conquest:{piece}[facing=west]"));
+        }
         // Four turns, or two mirrors, give the block back.
         let s = "minecraft:vine[east=true,north=false,south=true,up=false,west=false]";
         let mut t = s.to_owned();

@@ -221,9 +221,12 @@ pub enum JobKind {
     SavePoint,
     /// A structure being assembled: editing goes on meanwhile.
     Structure,
-    /// The land the linked game receives from its server, followed.
-    Receive,
     TreeSheet,
+    /// A change on its way to the game linked, the land the game receives,
+    /// and what changed in its world: editing goes on meanwhile.
+    Send,
+    Receive,
+    Sync,
 }
 
 impl JobKind {
@@ -462,13 +465,13 @@ impl Job {
         let progress = Arc::new(Progress::default());
         let label = tr!("Sending to Minecraft").to_owned();
         let p = progress.clone();
-        Job::spawn(JobKind::Export, label, Some(progress as Arc<dyn JobProgress>), ctx, move || match send.run(&p) {
+        Job::spawn(JobKind::Send, label, Some(progress as Arc<dyn JobProgress>), ctx, move || match send.run(&p) {
             Ok(sent) => Outcome::Sent(Box::new(sent)),
             Err(e) => Outcome::Failed(e),
         })
     }
 
-    /// The land the linked game receives from its server, followed until
+    /// The land the linked game receives, followed until
     /// all is in, with a Cancel that asks the game to stop (see
     /// `game_link::follow_receiving`); `following` cleared once over.
     pub fn receive_from_game(ctx: &egui::Context, dir: PathBuf, following: Arc<std::sync::atomic::AtomicBool>) -> Job {
@@ -485,7 +488,7 @@ impl Job {
     /// the map's `registry` (see `game_sync`).
     pub fn sync_world(ctx: &egui::Context, resync: crate::game_sync::Resync, registry: massif_core::registry::Registry, generation: u64) -> Job {
         let label = tr!("Syncing with Minecraft").to_owned();
-        Job::spawn(JobKind::Export, label, None, ctx, move || Outcome::Synced(Box::new(resync.run(registry, generation))))
+        Job::spawn(JobKind::Sync, label, None, ctx, move || Outcome::Synced(Box::new(resync.run(registry, generation))))
     }
 
     /// Open a Massif world, or import a WorldPainter one.

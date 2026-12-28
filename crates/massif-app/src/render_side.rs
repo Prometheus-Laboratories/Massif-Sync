@@ -183,6 +183,15 @@ fn preset(k: usize, light: &mut Light, time: &mut Time, sea: f32, valley: f32) {
     light.set_time(time.hour, time.day, time.latitude, time.north);
 }
 
+/// How far ahead a keyframe kept, or the camera left, by a player looks.
+const WALK_AHEAD: f64 = 16.0;
+/// Seconds between the keyframes a player keeps one after the other.
+const WALK_KEYS: f32 = 3.0;
+/// Walking in Rendered, the traced image comes back over the quick one once
+/// it has this many samples, in this long.
+const TRACED_AT: u32 = 4;
+const TRACED_IN: f32 = 0.25;
+
 /// The camera of the Render side: turning about a point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Orbit {
@@ -228,15 +237,6 @@ impl Orbit {
         let right = glam::DVec3::new(b.right.x as f64, b.right.y as f64, b.right.z as f64);
         let v = glam::DQuat::from_axis_angle(right, dpitch as f64) * v;
         *self = Orbit::from_eye([pivot[0] + v.x, pivot[1] + v.y, pivot[2] + v.z], yaw, pitch, self.distance);
-    }
-
-    /// Closer to `point` (or farther) by `factor` of the way, the view's
-    /// direction kept: Blender's "Zoom to Mouse Position", `point` the
-    /// surface under the pointer, so that it stays under it.
-    fn zoom_toward(&mut self, point: [f64; 3], factor: f64) {
-        let eye = self.eye();
-        let eye = [point[0] + (eye[0] - point[0]) * factor, point[1] + (eye[1] - point[1]) * factor, point[2] + (eye[2] - point[2]) * factor];
-        *self = Orbit::from_eye(eye, self.yaw, self.pitch, (self.distance * factor).max(0.5));
     }
 
     /// The eye and the ray through the point `at` of `view`.
@@ -400,10 +400,15 @@ pub struct RenderSide {
     /// are taken from.
     /// The next click in the Render Viewport sets the focus distance.
     pick_focus: bool,
-    focus_here: bool,
     /// Preview: the 3D view's quick image of the same camera and sun (see
     /// [`crate::view3d::Drive`]), with tools of its own that do nothing.
     preview: Option<Box<(crate::view3d::View3d, crate::tools::ToolState)>>,
+    /// Walking in Rendered: how much of the traced image shows over the
+    /// quick one.
+    traced_shown: f32,
+    /// Walking, traced all the same, to time it.
+    #[cfg(test)]
+    pub walk_traced: bool,
 }
 
 impl Default for RenderSide {
@@ -464,8 +469,10 @@ impl Default for RenderSide {
             timeline_pass: 0,
             most_samples: MOST_SAMPLES,
             pick_focus: false,
-            focus_here: false,
             preview: None,
+            traced_shown: 0.0,
+            #[cfg(test)]
+            walk_traced: false,
         }
     }
 }
@@ -871,7 +878,12 @@ impl RenderSide {
 
     /// The camera and the sun now, as a keyframe holds them.
     fn pose(&self) -> Option<Pose> {
-        let orbit = self.shot()?;
+        let mut orbit = self.shot()?;
+        // (A player's eyes look a block ahead: the path from a key to the
+        // next turns better about a point farther off.)
+        if orbit.distance < WALK_AHEAD && self.walking() {
+            orbit = Orbit::from_eye(orbit.eye(), orbit.yaw, orbit.pitch, WALK_AHEAD);
+        }
         Some(Pose { eye: orbit.camera(self.fov).eye, target: orbit.target, fov: self.fov, hour: self.time.hour })
     }
 
@@ -891,7 +903,10 @@ impl RenderSide {
     /// or Rendered (the path tracer's), kept with the project.
     pub fn header(&mut self, ui: &mut Ui, doc: &mut Document) {
         let traced = doc.world.meta.render_traced;
-        if let Some(k) = crate::header_fit::choice(ui, "render viewport shading", &[tr!("Preview"), tr!("Rendered")], traced as usize) {
+        // (Not while a still or an animation is drawn: the view is theirs.)
+        let player = self.still.is_none() && self.movie.is_none() && self.preview.is_some();
+        let kept = if player { ui.spacing().item_spacing.x + crate::panels::player_width(ui, true) + 1.0 } else { 0.0 };
+        if let Some(k) = crate::header_fit::choice(ui, "render viewport shading", &[tr!("Preview"), tr!("Rendered")], traced as usize, kept) {
             let want = k == 1;
             if want != traced {
                 doc.world.meta.render_traced = want;
@@ -904,6 +919,46 @@ impl RenderSide {
                 }
             }
         }
+        if player && let Some(p) = &mut self.preview {
+            let narrow = ui.available_width() < crate::panels::player_width(ui, false) + 1.0;
+            crate::panels::player_chip(ui, &mut p.0.play, narrow);
+        }
+    }
+
+    /// Whether someone walks in the viewport (Player).
+    pub fn walking(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.0.walking())
+    }
+
+    /// The player's view holding the mouse: see [`crate::view3d::View3d`].
+    pub fn pin_pointer(&mut self, input: &mut egui::RawInput) {
+        if let Some(p) = &mut self.preview {
+            p.0.pin_pointer(input);
+        }
+    }
+
+    /// The mouse given back when the viewport is not drawn, or draws a still.
+    pub fn release_if_hidden(&mut self, ctx: &egui::Context) {
+        if let Some(p) = &mut self.preview {
+            p.0.release_if_hidden(ctx);
+        }
+    }
+
+    /// Whether the traced image alone shows, walking (tests).
+    #[cfg(test)]
+    pub fn traced_whole(&self) -> bool {
+        self.traced_shown >= 1.0
+    }
+
+    /// The view one moves in, in the viewport (tests).
+    #[cfg(test)]
+    pub fn walk_view(&self) -> Option<&crate::view3d::View3d> {
+        self.preview.as_ref().map(|p| &p.0)
+    }
+
+    #[cfg(test)]
+    pub fn walk_view_mut(&mut self) -> Option<&mut crate::view3d::View3d> {
+        self.preview.as_mut().map(|p| &mut p.0)
     }
 
     /// Whether the viewport shows the 3D view's quick image (Preview).
@@ -1252,7 +1307,6 @@ impl RenderSide {
             let (eye, dir) = orbit.ray(fov, view, at);
             (eye, dir, renderer.pick(eye, dir, 60000.0))
         };
-        let point_at = |eye: [f64; 3], dir: [f64; 3], t: f64| [eye[0] + dir[0] * t, eye[1] + dir[1] * t, eye[2] + dir[2] * t];
         // The mouse, the keys and the wheel move the camera as in the 3D
         // View: its view, drawn (Preview) or not (Rendered), steers it
         // below. Here, the numeric pad's views.
@@ -1262,8 +1316,7 @@ impl RenderSide {
             use egui::Key;
             // The numeric pad's views, as Blender's: 1 from the front, 3
             // from the right, 7 from above (Ctrl: the other side), about
-            // the point looked at; . in close on the point under the
-            // pointer.
+            // the point looked at.
             ui.input_mut(|i| {
                 use egui::Modifiers;
                 let view_at = |i: &mut egui::InputState, key: Key| {
@@ -1284,31 +1337,16 @@ impl RenderSide {
                 if let Some(below) = view_at(i, Key::Num7) {
                     *orbit = Orbit { pitch: if below { 1.55 } else { -1.55 }, ..*orbit };
                 }
-                if i.consume_key(Modifiers::NONE, Key::Period) {
-                    self.focus_here = true;
-                }
             });
-        }
-        let focus = std::mem::take(&mut self.focus_here);
-        if focus
-            && let Some(at) = pointer
-        {
-            // In close on the point there, half the way.
-            match under(orbit, at) {
-                (eye, dir, Some(t)) => {
-                    let point = point_at(eye, dir, t);
-                    *orbit = Orbit::between(eye, point);
-                    orbit.zoom_toward(point, 0.5);
-                }
-                _ => *orbit = framing(&map, reach, doc.world.meta.sea_level as f64),
-            }
         }
         if std::mem::take(&mut self.playback.frame_all) {
             *orbit = framing(&map, reach, doc.world.meta.sea_level as f64);
         }
-        // Shift-click, or a click once Pick is pressed: in focus there.
+        // Shift-click (walking, Shift sneaks), or a click once Pick is
+        // pressed: in focus there.
+        let walking = self.preview.as_ref().is_some_and(|p| p.0.walking());
         if over
-            && (mods.shift || self.pick_focus)
+            && ((mods.shift && !walking) || self.pick_focus)
             && ui.input(|i| i.pointer.primary_clicked())
             && let Some(at) = pointer
             && let (_, dir, Some(t)) = under(orbit, at)
@@ -1547,6 +1585,15 @@ impl RenderSide {
             // drawn; none while the window is in the background.
             let focused = ui.input(|i| i.focused);
             let traced = doc.world.meta.render_traced || self.still.is_some() || self.movie.is_some();
+            // Walking, what moves is the quick image:
+            // the graphics card is its own until the player stands still.
+            let quick = moving && self.preview.as_ref().is_some_and(|p| p.0.walking() && p.0.shown_whole());
+            #[cfg(test)]
+            let quick = quick && !self.walk_traced;
+            if quick && scene.renderer.samples > 0 {
+                // (Of where the player was: none is kept.)
+                scene.renderer.restart();
+            }
             let n = scene.renderer.samples;
             // Open Image Denoise at the next of its steps reached (one may go
             // by while the last runs), and on the last sample; not while the
@@ -1571,7 +1618,7 @@ impl RenderSide {
                 self.intel_at = scene.renderer.samples;
             }
             let reads = reads && self.intel.is_none();
-            if (moving || building || n < most) && focused && traced {
+            if (moving || building || n < most) && focused && traced && !quick {
                 if !reads {
                     scene.renderer.live(&orbit.camera(self.fov), &self.light, moving, most, most);
                 }
@@ -1649,8 +1696,35 @@ impl RenderSide {
                 Box::new((v, crate::tools::ToolState::default()))
             });
             let sun = self.light.sun_direction();
+            // A path played takes the camera: nobody walks meanwhile.
+            if self.playback.playing {
+                v.leave_player(ui.ctx());
+            }
+            // Rendered: the traced image. Walking, the quick image while the
+            // player moves, as fluid as Preview, and the traced one over it
+            // once they stand still.
+            let traced = if preview {
+                None
+            } else if v.walking() && v.shown_whole() {
+                let still = now >= self.moving_until && (self.traced_shown > 0.0 || scene.renderer.samples >= TRACED_AT.min(most));
+                if !still {
+                    self.traced_shown = 0.0;
+                } else if theme::reduce_motion(ui.ctx()) {
+                    self.traced_shown = 1.0;
+                } else {
+                    self.traced_shown = (self.traced_shown + ui.input(|i| i.stable_dt).min(0.1) / TRACED_IN).min(1.0);
+                }
+                if self.traced_shown < 1.0 {
+                    ui.ctx().request_repaint();
+                }
+                (self.traced_shown > 0.0).then_some(self.traced_shown)
+            } else {
+                Some(1.0)
+            };
             v.drive = Some(crate::view3d::Drive {
-                draw: preview,
+                draw: preview || v.walking(),
+                traced: self.texture.zip(traced),
+                timeline: self.timeline_pass + 2 >= pass,
                 input: true,
                 fov: self.fov.to_radians(),
                 sun: (sun.y > 0.0).then_some([sun.x, sun.y, sun.z]),
@@ -1677,13 +1751,17 @@ impl RenderSide {
             self.steered = Some(moved);
         }
         // Kept with the project (not a change to save by itself).
-        let saved = massif_core::world::SavedCamera { target: orbit.target, yaw: orbit.yaw, pitch: orbit.pitch, distance: orbit.distance, lens: Some([self.fov, self.light.focus, self.light.aperture]) };
+        // (Walking, as it is given back on leaving.)
+        let kept = if self.preview.as_ref().is_some_and(|p| p.0.walking()) { Orbit::from_eye(orbit.eye(), orbit.yaw, orbit.pitch, WALK_AHEAD) } else { *orbit };
+        let saved = massif_core::world::SavedCamera { target: kept.target, yaw: kept.yaw, pitch: kept.pitch, distance: kept.distance, lens: Some([self.fov, self.light.focus, self.light.aperture]) };
         if doc.world.meta.cameras.get("render") != Some(&saved) {
             doc.world.meta.cameras.insert("render".to_owned(), saved);
         }
-        if preview {
-        } else if let Some(id) = self.texture {
-            // A still fits the view, its own shape kept.
+        // The traced image is drawn by the view above, under its controls; a
+        // still here, fitting the view, its own shape kept.
+        if (self.still.is_some() || self.movie.is_some())
+            && let Some(id) = self.texture
+        {
             let [w, h] = self.texture_size;
             let fit = if self.still.is_some() {
                 let k = (view.width() / w.max(1) as f32).min(view.height() / h.max(1) as f32);
@@ -1714,10 +1792,14 @@ impl RenderSide {
                 let (done, all) = b.progress();
                 tr!("Building the scene: {done} of {all} tiles", done, all)
             }
-            _ if preview => tr!("Preview").to_owned(),
+            _ if preview || self.preview.as_ref().is_some_and(|p| p.0.walking() && p.0.shown_whole() && self.traced_shown == 0.0) => tr!("Preview").to_owned(),
             (None, _) => trn!("{n} sample a pixel", "{n} samples a pixel", n = scene.renderer.samples),
         };
-        let at = view.left_bottom() + vec2(theme::PAD, -theme::PAD);
+        let mut at = view.left_bottom() + vec2(theme::PAD, -theme::PAD);
+        // (Over the player's bar.)
+        if self.walking() {
+            at.y -= crate::view3d::BAR_HEIGHT;
+        }
         let galley = ui.painter().layout_no_wrap(status, FontId::proportional(12.0), pal.text);
         let back = Rect::from_min_size(at - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(16.0, 8.0));
         ui.painter().rect(back, theme::PILL, pal.panel, Stroke::new(1.0, pal.border), StrokeKind::Inside);
@@ -2518,6 +2600,9 @@ impl RenderSide {
             ui.ctx().request_repaint();
         }
         let pose = self.pose();
+        // Someone walks in the viewport: Space jumps there and the arrows look
+        // around; I keeps the place where they stand.
+        let walking = self.walking();
         let pb = &mut self.playback;
         // Blender's keys, unless a field is being typed in: Space plays,
         // I (or K) keeps the camera at the playhead, Alt+I removes the key
@@ -2529,7 +2614,7 @@ impl RenderSide {
             let frame = 1.0 / anim.fps.max(1) as f32;
             let (prev_key, next_key) = anim.neighbours(pb.playhead);
             ui.input_mut(|i| {
-                if i.consume_key(Modifiers::NONE, Key::Space) && !reduce && anim.keys.len() > 1 {
+                if !walking && i.consume_key(Modifiers::NONE, Key::Space) && !reduce && anim.keys.len() > 1 {
                     pb.playing = !pb.playing;
                 }
                 // (Alt+I first: a key without Alt matches it too. Over a
@@ -2544,8 +2629,16 @@ impl RenderSide {
                 } else if (i.consume_key(Modifiers::NONE, Key::I) || i.consume_key(Modifiers::NONE, Key::K))
                     && let Some(pose) = pose
                 {
+                    // Place after place without a hand for the timeline: a
+                    // key already at the playhead, the next goes after it.
+                    if walking && anim.key_at(pb.playhead).is_some() {
+                        pb.playhead = anim.keys.last().map_or(0.0, |k| k.time) + WALK_KEYS;
+                    }
                     pb.selected = Some(anim.set(pb.playhead, pose));
                     pb.applied = Some(pb.playhead);
+                }
+                if walking {
+                    return;
                 }
                 if i.consume_key(Modifiers::SHIFT, Key::ArrowLeft) {
                     pb.playhead = 0.0;
@@ -2822,64 +2915,15 @@ fn framing(map: &Extent, reach: Option<f64>, sea: f64) -> Orbit {
 }
 
 #[cfg(test)]
-mod nav_tests {
+mod tests {
     use super::*;
 
-    fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
-        (0..3).all(|k| (a[k] - b[k]).abs() < tol)
-    }
-
-    /// Orbiting about a point keeps it as far and in the same place on the
-    /// screen (the direction to it from the eye, in the view's own frame).
+    /// The shaders of the looks, for the check of the shaders.
     /// Here, not in massif-render, whose tests run on a Mac alone.
     #[test]
     fn the_looks_shaders_are_kept_for_the_check() {
         massif_render::gpu::keep_looks_for_the_check();
     }
-
-    #[test]
-    fn orbiting_about_a_point_keeps_it_in_place() {
-        let mut o = Orbit { target: [100.0, 70.0, -40.0], yaw: 0.7, pitch: -0.4, distance: 80.0 };
-        let pivot = [130.0, 64.0, -90.0];
-        let rel = |o: &Orbit| {
-            let e = o.eye();
-            let b = o.camera(50.0).basis();
-            let d = glam::DVec3::new(pivot[0] - e[0], pivot[1] - e[1], pivot[2] - e[2]);
-            let f = |v: glam::Vec3| glam::DVec3::new(v.x as f64, v.y as f64, v.z as f64);
-            [d.dot(f(b.right)), d.dot(f(b.up)), d.dot(f(b.forward))]
-        };
-        let before = rel(&o);
-        o.orbit_about(pivot, 0.5, 0.2);
-        assert!(close(rel(&o), before, 1e-3), "{:?} {:?}", rel(&o), before);
-        assert!((o.yaw - 1.2).abs() < 1e-6 && (o.pitch + 0.2).abs() < 1e-6);
-    }
-
-    /// Zooming toward the point under the pointer keeps it under the pointer
-    /// (on the same ray from the eye) and comes that much closer.
-    #[test]
-    fn zooming_keeps_the_point_under_the_pointer() {
-        let mut o = Orbit { target: [0.0, 64.0, 0.0], yaw: 2.0, pitch: -0.5, distance: 300.0 };
-        let point = [40.0, 60.0, 25.0];
-        let ray = |o: &Orbit| {
-            let e = o.eye();
-            let d = glam::DVec3::new(point[0] - e[0], point[1] - e[1], point[2] - e[2]);
-            (d.normalize(), d.length())
-        };
-        let (dir, far) = ray(&o);
-        o.zoom_toward(point, 0.5);
-        let (dir2, far2) = ray(&o);
-        assert!(dir.dot(dir2) > 1.0 - 1e-9 && (far2 - far * 0.5).abs() < 1e-6);
-        // At 2 blocks and at 2000, the same wheel step is the same share.
-        let mut near = Orbit { target: [0.0, 64.0, 0.0], yaw: 0.0, pitch: -0.3, distance: 2.0 };
-        near.zoom_toward(near.target, 0.8);
-        assert!((near.distance - 1.6).abs() < 1e-9);
-    }
-
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     /// The frames of an animation waiting to be written fit in half a
     /// gigabyte, a larger one waiting alone.

@@ -114,11 +114,13 @@ impl<T: Eq + std::hash::Hash> Touched<T> {
 
     /// Those changed since the last call, from now on kept again; `None`
     /// when nothing was watching.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub(crate) fn take(&mut self) -> Option<HashSet<T>> {
         self.0.replace(HashSet::new())
     }
 
     /// Whether there is nothing to look at.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub(crate) fn is_quiet(&self) -> bool {
         self.0.as_ref().is_some_and(HashSet::is_empty)
     }
@@ -622,6 +624,16 @@ impl Level {
             self.put(pos, Slot::Cold(blob));
         }
         self.hot = max_hot;
+    }
+
+    /// [`Level::trim`] for work that goes over a whole map, called after each
+    /// tile edited: nothing until a quarter more than `most` tiles are hot,
+    /// then many are cooled at once, in parallel. They come back as they
+    /// were, their heights being on the grid the codec stores.
+    pub fn trim_now_and_then(&mut self, most: usize) {
+        if self.hot > most + most / 4 {
+            self.trim(most);
+        }
     }
 
     /// Drop slab tiles in which no column exists any more.

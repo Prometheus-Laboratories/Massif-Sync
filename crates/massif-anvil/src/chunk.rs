@@ -147,6 +147,8 @@ pub struct ExportContext<'a> {
     /// Of each state, the half of a two-block plant it is: 1 the lower,
     /// 2 the upper, 4 more when waterlogged; 0 for every other block.
     halves: Vec<u8>,
+    /// The first and last of the states that are one.
+    halves_in: (u16, u16),
     /// The states of the mods' plants with no `layers` property (Conquest
     /// Reforged's reeds): on layers, they stand on them all the same, the
     /// layers kept under them, as WorldPainter lays them.
@@ -209,8 +211,10 @@ pub struct ExportContext<'a> {
     pub reach: i32,
     /// The block state of each decoration of caves (see
     /// [`massif_core::caves::decorate`]), [`SKIP`] where the version has
-    /// nothing like it; empty before 1.13.
-    decos: HashMap<massif_core::caves::decorate::Deco, u16>,
+    /// nothing like it and before 1.13, by its number.
+    decos: Vec<u16>,
+    /// Of those the game keeps a block entity for, its name and their state.
+    entity_decos: Vec<(&'static str, u16)>,
     /// The ores laid in the rock, if any.
     ores: Option<massif_core::ores::Placer>,
     /// The game's large veins, if laid: their blocks' states by
@@ -256,6 +260,8 @@ pub struct ExportContext<'a> {
     /// The states of the paths and of the farmland, which a solid block over
     /// them turns to dirt; whether each state is such a block.
     trodden: Vec<bool>,
+    /// The first and last of them.
+    trodden_in: (u16, u16),
     smothers: Vec<bool>,
     /// The block entity each state needs, by its id.
     entity_ids: Vec<Option<&'static str>>,
@@ -690,25 +696,22 @@ impl<'a> ExportContext<'a> {
         });
         // The decorations of caves: after the ice, before the ores (they
         // are neither rock an ore takes nor solid ground over one).
-        let decos: HashMap<massif_core::caves::decorate::Deco, u16> = if era == Era::Numbered {
-            HashMap::new()
-        } else {
-            massif_core::caves::decorate::Deco::all()
-                .into_iter()
-                .map(|d| {
-                    if d == massif_core::caves::decorate::Deco::PoolWater {
-                        return (d, wk.water.0);
-                    }
-                    let block = BlockDef { state: d.state(), color: [0; 3] };
-                    let (name, kept) = target.block(block.name());
-                    if name == "minecraft:air" || !name.contains(':') || !kept {
-                        return (d, SKIP);
-                    }
-                    states.push((name.to_owned(), block.properties().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()));
-                    (d, (states.len() - 1).min(SKIP as usize - 1) as u16)
-                })
-                .collect()
-        };
+        use massif_core::caves::decorate::Deco;
+        let mut decos = vec![SKIP; Deco::COUNT];
+        for d in Deco::all().into_iter().filter(|_| era != Era::Numbered) {
+            if d == Deco::PoolWater {
+                decos[d.index()] = wk.water.0;
+                continue;
+            }
+            let block = BlockDef { state: d.state(), color: [0; 3] };
+            let (name, kept) = target.block(block.name());
+            if name == "minecraft:air" || !name.contains(':') || !kept {
+                continue;
+            }
+            states.push((name.to_owned(), block.properties().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()));
+            decos[d.index()] = (states.len() - 1).min(SKIP as usize - 1) as u16;
+        }
+        let entity_decos = Deco::all().into_iter().filter_map(|d| Some((d.entity()?, decos[d.index()]))).collect();
         // The ores, after everything else: in stone and in deepslate.
         let first_ore = states.len().min(SKIP as usize - 1) as u16;
         let ore_states = world
@@ -902,7 +905,7 @@ impl<'a> ExportContext<'a> {
                 if !plant { 0 } else { 1 + massif_core::structures::of_sand(&s.0) as u8 }
             })
             .collect();
-        let trodden = states.iter().map(|(name, _)| matches!(name.as_str(), "minecraft:dirt_path" | "minecraft:grass_path" | "minecraft:farmland")).collect();
+        let trodden: Vec<bool> = states.iter().map(|(name, _)| matches!(name.as_str(), "minecraft:dirt_path" | "minecraft:grass_path" | "minecraft:farmland")).collect();
         let smothers = states.iter().map(|s| massif_core::connect::smothers(&text(s))).collect();
         let entity_ids = states.iter().map(|(name, _)| if era == Era::Numbered { None } else { target.block_entity(name) }).collect();
         let smothered = (
@@ -911,7 +914,7 @@ impl<'a> ExportContext<'a> {
         );
         let bands = mat.substrate_bands().map(|(y0, y1, b)| (y0, y1, b.map(|b| b.0)));
         let eighths = states.iter().map(|(name, props)| state_eighths(name, props)).collect();
-        let halves = states.iter().map(|(name, props)| {
+        let halves: Vec<u8> = states.iter().map(|(name, props)| {
             if !is_tall_plant(name) {
                 return 0;
             }
@@ -954,6 +957,7 @@ impl<'a> ExportContext<'a> {
             snowy,
             plant_layers,
             plant_wet,
+            halves_in: range_of(halves.len(), |s| halves[s] & 3 != 0),
             halves,
             perched,
             sitting,
@@ -974,6 +978,7 @@ impl<'a> ExportContext<'a> {
             ores: massif_core::ores::Placer::new(&world.meta.ores, world.meta.seed),
             ore_states,
             decos,
+            entity_decos,
             veins,
             first_ore,
             pockets: massif_core::pockets::Pockets::new(reg, world.meta.seed as u64, dim.min_y),
@@ -985,6 +990,7 @@ impl<'a> ExportContext<'a> {
             built,
             grounds,
             wild,
+            trodden_in: range_of(trodden.len(), |s| trodden[s]),
             trodden,
             smothers,
             entity_ids,
@@ -1676,6 +1682,10 @@ fn mend_halves(ctx: &ExportContext, blocks: &mut [u16], top: i32) {
     let half = |s: u16| ctx.halves.get(s as usize).copied().unwrap_or(0);
     let rows = (blocks.len() / 256).min((top - ctx.min_y).max(0) as usize + 1);
     for y in 0..rows {
+        // Rock, air and water, most layers hold none.
+        if !any_in(&blocks[y << 8..(y + 1) << 8], ctx.halves_in) {
+            continue;
+        }
         for c in 0..256 {
             let at = (y << 8) | c;
             let h = half(blocks[at]);
@@ -1754,11 +1764,30 @@ fn smother_paths(ctx: &ExportContext, blocks: &mut [u16], from: i32, top: i32) {
         return;
     }
     let rows = |y: i32| (y.clamp(ctx.min_y, ctx.max_y) - ctx.min_y) as usize * 256;
-    for i in rows(from)..rows(top.min(ctx.max_y - 1)) {
-        if ctx.trodden[blocks[i] as usize] && ctx.smothers[blocks[i + 256] as usize] {
-            blocks[i] = dirt;
+    for row in (rows(from)..rows(top.min(ctx.max_y - 1))).step_by(256) {
+        if !any_in(&blocks[row..row + 256], ctx.trodden_in) {
+            continue;
+        }
+        for i in row..row + 256 {
+            if ctx.trodden[blocks[i] as usize] && ctx.smothers[blocks[i + 256] as usize] {
+                blocks[i] = dirt;
+            }
         }
     }
+}
+
+/// The first and last of the states `is` says yes to; none: a range that
+/// holds no state.
+fn range_of(states: usize, is: impl Fn(usize) -> bool) -> (u16, u16) {
+    let first = (0..states).find(|&s| is(s));
+    let last = (0..states).rev().find(|&s| is(s));
+    first.zip(last).map_or((u16::MAX, 0), |(a, b)| (a as u16, b as u16))
+}
+
+/// Whether one of `blocks` lies between the two states: all of them looked
+/// at, which the compiler turns into wide comparisons.
+fn any_in(blocks: &[u16], (first, last): (u16, u16)) -> bool {
+    blocks.iter().fold(false, |any, &b| any | ((first <= b) & (b <= last)))
 }
 
 /// Lay the structures' blocks over the chunk whose corner is `(x0, z0)`;
@@ -1849,6 +1878,9 @@ fn stand_objects(ctx: &ExportContext, objects: &[Placement], x0: i32, z0: i32, b
         // A grown tree's roots and root ground, under its foot, go into the
         // ground only: never into the air where a slope falls away.
         let rooted = def.source == massif_core::treegen::SOURCE;
+        // One on posts: they go down through the air to the ground, never
+        // into it.
+        let posts = def.source == massif_core::treegen::STANDING;
         // Its fallen leaves and petals lie on the ground only: never in the
         // air where a slope falls away.
         let fallen: Vec<bool> = if rooted { def.palette.iter().map(|s| s.starts_with("minecraft:leaf_litter") || s.starts_with("minecraft:pink_petals")).collect() } else { Vec::new() };
@@ -1879,8 +1911,10 @@ fn stand_objects(ctx: &ExportContext, objects: &[Placement], x0: i32, z0: i32, b
                     // Unless it replaces the ground, an object only takes
                     // the place of air, water, plants and other objects; a
                     // sub-canopy one, of air, water and plants.
-                    let free = old == 0 || old == ctx.water || (old >= ctx.first_extra && old < if p.under { ctx.first_object } else { ctx.first_ore });
+                    let open = |old: u16| old == 0 || old == ctx.water || (old >= ctx.first_extra && old < if p.under { ctx.first_object } else { ctx.first_ore });
+                    let free = open(old);
                     let place = match rules {
+                        None if posts && by < def.anchor[1] as i32 => (0..def.anchor[1] as usize - by as usize).all(|n| blocks.get(i + (n << 8)).is_none_or(|&b| open(b))),
                         None if rooted && by < def.anchor[1] as i32 => !(old == 0 || old == ctx.water || (old >= ctx.first_extra && old < ctx.first_ore)),
                         None => (replace && !p.under) || free,
                         Some(_) if hollow => true,
@@ -2122,7 +2156,7 @@ fn fill_chunk(
             }
             // What grows and forms in the caves (see caves::decorate).
             for (y, deco) in caves.decorations.column(cell) {
-                let state = ctx.decos.get(&deco).copied().unwrap_or(SKIP);
+                let state = ctx.decos[deco.index()];
                 if state == SKIP || !(min_y..max_y).contains(&y) {
                     continue;
                 }
@@ -2539,7 +2573,7 @@ fn fill_chunk(
     // taken their place; a structure's own block entities come after.
     entities.retain(|&(id, x, y, z)| {
         let i = (((y - min_y) as usize) << 8) | ((((z - bz0) << 4) | (x - bx0)) as usize);
-        ctx.decos.iter().any(|(d, &s)| d.entity() == Some(id) && s == blocks[i])
+        ctx.entity_decos.contains(&(id, blocks[i]))
     });
     let placed = ctx.block_entities(bx0, bz0);
     entities.retain(|&(_, x, y, z)| !placed.iter().any(|(_, p)| *p == [x, y, z]));

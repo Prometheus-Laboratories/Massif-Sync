@@ -5200,7 +5200,7 @@ impl MassifApp {
         }
         let revision = self.doc.revision;
         let Some(link) = &mut self.game_link else { return };
-        if link.sending || link.sent.is_some_and(|(_, r)| r == revision) {
+        if link.sending || link.tried == Some(revision) || link.sent.is_some_and(|(_, r)| r == revision) {
             return;
         }
         match link.seen {
@@ -5217,12 +5217,12 @@ impl MassifApp {
             Ok(options) => options,
             Err(e) => {
                 // Said once: not again until the map changes.
-                link.sent = Some((self.doc.generation, revision));
+                link.tried = Some(revision);
                 return self.say(ctx, e, true, None);
             }
         };
         let Some(send) = link.send(self.doc.world.snapshot(), options) else { return };
-        link.sent = Some((self.doc.generation, revision));
+        link.tried = Some(revision);
         link.sending = true;
         self.jobs.push(Job::send_to_game(ctx, send));
     }
@@ -5833,9 +5833,15 @@ impl MassifApp {
             self.extra3d.iter_mut().for_each(View3d::invalidate_all);
             return self.say(ctx, if redo { tr!("Redid your change") } else { tr!("Undid your change") }, false, None);
         }
+        // A stroke's undo draws its own tiles again, as the stroke did
+        // (see `Document::take_dirty`), and not the whole map.
+        let in_place = self.doc.history.next_is_in_place(redo, self.doc.dim);
         let said = if redo { self.doc.redo().map(|label| tr!("Redid {label}", label)) } else { self.doc.undo().map(|label| tr!("Undid {label}", label)) };
         if let Some(said) = said {
             self.say(ctx, said, false, None);
+            if in_place {
+                return;
+            }
             self.map_cache.invalidate_all();
             self.view3d.invalidate_all();
             self.sculpt3d.invalidate_all();
@@ -5910,10 +5916,14 @@ impl MassifApp {
             if job.kind == jobs::JobKind::Import && matches!(outcome, Outcome::Failed(_) | Outcome::Cancelled) && self.game_link.as_ref().is_some_and(|l| l.importing) {
                 self.game_link = None;
             }
-            if job.kind == jobs::JobKind::Export
+            if job.kind == jobs::JobKind::Send
                 && let Some(link) = &mut self.game_link
             {
                 link.sending = false;
+                // Nothing of it failed: the map as it was then is there.
+                if let (Outcome::Sent(_), Some((generation, _)), Some(tried)) = (&outcome, link.sent, link.tried) {
+                    link.sent = Some((generation, tried));
+                }
             }
             match outcome {
                 Outcome::World { mut world, path, note } => {
@@ -6039,13 +6049,15 @@ impl MassifApp {
                     self.say(ctx, trn!("{n} tile synced from Minecraft", "{n} tiles synced from Minecraft", n = tiles), false, None);
                 }
                 Outcome::Sent(sent) => {
-                    if let Some(stats) = &sent.stats {
+                    // After each stroke, the game itself shows it: said only when it took a while.
+                    if let Some(stats) = sent.stats.as_ref().filter(|s| s.elapsed.as_secs() >= 2) {
                         self.say(ctx, tr!("Sent to Minecraft in {as_secs_f32:.1} s", as_secs_f32 = stats.elapsed.as_secs_f32()), false, None);
                     }
                     if let Some(link) = &mut self.game_link {
                         link.done(*sent);
                     }
                 }
+                Outcome::Received => {}
                 Outcome::TreeSheet { path, size: [w, h] } => {
                     let msg = tr!("Saved the sheet, {w} × {h} pixels, in {secs:.1} s", w, h, secs);
                     if let Some(Dialog::TreeSheet(form)) = &mut self.dialog {
@@ -6438,7 +6450,6 @@ impl MassifApp {
                     crate::sounds::play(Cue::Warning);
                     self.say(ctx, tr!("Cancelled"), false, None);
                 }
-                Outcome::Received => {}
             }
         }
         if !self.jobs.is_empty() {
@@ -6570,9 +6581,14 @@ impl MassifApp {
                 self.layout.toggle_maximize(id);
             }
         }
-        // The whole map in view (Home).
+        // The whole map in view (Home): the 3D View's under the pointer,
+        // else the map's.
         if pressed(Action::MapFit) {
-            self.fit_map();
+            let over = ctx.input(|i| i.pointer.hover_pos()).and_then(|p| self.area_at(ctx, p));
+            match over.filter(|&id| self.layout.current().root.editor_of(id) == Some(EditorKind::View3d)) {
+                Some(id) => self.slot3d(id).show_all(),
+                None => self.fit_map(),
+            }
         }
         if pressed(Action::ShowWater) {
             self.show_water(!self.water_shown());
@@ -7996,7 +8012,7 @@ impl MassifApp {
                 let shows_3d = self.layout.current().root.shows(EditorKind::View3d);
                 let view = Self::map_view(&mut self.maps, self.map_framing, id);
                 view.follow_tool(self.tools.tool, self.settings.map_follows_tool);
-                view.linked = self.game_link.is_some();
+                view.linked = self.game_link.as_ref().is_some_and(|l| l.sent.is_some_and(|(generation, _)| generation == self.doc.generation));
                 view.ui(
                     &mut cui,
                     MapInput {
@@ -8029,6 +8045,9 @@ impl MassifApp {
                 }
             }
             EditorKind::View3d => {
+                if cui.input(|i| i.pointer.hover_pos()).is_some_and(|p| content.contains(p)) {
+                    self.pov_from = Some(PovFrom::View3d(id));
+                }
                 // Opened on a map it has not built: what the 2D map read of
                 // its tiles, for a first look at once.
                 if cui.input(|i| i.pointer.hover_pos()).is_some_and(|p| content.contains(p)) {
@@ -8068,7 +8087,7 @@ impl MassifApp {
                 }
                 let called = egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(&mut cui, |ui| panels::sculpt_toolbar(ui, &mut self.tools, &mut self.brushes, &self.doc.world.registry));
+                    .show(&mut cui, |ui| panels::sculpt_toolbar(ui, &mut self.tools, self.sculpt3d.play, &mut self.brushes, &self.doc.world.registry));
                 if called.inner {
                     self.call_brushes(cui.ctx());
                 }
@@ -8551,7 +8570,7 @@ impl MassifApp {
             _ => None,
         };
         if std::mem::take(&mut self.tools.grow_trees) {
-            self.dialog = Some(Dialog::GrowTrees(Box::new(crate::grow_trees::GrowForm::new())));
+            self.dialog = Some(Dialog::GrowTrees(Box::new(crate::grow_trees::GrowForm::new(crate::grow_trees::conquest_loaded(self.blocks.catalogue.as_deref())))));
         }
         if let Some(biomes) = self.tools.run_auto.take() {
             let snapshot = self.doc.world.snapshot();
@@ -8894,8 +8913,11 @@ impl MassifApp {
                 match choice {
                     Choice::Keep => {}
                     Choice::Close => keep = false,
-                    Choice::Apply(op) => {
+                    Choice::Apply(mut op) => {
                         keep = false;
+                        if let massif_core::graph::Reshape::Rivers { paint, .. } = &mut op {
+                            *paint = crate::tools::RiverSettings::default().paint(&self.doc.world.registry);
+                        }
                         let snapshot = self.doc.world.snapshot();
                         let bed = self.doc.world.registry.terrain_by_name("Gravel");
                         self.jobs.push(Job::reshape(ctx, snapshot, self.doc.dim, op, bed, self.doc.revision).on(self.doc.generation));
@@ -9051,7 +9073,7 @@ impl MassifApp {
                 let layer = n.checked_sub(1).and_then(|k| self.doc.world.registry.object_layers.get(k as usize)).filter(|l| !l.removed).map(|l| l.name.clone());
                 let catalogue = self.blocks.catalogue.clone();
                 let response = modal(ctx, "grow trees").show(ctx, |ui| {
-                    choice = form.ui(ui, layer.as_deref(), catalogue.as_deref());
+                    choice = form.ui(ui, layer.as_deref(), catalogue.as_ref());
                 });
                 if response.should_close() {
                     keep = false;
@@ -9451,7 +9473,8 @@ impl MassifApp {
                     Choice::Close => keep = false,
                     Choice::Run => {
                         let copy = self.doc.world.snapshot();
-                        form.start(copy, self.doc.dim, self.doc.path.clone());
+                        let trees = crate::grow_trees::conquest_loaded(self.blocks.catalogue.as_deref()).then(|| crate::grow_trees::conquest_set().clone());
+                        form.start(copy, self.doc.dim, self.doc.path.clone(), trees);
                     }
                     Choice::Apply(world, label) => self.doc.apply_script(*world, &label),
                 }
@@ -10695,8 +10718,11 @@ impl MassifApp {
         let now = ctx.input(|i| i.time);
         self.apply_memory_limit(&ctx, now);
         crate::graphics::set_loading(crate::graphics::Loading { whole: self.settings.load_whole, distance: self.settings.view_distance });
-        // Walking in 3D Sculpt held the mouse, and its view is gone.
+        // Walking in a view held the mouse, and the view is gone.
         self.sculpt3d.release_if_hidden(&ctx);
+        self.view3d.release_if_hidden(&ctx);
+        self.extra3d.iter_mut().for_each(|v| v.release_if_hidden(&ctx));
+        self.render_side.release_if_hidden(&ctx);
         // A 3D view the workspace no longer shows builds nothing, and gives
         // its memory back after a while.
         self.view3d.rest_if_hidden(&ctx);
@@ -10808,7 +10834,7 @@ impl MassifApp {
         // The game's Undo and Redo: steps of the map's history, read even
         // while its land comes in, so that none is taken to the next map.
         let steps = self.game_link.as_mut().map_or(0, |l| l.history_steps());
-        if steps != 0 && self.linked_game().is_some() {
+        if steps != 0 && self.linked_game().is_some() && !self.doc.history.is_recording() {
             (0..steps.unsigned_abs()).for_each(|_| self.map_history(&ctx, steps < 0));
         }
         self.follow_live(&ctx);
@@ -10930,10 +10956,12 @@ impl MassifApp {
         self.tour_ui(&ctx);
         self.autosave_tick(&ctx);
 
-        // The path being laid out, as the map and the 3D views show it.
+        // The path or the river being laid out, as the map and the 3D views show it.
         let laying = self.tools.tool == Tool::Road;
+        let digging = self.tools.tool == Tool::River;
         crate::path_styles::settle(&mut self.doc, &mut self.tools, &ctx);
-        let drafted = self.tools.path_preview.tick(&self.doc, self.tools.road_draft.as_mut().filter(|_| laying), &self.tools.road, &ctx);
+        let river = self.tools.river_draft.as_mut().filter(|_| digging).map(|d| (d, &self.tools.river));
+        let drafted = self.tools.path_preview.tick(&self.doc, self.tools.road_draft.as_mut().filter(|_| laying), &self.tools.road, river, &ctx);
         // What the Structures tool is about to do, the same.
         self.tools.structure.rt.end_frame(ctx.input(|i| i.pointer.latest_pos()));
         let want = crate::structure_hand::wanted(&self.doc, &self.tools);
@@ -11070,6 +11098,9 @@ impl eframe::App for MassifApp {
         // The player's view holding the mouse keeps the pointer at its
         // crosshair.
         self.sculpt3d.pin_pointer(raw_input);
+        self.view3d.pin_pointer(raw_input);
+        self.extra3d.iter_mut().for_each(|v| v.pin_pointer(raw_input));
+        self.render_side.pin_pointer(raw_input);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -11087,7 +11118,7 @@ impl eframe::App for MassifApp {
         self.updates.poll();
         self.update_tick(ui.ctx());
         // The map's species, for every picker of trees.
-        crate::species_ui::publish(ui.ctx(), &self.doc.world.registry.species);
+        crate::species_ui::publish(ui.ctx(), &self.doc.world.registry.species, (self.doc.generation, self.doc.revision), crate::grow_trees::conquest_loaded(self.blocks.catalogue.as_deref()));
         // A panic in the frame is stopped here, the map kept (see
         // `after_panic`); the next frame goes on.
         let drawn = crate::startup::catch(|| {
@@ -12293,6 +12324,9 @@ mod populate_village_tests;
 #[cfg(test)]
 #[path = "view3d_structure_shots.rs"]
 mod view3d_structure_shots;
+#[cfg(test)]
+#[path = "player_tests.rs"]
+mod player_tests;
 
 #[cfg(test)]
 #[path = "structure_hand_tests.rs"]
@@ -12327,6 +12361,9 @@ mod grow_trees_tests;
 #[cfg(test)]
 #[path = "perf_tests.rs"]
 mod perf_tests;
+#[cfg(test)]
+#[path = "undo_views_tests.rs"]
+mod undo_views_tests;
 #[cfg(test)]
 #[path = "memory_use_tests.rs"]
 mod memory_use_tests;
@@ -13125,11 +13162,12 @@ mod tests {
         use crate::team::{Guest, Host, Role, Team};
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!("massif-team-game-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let world = dir.join("world-1");
+        std::fs::create_dir_all(&world).unwrap();
         let game = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         std::fs::write(dir.join("players.port"), game.local_addr().unwrap().port().to_string()).unwrap();
         let file = dir.join("request.massiflink");
-        std::fs::write(&file, r#"{"seq": 1, "world": "C:/saves/New World", "dimension": "overworld", "area": [0, 0, 7, 7], "version": "26.3"}"#).unwrap();
+        std::fs::write(&file, serde_json::json!({"seq": 1, "world": world, "dimension": "overworld", "area": [0, 0, 7, 7], "version": "26.3"}).to_string()).unwrap();
 
         let mut one = harness(ThemeChoice::Dark);
         one.run_steps(3);
@@ -15874,10 +15912,15 @@ mod tests {
             h.run_steps(2);
         };
         let (yaw, _, target, _) = h.state().render_side.view_now().unwrap();
+        let far = |h: &egui_kittest::Harness<'static, MassifApp>, p: [f64; 3]| {
+            let eye = h.state().render_side.view_now().unwrap().3;
+            (0..3).map(|k| (eye[k] - p[k]).powi(2)).sum::<f64>().sqrt()
+        };
+        let before = far(&h, target);
         drag(&mut h, PointerButton::Primary, vec2(120.0, 0.0));
-        let (yaw2, _, target2, _) = h.state().render_side.view_now().unwrap();
+        let (yaw2, _, _, _) = h.state().render_side.view_now().unwrap();
         assert!((yaw2 - yaw).abs() > 0.3, "a left drag turned the view ({yaw} to {yaw2})");
-        assert!((0..3).all(|k| (target2[k] - target[k]).abs() < 1e-6), "about the point looked at");
+        assert!(far(&h, target) > before * 0.4 && far(&h, target) < before * 2.5, "about the land, not away from it");
         h.run_steps(30);
         let (yaw, _, target, _) = h.state().render_side.view_now().unwrap();
         drag(&mut h, PointerButton::Secondary, vec2(80.0, 40.0));
@@ -15896,7 +15939,7 @@ mod tests {
         h.run_steps(12);
         let eye2 = h.state().render_side.view_now().unwrap().3;
         assert!(eye2[1] < eye[1] - 2.0, "the wheel came closer: {} to {}", eye[1], eye2[1]);
-        // Flying: as far in a time high up as low down.
+        // Flying: farther in a time high up than low down.
         let fly = |h: &mut egui_kittest::Harness<'static, MassifApp>, eye: [f64; 3]| {
             h.state_mut().render_side.set_view(eye, [eye[0] + 100.0, eye[1] - 10.0, eye[2] + 100.0]);
             h.run_steps(2);
@@ -15909,7 +15952,7 @@ mod tests {
             (after[0] - before[0]).hypot(after[2] - before[2])
         };
         let (high, low) = (fly(&mut h, [300.0, 900.0, 300.0]), fly(&mut h, [300.0, 120.0, 300.0]));
-        assert!(high > 1.0 && (high / low - 1.0).abs() < 0.2, "one speed high and low: {high} and {low}");
+        assert!(low > 1.0 && high > low * 2.0, "faster high over the land: {high} and {low}");
         // The wheel while flying: faster, kept with the project.
         let speed = h.state().doc.world.meta.fly.get("render").map_or(20.0, |f| f.speed);
         h.key_down(Key::W);
@@ -16916,7 +16959,7 @@ mod tests {
             image::save_buffer(dir.join(format!("{name}.png")), &rgba, w, hgt, image::ColorType::Rgba8).unwrap();
         };
         shot(&mut h, "walk-river-orbit");
-        h.state_mut().tools.sculpt.player = true;
+        h.state_mut().sculpt3d.play = true;
         h.run_steps(20);
         let areas: Vec<(AreaId, Rect)> = h.ctx.data(|d| d.get_temp(Id::unique("massif areas"))).unwrap();
         let view = areas.into_iter().find(|(id, _)| h.state().layout.current().root.editor_of(*id) == Some(EditorKind::Sculpt3d)).map(|(_, r)| r).unwrap();
@@ -17020,7 +17063,7 @@ mod tests {
         h.run_steps(5);
         let yaw = (-(toward.0 as f32)).atan2(-(toward.1 as f32));
         h.state_mut().sculpt3d.camera = crate::view3d::Camera { target: [x as f64 + 0.5, top as f64, z as f64 + 0.5], yaw, pitch: 0.35, distance: 20.0 };
-        h.state_mut().tools.sculpt.player = true;
+        h.state_mut().sculpt3d.play = true;
         h.run_steps(3);
         let wait = |h: &mut egui_kittest::Harness<'_, MassifApp>| {
             let mut frames = 0;
@@ -17117,6 +17160,101 @@ mod tests {
             wait(&mut h);
             shot(&mut h, "game-sea");
         }
+    }
+
+    /// The link with a Minecraft being played, from the window: the land asked
+    /// for opened, its player shown (told only to who says the token), a
+    /// change sent on its own, and the game's Undo stepping the map back and
+    /// sending the land as it was. Looking around sends nothing. With
+    /// MASSIF_SNAPSHOT_DIR, the window linked and the settings, 16:9.
+    #[test]
+    fn a_game_linked_gets_each_change_and_its_undo() {
+        use std::io::{BufRead, Write};
+        let shots = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(PathBuf::from);
+        let dir = std::env::temp_dir().join(format!("massif-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skins")).unwrap();
+        // The game: its land, and its player told live.
+        let mut land = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Hills, seed: 3, ..GenParams::default() });
+        let world = dir.join("world-9");
+        massif_anvil::export(&land.snapshot(), &world, &ExportOptions { target: massif_anvil::Target::release("26.3").unwrap(), overwrite: true, ..ExportOptions::default() }, &massif_anvil::Progress::default()).unwrap();
+        let file = dir.join("request.massiflink");
+        std::fs::write(&file, serde_json::to_vec(&serde_json::json!({"seq": 9, "world": world, "dimension": "overworld", "area": [-8, -8, 7, 7], "version": "26.3"})).unwrap()).unwrap();
+        let top = land.dims[0].ground_mut().tile_mut(TilePos::containing(10, 10)).unwrap().top.get(massif_core::coords::local_index(10, 10));
+        let mut frame: serde_json::Value = serde_json::from_str(include_str!("testdata/player-frame.json")).unwrap();
+        frame["players"][0]["at"] = serde_json::json!([10.5, top as f64, 10.5]);
+        frame["players"][0]["skin"] = "alex".into();
+        image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([90 + (x * 2) as u8, 110, 60 + (y * 2) as u8, 255])).save(dir.join("skins/alex.png")).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let token = "f".repeat(64);
+        std::fs::write(dir.join("players.port"), format!("{}\n{token}\n", listener.local_addr().unwrap().port())).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut said = String::new();
+            std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut said).unwrap();
+            assert_eq!(said.trim_end(), token);
+            while s.write_all(format!("{frame}\n").as_bytes()).is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+
+        let mut h = harness(ThemeChoice::Dark);
+        h.set_size(vec2(1600.0, 900.0));
+        h.run_steps(3);
+        let until = |h: &mut egui_kittest::Harness<'static, MassifApp>, what: &str, done: &dyn Fn(&MassifApp) -> bool| {
+            let started = std::time::Instant::now();
+            while !done(h.state()) {
+                assert!(started.elapsed().as_secs() < 180, "{what}: {:?}", h.state().game_link.as_ref().map(|l| (l.importing, l.sending, l.sent, l.tried)));
+                h.step();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let ctx = h.ctx.clone();
+        h.state_mut().link_game(&ctx, file);
+        until(&mut h, "the land opens", &|app| app.linked_game().is_some());
+        until(&mut h, "the player shows", &|app| app.players_shown.is_some());
+        let top_at = |app: &MassifApp| crate::tools::probe(&app.doc, 10, 10).unwrap().height;
+        let was = top_at(h.state());
+
+        // Looking around, and what the Render side keeps with the map.
+        {
+            let app = h.state_mut();
+            app.doc.world.meta.render_traced = !app.doc.world.meta.render_traced;
+            app.doc.mark_changed();
+        }
+        let looked = h.state().doc.revision;
+        until(&mut h, "looking around is found to change nothing", &|app| app.linked_game().is_some_and(|l| !l.sending && l.sent.is_some_and(|(_, r)| r == looked)));
+        assert!(!dir.join("sent.json").exists(), "a camera moved sent the land");
+
+        {
+            let app = h.state_mut();
+            app.doc.history.begin("Raise", 0);
+            massif_core::ops::raise(&mut app.doc.history.edit(&mut app.doc.world, 0), &massif_core::brush::Brush { radius: 14.0, ..Default::default() }, 14.0, 14.0, 12.0, massif_core::ops::Surface::Top);
+            app.doc.history.commit();
+            app.doc.mark_changed();
+        }
+        until(&mut h, "the change is sent", &|_| dir.join("sent-9-1/send.json").exists());
+        until(&mut h, "and taken", &|app| app.linked_game().is_some_and(|l| !l.sending));
+        if let Some(out) = &shots {
+            for _ in 0..60 {
+                h.step();
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            h.render().unwrap().save(out.join("minecraft-linked.png")).unwrap();
+        }
+        // Undo pressed in the game.
+        std::fs::write(dir.join("history.json"), r#"{"seq": 9, "back": 1}"#).unwrap();
+        until(&mut h, "the game's Undo is sent back", &|_| dir.join("sent-9-2/send.json").exists());
+        assert_eq!(top_at(h.state()), was);
+        if let Some(out) = &shots {
+            h.state_mut().dialog = Some(Dialog::Preferences(PrefsSection::MinecraftSync));
+            for _ in 0..20 {
+                h.step();
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            h.render().unwrap().save(out.join("minecraft-sync-settings.png")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Developer mode offers the Developer panel: the frames, the memory
@@ -19423,7 +19561,7 @@ mod tests {
         };
         let areas: Vec<(AreaId, Rect)> = h.ctx.data(|d| d.get_temp(Id::unique("massif areas"))).unwrap_or_default();
         if let Some(view) = areas.into_iter().find(|(id, _)| h.state().layout.current().root.editor_of(*id) == Some(EditorKind::Sculpt3d)).map(|(_, r)| r) {
-            h.state_mut().tools.sculpt.player = true;
+            h.state_mut().sculpt3d.play = true;
             h.event(egui::Event::PointerMoved(view.center()));
             h.run_steps(5);
             if let Some(player) = h.state_mut().sculpt3d.player_mut() {
@@ -21204,7 +21342,7 @@ mod tests {
         h.run_steps(20);
         let areas: Vec<(AreaId, Rect)> = h.ctx.data(|d| d.get_temp(Id::unique("massif areas"))).unwrap();
         let view = areas.into_iter().find(|(id, _)| h.state().layout.current().root.editor_of(*id) == Some(EditorKind::Sculpt3d)).map(|(_, r)| r).unwrap();
-        h.state_mut().tools.sculpt.player = true;
+        h.state_mut().sculpt3d.play = true;
         let at = view.center() + vec2(0.0, 60.0);
         h.event(egui::Event::PointerMoved(at));
         h.run_steps(20);
@@ -21573,7 +21711,7 @@ mod tests {
             .find(|(id, _)| h.state().layout.current().root.editor_of(*id) == Some(EditorKind::Sculpt3d))
             .map(|(_, r)| r)
             .expect("the 3D Sculpt workspace shows its editor");
-        h.state_mut().tools.sculpt.player = true;
+        h.state_mut().sculpt3d.play = true;
         h.event(egui::Event::PointerMoved(view.center() + vec2(0.0, 60.0)));
         h.run_steps(20);
         let p = h.state().sculpt3d.player().expect("walking");
@@ -21659,7 +21797,7 @@ mod tests {
         h.run_steps(5);
         // Player off, the orbit camera returns, from the eyes.
         let eye = h.state().sculpt3d.camera.eye();
-        h.state_mut().tools.sculpt.player = false;
+        h.state_mut().sculpt3d.play = false;
         h.run_steps(2);
         assert!(h.state().sculpt3d.player().is_none());
         let camera = h.state().sculpt3d.camera;
@@ -22134,7 +22272,7 @@ mod tests {
         h.run_steps(20);
         let areas: Vec<(AreaId, Rect)> = h.ctx.data(|d| d.get_temp(Id::unique("massif areas"))).unwrap();
         let view = areas.into_iter().find(|(id, _)| h.state().layout.current().root.editor_of(*id) == Some(EditorKind::Sculpt3d)).map(|(_, r)| r).unwrap();
-        h.state_mut().tools.sculpt.player = true;
+        h.state_mut().sculpt3d.play = true;
         h.event(egui::Event::PointerMoved(view.center()));
         h.run_steps(5);
         // Flying a little off the hill's top, looking at it.
@@ -22210,7 +22348,7 @@ mod tests {
         h.run_steps(20);
         let areas: Vec<(AreaId, Rect)> = h.ctx.data(|d| d.get_temp(Id::unique("massif areas"))).unwrap();
         let view = areas.into_iter().find(|(id, _)| h.state().layout.current().root.editor_of(*id) == Some(EditorKind::Sculpt3d)).map(|(_, r)| r).unwrap();
-        h.state_mut().tools.sculpt.player = true;
+        h.state_mut().sculpt3d.play = true;
         h.event(egui::Event::PointerMoved(view.center()));
         h.run_steps(5);
         // Ghost, from the control at the bottom right.
@@ -23000,6 +23138,20 @@ mod tests {
         }
     }
 
+    /// Until the river laid out is shown as it will be dug, worked out beside
+    /// the interface.
+    pub(super) fn laid_out(h: &mut egui_kittest::Harness<'_, MassifApp>) {
+        for _ in 0..2000 {
+            if h.state().tools.river_draft.as_ref().is_none_or(|d| d.made.is_some()) {
+                h.run_steps(2);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.step();
+        }
+        panic!("the river is never worked out");
+    }
+
     pub(super) fn click_on(h: &mut egui_kittest::Harness<'_, MassifApp>, p: egui::Pos2, button: egui::PointerButton) {
         h.event(egui::Event::PointerMoved(p));
         h.step();
@@ -23522,6 +23674,122 @@ mod tests {
         }
     }
 
+    /// A river dug with the tool is taken up again by a click on it, changed,
+    /// then taken away: the ground is as it was before it. Its way is worked
+    /// out while a point is dragged; MASSIF_PERF prints how long that takes.
+    #[test]
+    fn a_river_is_taken_up_again_and_taken_away() {
+        use crate::tools::{RiverHit, dig_draft, press_river, remove_river};
+        let mut doc = crate::doc::Document::new(massif_core::generate::generate(&massif_core::generate::GenParams { tiles_x: 8, tiles_z: 8, ..Default::default() }), None, 9);
+        let mut tools = crate::tools::ToolState::default();
+        tools.select(Tool::River);
+        let ground = |doc: &crate::doc::Document| {
+            let l = doc.dimension().ground();
+            let mut at: Vec<_> = l.positions().collect();
+            at.sort_unstable();
+            at.into_iter()
+                .flat_map(|p| {
+                    let t = l.view(p).unwrap();
+                    (0..massif_core::coords::TILE_AREA).map(|k| (t.top.get(k).to_bits(), t.fluid.get(k), t.terrain.get(k), t.biome.get(k), t.objects.get(k))).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The highest dry land of the middle.
+        let sea = doc.world.meta.sea_level as f32;
+        let high = |x: i32, z: i32| crate::tools::probe(&doc, x, z).map_or(f32::MIN, |p| p.height);
+        let (x, z) = (-300..300).step_by(20).flat_map(|z| (-300..300).step_by(20).map(move |x| (x, z))).max_by(|a, b| high(a.0, a.1).total_cmp(&high(b.0, b.1))).unwrap();
+        assert!(high(x, z) > sea, "dry land");
+        let before = ground(&doc);
+        let mut note = None;
+        press_river(&doc, &mut tools, None, (x as f32, z as f32), false, 4.0, &mut note);
+        assert!(tools.river_draft.is_some(), "{note:?}");
+        dig_draft(&mut doc, &mut tools);
+        assert_eq!(doc.dimension().rivers.len(), 1);
+        let dug = ground(&doc);
+        assert!(dug != before);
+        // Clicked in its middle: in hand again, and a point of it dragged.
+        let way = doc.dimension().rivers[0].course.clone();
+        let mid = way[way.len() / 2];
+        press_river(&doc, &mut tools, None, mid, false, 4.0, &mut note);
+        let draft = tools.river_draft.as_ref().expect("taken up");
+        assert_eq!(draft.editing, Some(doc.dimension().rivers[0].id));
+        let i = draft.plan.course.len() / 2;
+        let at = draft.plan.course[i];
+        let k = press_river(&doc, &mut tools, Some(RiverHit::Course(i)), at, false, 4.0, &mut note).expect("a point in hand");
+        let mut took = Vec::new();
+        for step in 0..20 {
+            let settings = tools.river.clone();
+            let draft = tools.river_draft.as_mut().unwrap();
+            draft.layout.through[k - 1] = (at.0 + step as f32, at.1 + 0.7 * step as f32);
+            let t = std::time::Instant::now();
+            draft.plan(&doc, &settings, Some(k));
+            took.push(t.elapsed().as_secs_f32() * 1000.0);
+        }
+        took.sort_by(f32::total_cmp);
+        if std::env::var_os("MASSIF_PERF").is_some() {
+            println!("a river of {} points dragged: median {:.1} ms, worst {:.1} ms", tools.river_draft.as_ref().unwrap().plan.course.len(), took[10], took[19]);
+        }
+        // The line follows, a few frames behind.
+        let shown = tools.river_draft.as_ref().unwrap().plan.course.clone();
+        for step in 0.. {
+            let settings = tools.river.clone();
+            let draft = tools.river_draft.as_mut().unwrap();
+            draft.plan(&doc, &settings, Some(k));
+            let p = draft.layout.through[k - 1];
+            if draft.plan.course != shown && draft.plan.course.iter().any(|q| (p.0 - q.0).hypot(p.1 - q.1) < 4.0) {
+                break;
+            }
+            assert!(step < 2000, "the line never follows");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if std::env::var_os("MASSIF_PERF").is_some() {
+            // A long one, over a map of 4,096 blocks.
+            let big = crate::doc::Document::new(massif_core::generate::generate(&massif_core::generate::GenParams { tiles_x: 32, tiles_z: 32, ..Default::default() }), None, 9);
+            let layout = crate::tools::RiverLayout { source: (-1700.0, -900.0), through: vec![(0.0, 0.0)], end: Some((1700.0, 900.0)), ..Default::default() };
+            let mut draft = crate::tools::RiverDraft::new(layout.source);
+            draft.layout = layout;
+            let long = tools.river.clone();
+            let t = std::time::Instant::now();
+            draft.plan(&big, &long, None);
+            println!("laid out first: {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
+            // (The copy of the map it is chased on, taken once.)
+            draft.plan(&big, &long, Some(1));
+            let mut took: Vec<f32> = (0..12)
+                .map(|step| {
+                    draft.layout.through[0] = (step as f32 * 6.0, step as f32 * 4.0);
+                    let t = std::time::Instant::now();
+                    draft.plan(&big, &long, Some(1));
+                    t.elapsed().as_secs_f32() * 1000.0
+                })
+                .collect();
+            took.sort_by(f32::total_cmp);
+            let t = std::time::Instant::now();
+            draft.plan(&big, &long, Some(1));
+            println!("held still: {:.2} ms", t.elapsed().as_secs_f32() * 1000.0);
+            let t = std::time::Instant::now();
+            draft.plan(&big, &long, None);
+            println!("let go: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+            let mut worst = 0.0f32;
+            while draft.settling() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let t = std::time::Instant::now();
+                draft.settle(&big, &long);
+                worst = worst.max(t.elapsed().as_secs_f32() * 1000.0);
+            }
+            println!("its fine way: {:.0} ms after, {worst:.1} ms of the interface", t.elapsed().as_secs_f32() * 1000.0);
+            println!("a river of {:.0} blocks dragged: median {:.1} ms, worst {:.1} ms", massif_core::hydro::course::length(&draft.plan.course), took[6], took[11]);
+        }
+        dig_draft(&mut doc, &mut tools);
+        assert_eq!(doc.dimension().rivers.len(), 1, "changed, not another one");
+        assert!(ground(&doc) != dug);
+        let way = doc.dimension().rivers[0].course.clone();
+        let mid = way[way.len() / 2];
+        press_river(&doc, &mut tools, None, mid, false, 4.0, &mut note);
+        remove_river(&mut doc, &mut tools);
+        assert!(doc.dimension().rivers.is_empty());
+        assert!(ground(&doc) == before, "the ground is as it was before it");
+    }
+
     /// The River tool: a click and the water finds its way down from the
     /// source; the course dragged bends it, a click elsewhere gives it an
     /// end, a right-click takes a point back, Enter digs it. No GPU needed.
@@ -23548,6 +23816,7 @@ mod tests {
         let (source, end) = river_ends(h.state());
         let p = at(&h, source);
         click_on(&mut h, p, egui::PointerButton::Primary);
+        laid_out(&mut h);
         let draft = h.state().tools.river_draft.clone().expect("a click places the source");
         assert!(draft.plan.course.len() > 10, "the water finds its way: {}", draft.plan.course.len());
         assert!(draft.layout.through.is_empty() && draft.layout.end.is_none());
@@ -23555,6 +23824,7 @@ mod tests {
         let mid = draft.plan.course[draft.plan.course.len() / 3];
         let from = at(&h, mid);
         drag_on(&mut h, from, from + vec2(30.0, 25.0));
+        laid_out(&mut h);
         let draft = h.state().tools.river_draft.clone().unwrap();
         assert_eq!(draft.layout.through.len(), 1, "{:?}", draft.layout);
         let bend = draft.layout.through[0];
@@ -23562,6 +23832,7 @@ mod tests {
         // A click elsewhere: where it ends.
         let p = at(&h, end);
         click_on(&mut h, p, egui::PointerButton::Primary);
+        laid_out(&mut h);
         let draft = h.state().tools.river_draft.clone().unwrap();
         assert!(draft.layout.end.is_some());
         let last = *draft.plan.course.last().unwrap();
@@ -23569,6 +23840,7 @@ mod tests {
         // The point taken back with the right button.
         let p = at(&h, bend);
         click_on(&mut h, p, egui::PointerButton::Secondary);
+        laid_out(&mut h);
         assert!(h.state().tools.river_draft.as_ref().unwrap().layout.through.is_empty());
         h.event(egui::Event::Key {
             key: egui::Key::Enter,
@@ -23704,7 +23976,7 @@ mod tests {
         {
             let app = h.state_mut();
             let mut draft = app.tools.river_draft.take().unwrap();
-            draft.plan(&app.doc, &app.tools.river, None);
+            draft.finish(&app.doc, &app.tools.river);
             app.tools.river_draft = Some(draft);
         }
         h.run_steps(10);
@@ -23871,7 +24143,7 @@ mod tests {
             app.layout.active = 4; // 3D Sculpt
             let y = crate::tools::probe(&app.doc, first[0] as i32, first[1] as i32).map_or(80.0, |p| p.height);
             app.sculpt3d.camera = crate::view3d::Camera { target: [first[0] as f64 + 0.5, y as f64, first[1] as f64 + 0.5], yaw: first[2], pitch: first[3], distance: 20.0 };
-            app.tools.sculpt.player = true;
+            app.sculpt3d.play = true;
         }
         h.run_steps(5);
         let wait = |h: &mut egui_kittest::Harness<'_, MassifApp>| {
@@ -23935,7 +24207,7 @@ mod tests {
         }
         h.state_mut().dialog = None;
         h.state_mut().layout.active = 4; // 3D Sculpt
-        h.state_mut().tools.sculpt.player = false;
+        h.state_mut().sculpt3d.play = false;
         h.run_steps(5);
         let wait = |h: &mut egui_kittest::Harness<'_, MassifApp>| {
             let mut quiet = 0;
@@ -24906,7 +25178,7 @@ mod tests {
         // across it to the temples south of it (the camera set before the
         // player's view starts from it).
         h.state_mut().sculpt3d.camera = crate::view3d::Camera { target: [centre.0 as f64 - 9.5, plaza_y as f64 + 1.0, centre.1 as f64 - 25.5], yaw: (-21.0f32).atan2(-90.0), pitch: 0.12, distance: 20.0 };
-        h.state_mut().tools.sculpt.player = true;
+        h.state_mut().sculpt3d.play = true;
         h.run_steps(3);
         let mut frames = 0;
         while frames < 20 || h.state().sculpt3d.pending() > 0 {
@@ -24920,7 +25192,7 @@ mod tests {
             let (w, hgt, rgba) = h.state().sculpt3d.read_back().expect("the 3D view rendered");
             image::save_buffer(dir.join("conquest-player.png"), &rgba, w, hgt, image::ColorType::Rgba8).unwrap();
         }
-        h.state_mut().tools.sculpt.player = false;
+        h.state_mut().sculpt3d.play = false;
 
         // The export: for 1.20.1, into the instance's saves, no warning.
         h.state_mut().layout.active = 0;
@@ -28300,7 +28572,7 @@ mod tests {
         }
         openers.push(("Snowfall".into(), Box::new(|app: &mut MassifApp, ctx: &egui::Context| app.command(ctx, Command::Snowfall))));
         openers.push(("ReplaceTerrain".into(), Box::new(|app: &mut MassifApp, ctx: &egui::Context| app.command(ctx, Command::ReplaceTerrain(None)))));
-        for section in [PrefsSection::Appearance, PrefsSection::Accessibility, PrefsSection::Typeface, PrefsSection::Sounds, PrefsSection::Notifications, PrefsSection::Memory, PrefsSection::Autosave, PrefsSection::Keyboard, PrefsSection::Updates, PrefsSection::Graphics, PrefsSection::Developer, PrefsSection::Experimental] {
+        for section in [PrefsSection::Appearance, PrefsSection::Accessibility, PrefsSection::Typeface, PrefsSection::Sounds, PrefsSection::Notifications, PrefsSection::Memory, PrefsSection::Autosave, PrefsSection::Keyboard, PrefsSection::Updates, PrefsSection::Graphics, PrefsSection::MinecraftSync, PrefsSection::Developer, PrefsSection::Experimental] {
             openers.push((format!("Settings-{section:?}"), Box::new(move |app: &mut MassifApp, _: &egui::Context| app.dialog = Some(Dialog::Preferences(section)))));
         }
         openers.push(("Recover".into(), Box::new(|app: &mut MassifApp, _: &egui::Context| app.dialog = Some(Dialog::Recover))));

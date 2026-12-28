@@ -22,6 +22,7 @@
 //! something needs them elsewhere: [`Engine::tiles`] gives them on the CPU,
 //! [`Engine::gpu_tiles`] on the card, for views that draw from it.
 
+use massif_core::hydro::{lay::Bed, shape::Net};
 use crate::compile::Compiled;
 use crate::gpu::{Gpu, GpuGrid, GpuTile, Job};
 use crate::kernel::{BRICK, Brick, Geo, Grid, Stats};
@@ -217,6 +218,8 @@ enum Key {
     Stats { hash: u64, port: u8, lod: i8 },
     /// Geometry a node made, whole.
     Geo { hash: u64, port: u8 },
+    /// The rivers a node traced over the whole terrain.
+    Net { hash: u64 },
     /// A simulation's refinement over window `(x, z)` (see [`windows`]) of
     /// level `lod`.
     Window { hash: u64, port: u8, lod: i8, x: u32, z: u32 },
@@ -231,6 +234,7 @@ enum Entry {
     Stats(Stats),
     Geo(Arc<Geo>),
     Brick(Arc<Brick>),
+    Net(Arc<Net>),
 }
 
 impl Entry {
@@ -241,16 +245,21 @@ impl Entry {
             Entry::Whole(g) => g.data.len() * 4,
             Entry::Stats(_) => 64,
             Entry::Geo(g) => geo_bytes(g),
+            Entry::Net(n) => 256 + n.rivers.iter().map(|r| std::mem::size_of_val(&r.knots[..])).sum::<usize>() + n.lakes.iter().map(|l| l.cells.len()).sum::<usize>(),
             Entry::Brick(b) => b.data.len() * 4 + 32,
         }
     }
 }
 
-/// Least recently used goes first.
+/// Least recently used goes first, the cheapest to make again before the
+/// rest.
 #[derive(Default)]
 struct Cache {
     map: HashMap<Key, (Entry, u64)>,
-    order: BTreeMap<u64, Key>,
+    /// The entries by when they were last used, those of each
+    /// [`Key::worth`] apart, so that letting the oldest cheap one go never
+    /// looks through the others.
+    order: [BTreeMap<u64, Key>; 3],
     tick: u64,
     bytes: usize,
     budget: usize,
@@ -259,14 +268,30 @@ struct Cache {
     tile_budget: Option<usize>,
 }
 
+impl Key {
+    /// What goes first when the cache is full: tiles and bricks (0), then
+    /// refinement windows (1). A simulation's whole result or a node's
+    /// geometry, or its rivers (2), cost far more to make again, and a map
+    /// written window by window needs them for every window (a window is
+    /// needed only by the few map windows over it).
+    fn worth(&self) -> usize {
+        match self {
+            Key::Tile { .. } | Key::Brick { .. } => 0,
+            Key::Window { .. } => 1,
+            Key::Whole { .. } | Key::Stats { .. } | Key::Geo { .. } | Key::Net { .. } => 2,
+        }
+    }
+}
+
 impl Cache {
     fn get(&mut self, key: &Key) -> Option<Entry> {
         self.tick += 1;
         let tick = self.tick;
         let (entry, last) = self.map.get_mut(key)?;
-        self.order.remove(last);
+        let order = &mut self.order[key.worth()];
+        order.remove(last);
         *last = tick;
-        self.order.insert(tick, *key);
+        order.insert(tick, *key);
         Some(entry.clone())
     }
 
@@ -276,11 +301,12 @@ impl Cache {
         if matches!(key, Key::Tile { .. }) {
             self.tile_bytes += entry.bytes();
         }
-        if let Some((old, last)) = self.map.insert(key, (entry, self.tick)) {
+        let tick = self.tick;
+        if let Some((old, last)) = self.map.insert(key, (entry, tick)) {
             self.freed(&key, &old);
-            self.order.remove(&last);
+            self.order[key.worth()].remove(&last);
         }
-        self.order.insert(self.tick, key);
+        self.order[key.worth()].insert(tick, key);
         self.trim();
     }
 
@@ -298,41 +324,28 @@ impl Cache {
             && self.tile_bytes > most
         {
             // An eighth more, not to look for the oldest at every tile.
-            let victims: Vec<(u64, Key)> = self.order.iter().filter(|(_, k)| matches!(k, Key::Tile { .. })).map(|(t, k)| (*t, *k)).collect();
-            for (tick, oldest) in victims {
-                if self.tile_bytes <= most - most / 8 {
+            let mut over = self.tile_bytes - (most - most / 8);
+            let mut victims = Vec::new();
+            for (tick, key) in self.order[0].iter().filter(|(_, k)| matches!(k, Key::Tile { .. })) {
+                if over == 0 {
                     break;
                 }
-                self.order.remove(&tick);
-                if let Some((e, _)) = self.map.remove(&oldest) {
-                    self.freed(&oldest, &e);
-                }
+                over = over.saturating_sub(self.map.get(key).map_or(0, |(e, _)| e.bytes()));
+                victims.push((*tick, *key));
             }
-        }
-        if self.bytes <= self.budget {
-            return;
-        }
-        // Tiles go first, oldest first, then refinement windows: a
-        // simulation's whole result or a node's geometry costs far more to
-        // make again than either, and a map written window by window needs
-        // them for every window (a window is needed only by the few map
-        // windows over it).
-        for cheap in [true, false] {
-            let victims: Vec<(u64, Key)> = self.order.iter().filter(|(_, k)| if cheap { matches!(k, Key::Tile { .. } | Key::Brick { .. }) } else { matches!(k, Key::Window { .. }) }).map(|(t, k)| (*t, *k)).collect();
             for (tick, oldest) in victims {
-                if self.bytes <= self.budget {
-                    return;
-                }
-                self.order.remove(&tick);
+                self.order[0].remove(&tick);
                 if let Some((e, _)) = self.map.remove(&oldest) {
                     self.freed(&oldest, &e);
                 }
             }
         }
-        while self.bytes > self.budget {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
-            if let Some((e, _)) = self.map.remove(&oldest) {
-                self.freed(&oldest, &e);
+        for worth in 0..self.order.len() {
+            while self.bytes > self.budget {
+                let Some((_, oldest)) = self.order[worth].pop_first() else { break };
+                if let Some((e, _)) = self.map.remove(&oldest) {
+                    self.freed(&oldest, &e);
+                }
             }
         }
     }
@@ -412,8 +425,18 @@ impl Engine {
     /// comes back for the rest; simulations and their windows, which its
     /// tiles share, have the whole of the budget as before.
     pub fn for_one_run(self, bytes: usize) -> Self {
-        self.cache.lock().expect("lock").tile_budget = Some(bytes);
+        self.set_tile_budget(Some(bytes));
         self
+    }
+
+    /// Sets what tiles alone may hold of the cache's budget (`None`: as much
+    /// as the rest), letting the oldest go at once if they hold more; gives
+    /// what they might hold before.
+    pub fn set_tile_budget(&self, bytes: Option<usize>) -> Option<usize> {
+        let mut c = self.cache.lock().expect("lock");
+        let was = std::mem::replace(&mut c.tile_budget, bytes);
+        c.trim();
+        was
     }
 
     /// The memory the cache may hold, in bytes.
@@ -735,6 +758,11 @@ impl Engine {
                     }
                 }
                 self.feeds_to_cpu(c, n, tiles, have);
+                // A mesh's columns once, rather than by each tile that finds
+                // them missing.
+                for mesh in geos.iter().filter_map(|g| g.as_ref()?.mesh()) {
+                    mesh.columns();
+                }
                 tiles
                     .par_iter()
                     .map(|&(l, x, z)| {
@@ -939,8 +967,45 @@ impl Engine {
                     })
                     .collect()
             }
+            Kernel::Traced { lay, halo, .. } => {
+                let net = self.traced(c, n, cancel)?;
+                let bed = Bed::new(&net);
+                self.feeds_to_cpu(c, n, tiles, have);
+                tiles
+                    .par_iter()
+                    .map(|&(l, x, z)| {
+                        if cancel() {
+                            return Err(EvalError::Cancelled);
+                        }
+                        let read = Rect::tile(x, z).expand(halo);
+                        let ins: Vec<Option<Grid>> = node.inputs.iter().map(|i| i.filter(|&s| c.kind(s).is_raster()).map(|src| assemble(have, src, l, read))).collect();
+                        let refs: Vec<Option<&Grid>> = ins.iter().map(Option::as_ref).collect();
+                        let mut outs = fresh();
+                        lay(&ctx_of(c, &geos, n, l, Rect::tile(x, z), &[], &[]), &bed, &refs, &mut outs);
+                        Ok(done(outs))
+                    })
+                    .collect()
+            }
             Kernel::Volume { .. } => unreachable!("not made by tiles"),
         }
+    }
+
+    /// The rivers of node `n`, found once over the whole terrain.
+    fn traced(&self, c: &Compiled, n: usize, cancel: Cancel) -> Result<Arc<Net>, EvalError> {
+        let node = &c.nodes[n];
+        let Kernel::Traced { trace, .. } = node.spec.kernel else { unreachable!("only rivers are traced") };
+        let key = Key::Net { hash: node.hash };
+        if let Some(Entry::Net(net)) = self.get(&key) {
+            return Ok(net);
+        }
+        let run = c.sim_lod();
+        let whole = c.space.whole(run);
+        let inputs: Vec<Option<Grid>> = node.inputs.iter().map(|i| i.filter(|&s| c.kind(s).is_raster()).map(|src| self.region(c, src, run, whole, cancel)).transpose()).collect::<Result<_, _>>()?;
+        let refs: Vec<Option<&Grid>> = inputs.iter().map(Option::as_ref).collect();
+        let net = Arc::new(trace(&ctx_of(c, &[], n, run, whole, &[], &[]), &refs, cancel).ok_or(EvalError::Cancelled)?);
+        self.counters.globals.fetch_add(1, Ordering::Relaxed);
+        self.put(key, Entry::Net(net.clone()));
+        Ok(net)
     }
 
     /// For each input of node `n`, the geometry feeding it, made whole;
@@ -1305,6 +1370,7 @@ fn feeds(c: &Compiled, n: usize, l: i8, x: i32, z: i32) -> Vec<Option<Feed>> {
             .map(|(k, i)| if carry.contains(&Some(k as u8)) { at_tile(*i) } else { None })
             .chain(driven.map(|_| None))
             .collect(),
+        Kernel::Traced { halo, .. } => node.inputs.iter().map(|i| i.filter(|&s| c.kind(s).is_raster()).map(|src| Feed { src, lod: l, rect: tile.expand(halo) })).collect(),
         Kernel::Output | Kernel::Geometry { .. } | Kernel::Volume { .. } => Vec::new(),
     }
 }
@@ -1494,5 +1560,27 @@ mod cache_tests {
         e.set_cache_budget(300 << 10);
         assert_eq!(e.cache_bytes(), 1 << 18, "one left under 300 KB");
         assert_eq!(e.cache_budget(), 300 << 10);
+    }
+
+    /// Tiles kept to a budget of their own go, the oldest first, and leave
+    /// the simulations' windows alone; given back, they stay.
+    #[test]
+    fn tiles_may_have_a_budget_of_their_own() {
+        let e = Engine::new(Settings { cache_mb: 64 });
+        let tile = |x: i32| Key::Tile { hash: 1, port: 0, lod: 0, x, z: 0 };
+        let grid = || Arc::new(Grid::new(0, Rect::new(0, 0, 256, 256), vec![0.0; 65536]));
+        e.put(Key::Window { hash: 2, port: 0, lod: 0, x: 0, z: 0 }, Entry::Whole(grid()));
+        for x in 0..8 {
+            e.put(tile(x), Entry::Whole(grid()));
+        }
+        let full = e.cache_bytes();
+        assert_eq!(e.set_tile_budget(Some(1 << 20)), None);
+        assert!(e.cache_bytes() <= full - (4 << 18), "{} of {full}", e.cache_bytes());
+        assert!(e.get(&tile(0)).is_none() && e.get(&tile(7)).is_some());
+        assert!(e.get(&Key::Window { hash: 2, port: 0, lod: 0, x: 0, z: 0 }).is_some());
+        assert_eq!(e.set_tile_budget(None), Some(1 << 20));
+        let kept = e.cache_bytes();
+        e.put(tile(9), Entry::Whole(grid()));
+        assert_eq!(e.cache_bytes(), kept + (1 << 18));
     }
 }

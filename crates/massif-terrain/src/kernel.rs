@@ -31,7 +31,7 @@ pub struct Ctx<'a> {
     pub stats: &'a [Option<Stats>],
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     /// The geometry feeding input `k`, when it is connected.
     pub fn geo(&self, k: usize) -> Option<&Geo> {
         self.geos.get(k).and_then(Option::as_deref)
@@ -41,10 +41,14 @@ impl Ctx<'_> {
     /// there, or its value.
     #[inline]
     pub fn num_at(&self, name: &str, k: usize) -> f32 {
-        match self.params.spec().param(name).and_then(|(i, _)| self.driven.get(i).copied().flatten()) {
-            Some(field) => field[k],
-            None => self.params.f(name),
-        }
+        self.num(name).at(k)
+    }
+
+    /// Number setting `name` over `rect`, looked up once for all its
+    /// samples.
+    #[inline]
+    pub fn num(&self, name: &str) -> Num<'a> {
+        Num { field: self.params.spec().param(name).and_then(|(i, _)| self.driven.get(i).copied().flatten()), value: self.params.f(name) }
     }
 
     /// The field driving setting `name`, when one does.
@@ -61,6 +65,24 @@ impl Ctx<'_> {
     pub fn world(&self, i: i32, j: i32) -> (f64, f64) {
         let s = self.spacing();
         (i as f64 * s, j as f64 * s)
+    }
+}
+
+/// A number setting over a kernel's samples ([`Ctx::num`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Num<'a> {
+    field: Option<&'a [f32]>,
+    value: f32,
+}
+
+impl Num<'_> {
+    /// At sample `k`: the field driving it there, or its value.
+    #[inline(always)]
+    pub fn at(&self, k: usize) -> f32 {
+        match self.field {
+            Some(field) => field[k],
+            None => self.value,
+        }
     }
 }
 
@@ -282,6 +304,13 @@ pub type GeometryFn = fn(&Ctx, &[Option<&Grid>], &(dyn Fn() -> bool + Sync)) -> 
 /// `out` has one plane set per output, the geometry ones left empty.
 pub type RasterizeFn = fn(&Ctx, &[Arc<Geo>], &mut [Vec<f32>]);
 
+/// The rivers of the whole terrain, from the raster inputs over it at
+/// `ctx.lod`, the simulations' level; `None` when cancelled.
+pub type TraceFn = fn(&Ctx, &[Option<&Grid>], &(dyn Fn() -> bool + Sync)) -> Option<massif_core::hydro::shape::Net>;
+/// Fills the outputs at the samples `ctx.rect` of `ctx.lod` from the rivers
+/// and the raster inputs there, a halo around them.
+pub type LayFn = fn(&Ctx, &massif_core::hydro::lay::Bed, &[Option<&Grid>], &mut [Vec<f32>]);
+
 /// Blocks a side of a brick of a volume.
 pub const BRICK: i32 = 16;
 
@@ -398,12 +427,38 @@ pub struct MapPlanes<'a> {
 /// A decoded image, as file inputs read it: rows from the north,
 /// `channels` values per pixel, each from 0 to 1 (or as stored, for
 /// floating-point images).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
     pub channels: u8,
     pub data: Vec<f32>,
+    /// The file's own values 0 and 1 stand for, where `data` was fitted
+    /// from its lowest to its highest (an OpenEXR).
+    pub fitted: Option<[f32; 2]>,
+    /// The lowest and highest brightness of `data`, once asked for.
+    pub extent: std::sync::OnceLock<[f32; 2]>,
+}
+
+impl Image {
+    /// The lowest and highest brightness of its pixels.
+    pub fn extent(&self) -> [f32; 2] {
+        *self.extent.get_or_init(|| match self.channels {
+            0..=2 => massif_core::heightmap::lowest_highest(&self.data),
+            n => massif_core::heightmap::lowest_highest(&self.data.chunks_exact(n as usize).map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).collect::<Vec<f32>>()),
+        })
+    }
+
+    /// `v`, a value of `data`, as the file holds it.
+    pub fn own(&self, v: f32) -> f32 {
+        self.fitted.map_or(v, |[lo, hi]| lo + (hi - lo) * v)
+    }
+
+    /// Whether the file holds heights (or other measures) rather than
+    /// fractions, 0 for black and 1 for white.
+    pub fn measures(&self) -> bool {
+        self.fitted.is_some_and(|r| !massif_core::heightmap::fractions(r))
+    }
 }
 
 /// The world outside the graph, as the host (the app, a test) gives it.

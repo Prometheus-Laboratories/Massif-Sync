@@ -287,7 +287,7 @@ pub enum Scope {
     Map,
     /// Flying over the 3D view.
     Fly,
-    /// In 3D Sculpt's Player.
+    /// As a player in a 3D view.
     Player,
 }
 
@@ -367,6 +367,8 @@ pub enum Action {
     FlyUp,
     FlyFaster,
     Noclip,
+    /// Player on and off, over any 3D view.
+    Player,
     WalkForward,
     WalkBack,
     WalkLeft,
@@ -400,7 +402,7 @@ impl Action {
         list.extend([BrushSmaller, BrushLarger, TurnLeft, TurnRight, TurnReset, Turn30, Turn45, Turn90]);
         list.extend([Pan, MapZoomIn, MapZoomOut, MapZoomReset, MapFit, ShowWater, LayerUp, LayerDown, LightRight, LightLeft, ObjectTurn, ObjectTurnBack, SelectAll, Deselect, InvertSelection, SelectAdd, SelectSubtract]);
         list.extend([FlyForward, FlyBack, FlyLeft, FlyRight, FlyUp, FlyDown, FlyFaster, Noclip]);
-        list.extend([WalkForward, WalkBack, WalkLeft, WalkRight, Jump, Sneak, Sprint, LookLeft, LookRight, LookUp, LookDown, ReleaseMouse, Ghost]);
+        list.extend([Player, WalkForward, WalkBack, WalkLeft, WalkRight, Jump, Sneak, Sprint, LookLeft, LookRight, LookUp, LookDown, ReleaseMouse, Ghost]);
         list
     }
 
@@ -460,6 +462,7 @@ impl Action {
             FlyUp => "fly.up",
             FlyFaster => "fly.faster",
             Noclip => "fly.noclip",
+            Player => "player.walk",
             WalkForward => "player.forward",
             WalkBack => "player.back",
             WalkLeft => "player.left",
@@ -485,7 +488,7 @@ impl Action {
             Intensity(_) | BrushSmaller | BrushLarger | TurnLeft | TurnRight | TurnReset | Turn30 | Turn45 | Turn90 => Area::Brushes,
             LightRight | LightLeft | ObjectTurn | ObjectTurnBack | Pan | SelectAll | Deselect | InvertSelection | SelectAdd | SelectSubtract | MapZoomIn | MapZoomOut | MapZoomReset | MapFit | ShowWater | LayerUp | LayerDown => Area::Map,
             FlyForward | FlyBack | FlyLeft | FlyRight | FlyDown | FlyUp | FlyFaster | Noclip => Area::View3d,
-            WalkForward | WalkBack | WalkLeft | WalkRight | Jump | Sneak | Sprint | LookLeft | LookRight | LookUp | LookDown | ReleaseMouse | Ghost => Area::Player,
+            Player | WalkForward | WalkBack | WalkLeft | WalkRight | Jump | Sneak | Sprint | LookLeft | LookRight | LookUp | LookDown | ReleaseMouse | Ghost => Area::Player,
         }
     }
 
@@ -493,6 +496,8 @@ impl Action {
         use Action::*;
         match self {
             Pan | SelectAdd | SelectSubtract | Cancel | LayerUp | LayerDown => Scope::Map,
+            // (Over any 3D view, walking or not.)
+            Player => Scope::Global,
             _ => match self.area() {
                 Area::View3d => Scope::Fly,
                 Area::Player => Scope::Player,
@@ -578,6 +583,7 @@ impl Action {
             FlyDown => tr!("Down"),
             FlyUp => tr!("Up"),
             FlyFaster => tr!("Faster (hold)"),
+            Player => tr!("Player: walk in a 3D view, on and off"),
             WalkForward => tr!("Walk forward"),
             WalkBack => tr!("Walk back"),
             WalkLeft => tr!("Walk left"),
@@ -695,6 +701,7 @@ impl Action {
             FlyUp => vec![k(Key::E), k(Key::PageUp)],
             FlyFaster => vec![Chord::mods(Mods::SHIFT)],
             Noclip => vec![k(Key::N)],
+            Player => vec![k(Key::P)],
             WalkForward => vec![k(Key::W)],
             WalkBack => vec![k(Key::S)],
             WalkLeft => vec![k(Key::A)],

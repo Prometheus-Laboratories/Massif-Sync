@@ -57,11 +57,13 @@ impl Forest {
     }
 
     /// The tiles trees stand in, in order.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub(crate) fn tiles(&self) -> impl Iterator<Item = TilePos> + '_ {
         self.tiles.keys().copied()
     }
 
     /// The trees standing in tile `pos` are `trees`, whose columns are its.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub(crate) fn set_tile(&mut self, pos: TilePos, trees: Vec<Tree>) {
         if trees.is_empty() {
             self.tiles.remove(&pos);

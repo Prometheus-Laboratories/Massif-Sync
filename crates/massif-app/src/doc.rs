@@ -151,6 +151,7 @@ fn sample_heights(dim: &Dimension, revision: u64, generation: u64) -> Heights {
 
 /// A dimension and a level of the map (see [`Document::place`]).
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
 pub struct Place {
     dim: massif_core::world::DimensionKind,
     level: massif_core::level::LevelId,
@@ -461,12 +462,14 @@ impl Document {
     }
 
     /// Where one works: the dimension and the level, to find them again.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub fn place(&self) -> Place {
         Place { dim: self.dimension().kind, level: self.dimension().levels[self.active_level.min(self.dimension().levels.len() - 1)].id }
     }
 
     /// Others changed the map: one still works where one did (`place`), and
     /// the steps of the history, made of the map before, are no more.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub fn changed_by_others(&mut self, place: Place) {
         self.dim = self.world.dims.iter().position(|d| d.kind == place.dim).unwrap_or(0);
         self.active_level = self.dimension().levels.iter().position(|l| l.id == place.level).unwrap_or(0);

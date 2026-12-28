@@ -689,6 +689,184 @@ fn pbr_and_metals() {
     }
 }
 
+/// A catalogue of a mod's blocks that are not whole ones, for a mod made in a
+/// test.
+fn a_mod_of(ids: &[&str]) -> massif_assets::Catalogue {
+    let block = |id: &&str| massif_assets::Block {
+        id: id.to_string(),
+        name: id.to_string(),
+        top: None,
+        side: None,
+        bottom: None,
+        top_tint: massif_assets::Tint::None,
+        side_tint: massif_assets::Tint::None,
+        full_cube: false,
+        translucent: false,
+        tall: false,
+        color: [128; 3],
+        side_color: [128; 3],
+        category: massif_assets::Category::Plants,
+        cross: false,
+        properties: Vec::new(),
+    };
+    massif_assets::Catalogue { version: "1.21.1".into(), source: PathBuf::new(), blocks: ids.iter().map(block).collect(), textures: Default::default(), mods: Vec::new(), skipped: Vec::new(), definitions: Default::default(), registered: Default::default(), biomes: Vec::new(), colors: Default::default(), connected: Default::default(), stonecutting: Vec::new(), state_properties: Default::default(), turns: Default::default() }
+}
+
+/// A block whose state has several models (a mod's leaves, turned every way)
+/// shows the one of its place in the map, as in the 3D View: here a field of
+/// plates, red or blue, each of the colour `look_of_place` says. The scene does not
+/// start at the map's origin.
+#[test]
+fn a_block_shows_the_look_of_its_place() {
+    use crate::chunk::{Chunk, Section, VOLUME};
+    use crate::models::{Library, look_of_place};
+    use crate::scene::Patch;
+    let Some((device, queue)) = device() else { return };
+    let plate = |colour: &str| format!(r##"{{"textures":{{"all":"mod:block/{colour}"}},"elements":[{{"from":[0,0,0],"to":[16,8,16],"faces":{{"up":{{"texture":"#all"}},"down":{{"texture":"#all"}}}}}}]}}"##).into_bytes();
+    let zip = stored_zip(&[
+        ("assets/mod/blockstates/plate.json", br#"{"variants":{"":[{"model":"mod:block/red"},{"model":"mod:block/blue","y":90}]}}"#.to_vec()),
+        ("assets/mod/models/block/red.json", plate("red")),
+        ("assets/mod/models/block/blue.json", plate("blue")),
+        ("assets/mod/textures/block/red.png", png(16, 16, |_, _| [220, 30, 30, 255])),
+        ("assets/mod/textures/block/blue.png", png(16, 16, |_, _| [30, 30, 220, 255])),
+    ]);
+    let library = Library::of_archives(vec![massif_assets::zip::Archive::from_bytes(zip).unwrap()]);
+    let cat = a_mod_of(&["mod:plate"]);
+    let materials = Materials::with_library(Some(Arc::new(cat)), Some(library), device.limits().max_texture_array_layers as usize);
+    let m = materials.id("mod:plate", &[]);
+    let (x0, z0, min_y) = (3, -5, -64);
+    let mut blocks = Box::new([crate::materials::AIR; VOLUME]);
+    blocks[..256].fill(m);
+    let mut patch = Patch::new(x0, z0, 1, 1, 1);
+    patch.put(Chunk { x: x0, z: z0, sections: vec![Section::Mixed(blocks)] });
+    let built = patch.build(&materials.classes(), &materials.lights());
+    let mut r = Renderer::new(&device, &queue, Extent { x0, z0, width: 1, depth: 1, min_y, sections: 1 });
+    r.sea_level = min_y as f64;
+    r.sync_materials(&materials);
+    assert!(r.put(built));
+    r.flush();
+    let (w, h) = (256u32, 256u32);
+    r.resize(w, h);
+    let mut light = Light::default();
+    light.set_time(12.0, 172.0, 45.0, 0.0);
+    let corner = [x0 as f64 * 16.0, min_y as f64, z0 as f64 * 16.0];
+    let camera = Camera::orbit([corner[0] + 8.0, corner[1] + 0.5, corner[2] + 8.0], 0.0, -1.5, 60.0, 20f32.to_radians());
+    while r.samples < 8 {
+        let cmd = r.render(&camera, &light, false).unwrap();
+        queue.submit([cmd]);
+    }
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let (_, _, rgba) = r.read_image().unwrap();
+    let (basis, tan) = (camera.basis(), (camera.fov_y * 0.5).tan());
+    let mut seen = [0; 2];
+    for z in 0..16 {
+        for x in 0..16 {
+            let at = [x as f64 + 0.5, 0.5, z as f64 + 0.5];
+            let d = glam::Vec3::from_array(std::array::from_fn(|k| (corner[k] + at[k] - camera.eye[k]) as f32));
+            let far = d.dot(basis.forward) * tan;
+            let px = ((0.5 + 0.5 * d.dot(basis.right) / far) * w as f32) as usize;
+            let py = ((0.5 - 0.5 * d.dot(basis.up) / far) * h as f32) as usize;
+            let p = &rgba[(py * w as usize + px) * 4..][..4];
+            let look = look_of_place(corner[0] as i32 + x, min_y, corner[2] as i32 + z, 2);
+            assert_eq!((p[2] > p[0]) as usize, look, "the plate at {x}, {z}: {p:?}");
+            seen[look] += 1;
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 80), "both looks, about as often: {seen:?}");
+}
+
+/// A model that reaches over the blocks around its own (a mod's tuft of
+/// leaves) is drawn whole there: sheets of three blocks by three, square to
+/// each axis, through the block before their own, their own and the one after,
+/// each looked at from the front, at the corner of eight sections, of eight
+/// bricks and inside a brick. What is beside the sheet shows nothing of it.
+#[test]
+fn a_model_is_whole_in_the_blocks_it_reaches() {
+    use crate::chunk::{Chunk, Section, VOLUME};
+    use crate::models::Library;
+    use crate::scene::Patch;
+    let Some((device, queue)) = device() else { return };
+    let names: Vec<String> = (0..9).map(|k| format!("mod:sheet_{}_{}", ["x", "y", "z"][k / 3], k % 3)).collect();
+    let mut files = vec![("assets/mod/textures/block/red.png".to_owned(), png(16, 16, |_, _| [230, 20, 20, 255]))];
+    for (k, name) in names.iter().enumerate() {
+        let (axis, name) = (k / 3, &name[4..]);
+        let (mut from, mut to) = ([-16; 3], [32; 3]);
+        from[axis] = [-8, 8, 24][k % 3];
+        to[axis] = from[axis];
+        let sides = [["east", "west"], ["up", "down"], ["south", "north"]][axis].map(|f| format!(r##""{f}":{{"texture":"#all","uv":[0,0,16,16]}}"##)).join(",");
+        files.push((format!("assets/mod/blockstates/{name}.json"), format!(r#"{{"variants":{{"":{{"model":"mod:block/{name}"}}}}}}"#).into_bytes()));
+        files.push((format!("assets/mod/models/block/{name}.json"), format!(r##"{{"textures":{{"all":"mod:block/red"}},"elements":[{{"from":{from:?},"to":{to:?},"faces":{{{sides}}}}}]}}"##).into_bytes()));
+    }
+    let files: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    let library = Library::of_archives(vec![massif_assets::zip::Archive::from_bytes(stored_zip(&files)).unwrap()]);
+    let cat = a_mod_of(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let materials = Materials::with_library(Some(Arc::new(cat)), Some(library), device.limits().max_texture_array_layers as usize);
+    let sheets: Vec<u16> = names.iter().map(|n| materials.id(n, &[])).collect();
+    assert!(sheets.iter().all(|&m| m != crate::materials::AIR));
+    let min_y = 0;
+    for axis in 0..3 {
+        // Three rows, each of one place, with the three depths.
+        let (across, up) = ([2, 0, 0][axis], [1, 2, 1][axis]);
+        let stands: Vec<([i32; 3], usize)> = (0..9)
+            .map(|k| {
+                let (depth, mut at) = (k / 3, [0; 3]);
+                (at[axis], at[across], at[up]) = ([16, 20, 18][k % 3], 16 * (depth as i32 + 1) + [0, 4, 2][k % 3], [16, 28, 38][k % 3]);
+                (at, depth)
+            })
+            .collect();
+        let mut patch = Patch::new(0, 0, 4, 4, 3);
+        for (cx, cz) in (0..4).flat_map(|cx| (0..4).map(move |cz| (cx, cz))) {
+            let mut sections = [(); 3].map(|_| Box::new([crate::materials::AIR; VOLUME]));
+            for (at, depth) in stands.iter().filter(|(at, _)| at[0] / 16 == cx && at[2] / 16 == cz) {
+                sections[at[1] as usize / 16][((at[1] % 16 * 16 + at[2] % 16) * 16 + at[0] % 16) as usize] = sheets[axis * 3 + depth];
+            }
+            patch.put(Chunk { x: cx, z: cz, sections: sections.map(Section::Mixed).into() });
+        }
+        patch.spread_models(&materials);
+        let built = patch.build(&materials.classes(), &materials.lights());
+        let mut r = Renderer::new(&device, &queue, Extent { x0: 0, z0: 0, width: 4, depth: 4, min_y, sections: 3 });
+        r.sea_level = min_y as f64;
+        r.sync_materials(&materials);
+        assert!(r.put(built));
+        r.flush();
+        let (w, h) = (384u32, 384u32);
+        r.resize(w, h);
+        let mut light = Light::default();
+        light.set_time(12.0, 172.0, 45.0, 0.0);
+        let (yaw, pitch) = [(std::f32::consts::FRAC_PI_2, 0.0), (0.0, -1.5), (0.0, 0.0)][axis];
+        let mut middle = [18.0; 3];
+        (middle[across], middle[up]) = (34.0, 27.0);
+        let camera = Camera::orbit(middle, yaw, pitch, 100.0, 26f32.to_radians());
+        while r.samples < 6 {
+            let cmd = r.render(&camera, &light, false).unwrap();
+            queue.submit([cmd]);
+        }
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let (_, _, rgba) = r.read_image().unwrap();
+        if let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(PathBuf::from) {
+            image::save_buffer(dir.join(format!("render-sheets-{axis}.png")), &rgba, w, h, image::ColorType::Rgba8).unwrap();
+        }
+        let (basis, tan) = (camera.basis(), (camera.fov_y * 0.5).tan());
+        for (at, depth) in stands {
+            for (a, b) in (-2..=2i32).flat_map(|a| (-2..=2i32).map(move |b| (a, b))) {
+                // The middle of the sheet's part in that block, or of where it
+                // would go on.
+                let mut p = at.map(|c| c as f64 + 0.5);
+                p[axis] += depth as f64 - 1.0;
+                p[across] += a as f64;
+                p[up] += b as f64;
+                let d = glam::Vec3::from_array(std::array::from_fn(|k| (p[k] - camera.eye[k]) as f32));
+                let far = d.dot(basis.forward) * tan;
+                let px = ((0.5 + 0.5 * d.dot(basis.right) / far) * w as f32) as usize;
+                let py = ((0.5 - 0.5 * d.dot(basis.up) / far) * h as f32) as usize;
+                // (Over a few pixels: so few samples leave noise.)
+                let c: [u32; 3] = std::array::from_fn(|k| (0..25).map(|i| rgba[((py + i / 5 - 2) * w as usize + px + i % 5 - 2) * 4 + k] as u32).sum::<u32>() / 25);
+                assert_eq!(c[0] > c[2] * 3 / 2, i32::max(a.abs(), b.abs()) < 2, "axis {axis}, the sheet of {at:?} ({depth}), {a}, {b} from its middle: {c:?}");
+            }
+        }
+    }
+}
+
 /// The Diorama of the sample village, drawn straight from the floors
 /// (MASSIF_SNAPSHOT_DIR: the images at several zooms, the surface and the
 /// caves; MASSIF_PERF: the times to build and draw).

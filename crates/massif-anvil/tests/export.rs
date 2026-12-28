@@ -965,6 +965,58 @@ fn underground_pockets_lie_in_the_rock() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A map with objects over the edges of its regions and caves under them is
+/// exported to its end whatever the threads, few of them and the caves never
+/// worked out before (each seed its own), and always the same. MASSIF_RUNS
+/// (9) is the number of times.
+#[test]
+fn objects_and_caves_across_regions_export_to_the_end() {
+    use massif_core::generate::{GenParams, generate};
+    let files = |dir: &std::path::Path| {
+        let mut all: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(dir.join("region")).unwrap().map(|f| f.unwrap()).map(|f| (f.file_name(), std::fs::read(f.path()).unwrap())).collect();
+        // Less the times the chunks were written at.
+        all.iter_mut().for_each(|(_, b)| b[4096..8192].fill(0));
+        all.sort();
+        all
+    };
+    let mut world = generate(&GenParams { tiles_x: 4, tiles_z: 4, seed: 5, ..GenParams::default() });
+    let first = world.registry.objects.len() as u32;
+    world.registry.objects.push(ObjectDef::new("Beam", [9, 3, 9], vec!["minecraft:air".into(), "minecraft:oak_log[axis=y]".into()], vec![1; 243]));
+    let mut beams = ObjectLayerDef::new("Beams", &[first], &world.registry);
+    (beams.soil_only, beams.density, beams.spacing) = (false, 1.0, 12);
+    let beams = world.registry.add_object_layer(beams);
+    let runs: i32 = std::env::var("MASSIF_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+    let sea = world.meta.sea_level;
+    let dim = &mut world.dims[0];
+    dim.caves = massif_core::caves::CaveLayers::new(vec![massif_core::caves::CaveDef::vanilla("Caves", 1, dim.min_y, dim.max_y, sea)]);
+    let mut history = History::default();
+    history.begin("beams and caves", 0);
+    ops::paint_objects(&mut history.edit(&mut world, 0), &hard(400.0), 0.0, 0.0, beams, 1);
+    ops::fill_caves(&mut history.edit(&mut world, 0), 1);
+    history.commit();
+    for run in 0..runs {
+        let dim = &mut world.dims[0];
+        dim.caves = massif_core::caves::CaveLayers::new(vec![massif_core::caves::CaveDef::vanilla("Caves", 1000 + run as u32, dim.min_y, dim.max_y, sea)]);
+        let mut on = |threads: usize| {
+            let (world, dir) = (world.snapshot(), temp_dir(&format!("beams-and-caves-{run}-{threads}")));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let to = dir.clone();
+            std::thread::spawn(move || {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let options = ExportOptions { target: Target::release("1.21.11").unwrap(), ..ExportOptions::default() };
+                let _ = tx.send(pool.install(|| export(&world, &to, &options, &Progress::default())).map(|_| ()));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(300)).unwrap_or_else(|e| panic!("run {run} on {threads} threads never ends: {e}")).unwrap();
+            let made = files(&dir);
+            std::fs::remove_dir_all(&dir).unwrap();
+            made
+        };
+        let made = on(2 + run as usize % 3);
+        assert_eq!(made.len(), 4, "four regions");
+        assert!(made == on(1), "run {run} is not what one thread makes");
+    }
+}
+
 /// A sub-canopy layer grows in the air the base layer leaves: painted over
 /// the same blocks as oaks, hazels change none of the oaks' blocks, and
 /// stand in the air between them. A tree size painted chooses the objects
@@ -1404,6 +1456,58 @@ fn objects_are_placed_by_their_own_rules() {
         let leaf = r.state(p.x - 2, p.y + 2, p.z - 1);
         assert!(leaf.starts_with("minecraft:oak_leaves") && leaf.contains("persistent=false"), "{p:?}: {leaf}");
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// On a slope no part of a tree's foot hangs over the air: where the land
+/// falls away its trunk and its roots go on down to it, and nothing of them
+/// goes into the ground.
+#[test]
+fn a_trees_foot_goes_down_to_the_slope_it_stands_on() {
+    let mut w = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Mountains, seed: 7, ..GenParams::default() });
+    let k = w.registry.objects.len() as u32;
+    let def = massif_core::treegen::grow(&massif_core::species::of_habit("oak", 26.0, None).unwrap(), "Oak");
+    w.registry.objects.push(def.clone());
+    let mut layer = ObjectLayerDef::new("Oaks", &[k], &w.registry);
+    (layer.spacing, layer.density, layer.soil_only) = (16, 1.0, false);
+    let n = w.registry.add_object_layer(layer);
+    let mut h = History::default();
+    h.begin("oaks", 0);
+    ops::paint_objects(&mut h.edit(&mut w, 0), &hard(90.0), 0.0, 0.0, n, 1);
+    h.commit();
+    let snapshot = w.snapshot();
+    let dim = &w.dims[0];
+    let mat = Materializer::new(&w.registry, w.meta.seed, dim.min_y);
+    let mut placements = Vec::new();
+    for pos in [TilePos::new(-1, -1), TilePos::new(0, -1), TilePos::new(-1, 0), TilePos::new(0, 0)] {
+        let stack = TileStack::new(dim, pos, true).unwrap();
+        placements.extend(massif_core::objects::tile_placements(&w.registry, &mat, w.meta.seed as u64, false, &stack, pos));
+    }
+    let dir = temp_dir("trees-on-a-slope");
+    export(&snapshot, &dir, &ExportOptions { target: Target::release("1.21.11").unwrap(), ..ExportOptions::default() }, &Progress::default()).unwrap();
+    let mut r = Reader::new(&dir);
+    let foot = def.anchor[1] as usize;
+    let (mut posts, mut grounds) = (0, 0);
+    for p in &placements {
+        for (bx, bz) in (0..def.size[0] as usize).flat_map(|x| (0..def.size[2] as usize).map(move |z| (x, z))).filter(|&(x, z)| foot > 0 && def.at(x, foot - 1, z) != 0) {
+            for by in (0..foot).rev() {
+                let post = def.at(bx, by, bz);
+                if post == 0 {
+                    break;
+                }
+                let (x, y, z) = p.world(&def, bx as i32, by as i32, bz as i32);
+                let got = r.state(x, y, z);
+                if !same_state(&transform_state(&def.palette[post as usize], p.turn, p.mirror), &got) {
+                    // The land, or a neighbour's leaves.
+                    assert!(!got.starts_with("minecraft:air") && !got.contains("grass["), "{p:?} hangs at ({x}, {y}, {z}): {got}");
+                    grounds += 1;
+                    break;
+                }
+                posts += 1;
+            }
+        }
+    }
+    assert!(posts > 20 && grounds > posts / 4, "{posts} posts, {grounds} on the land, {} oaks", placements.len());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

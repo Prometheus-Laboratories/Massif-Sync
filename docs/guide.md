@@ -11,6 +11,7 @@ This guide follows the app area by area, one page each, in the order you meet th
 - [Structures and villages](structures.md), and [making a village pack](village-packs.md).
 - [Importing a Minecraft world](import-minecraft.md).
 - [Working on one map together](versioning.md).
+- [Live in Minecraft](minecraft-link.md).
 - [Scripting](scripting.md): WorldPainter's JavaScript scripts and Massif's Lua API.
 - [MassifScript](massifscript.md), the terrain graph written as text, and [its reference](massifscript-reference.md).
 - [Every node of the Terrain Generator](terrain-nodes.md).
@@ -1633,6 +1634,19 @@ so that a spruce is the same spruce wherever it grows:
   `larches`, `giant_redwoods`, `big_oaks`, `pale_oaks`, `birches`,
   `cherry_trees`, `acacias`, `willows`, `rainforest_giants`, `palm_trees`,
   `dead_trees`, `bushes`, `azalea_bushes`), always the same trees;
+- the 41 trees of **British Columbia**, listed under that name and grown at
+  their real sizes in the game's blocks as in the mod's: the conifers of the
+  coast and of the mountains (`western_redcedar`, `yellow_cedar`,
+  `douglas_fir`, `sitka_spruce`, `white_spruce`, `engelmann_spruce`,
+  `black_spruce`, `western_hemlock`, `mountain_hemlock`, `grand_fir`,
+  `amabilis_fir`, `subalpine_fir`, `lodgepole_pine`, `ponderosa_pine`,
+  `western_white_pine`, `whitebark_pine`, `limber_pine`, `western_larch`,
+  `alpine_larch`, `tamarack`, `western_yew`, `rocky_mountain_juniper`) and
+  the broadleaves (`bigleaf_maple`, `douglas_maple`, `vine_maple`,
+  `red_alder`, `mountain_alder`, `paper_birch`, `water_birch`,
+  `black_cottonwood`, `balsam_poplar`, `trembling_aspen`, `garry_oak`,
+  `arbutus`, `pacific_dogwood`, `pacific_crab_apple`, `choke_cherry`,
+  `pin_cherry`, `bitter_cherry`, `black_hawthorn`, `cascara`);
 - the map's own, made with **Grow trees…**, and the generator's species
   edited there (listed as *Edited for this map*).
 
@@ -1646,12 +1660,17 @@ they are.
 
 ### Growing trees
 
-With Conquest Reforged read in Blocks, an object layer whose trees are
-made of the game's blocks has a button under its objects, **Use Conquest
-Reforged's blocks**: each of its trees is grown again in the mod's, where it
-stands, as one step to undo. Reading the mod never does it by itself;
-Populate, run again on the map, does it for the layers it lays, and can only
-be pressed once the mod is read.
+On a map played with Conquest Reforged (its blocks read in Blocks), every
+tool that grows trees lays them in the mod's: Populate, the Forest node,
+vegetation groups, the Packs panel, Grow trees and the scripts written for
+WorldPainter. Each species has its own bark and leaves there and its real
+height. An object layer whose trees are
+of the game's blocks, or as the mod's were laid before, has a button under
+its objects, **Use Conquest Reforged's blocks**: each of its trees is grown
+again where it stands, as one step to undo. Reading the mod never does it by
+itself; Populate, run again on the map, does it for the layers it lays, and
+can only be pressed once the mod is read. A species saved with settings of
+your own keeps them.
 
 **Grow trees…**, in the Objects tool's settings and beside Add objects… in
 a layer's, grows trees from a few settings rather than reading them from
@@ -1662,22 +1681,32 @@ of the map's own) and change what makes it:
 
 | Setting | What it does |
 |---|---|
-| Scale | **Game**: the game's sizes, an oak 5 to 8 blocks tall on a trunk of one with its leaves within reach, a spruce 7 to 11, the giants as the game's dark oak and mega spruce on trunks of two by two. **Grand**: trees two to four times as tall, as every tree of Massif was before 1.5.1. Switching a built-in species takes its settings at the other sizes |
-| Blocks | **Survival**: only logs and leaves, the blocks a tree of the game has. **Detailed**: thin branches of fences and walls, trunks that flare at their foot with stairs and slabs |
-| Block set | **Minecraft**, the game's blocks, or **Conquest Reforged** (Experimental): the mod's logs, log branches of every thickness, bark, leaves and needle plates, by the part of the tree they make; its Wood and Leaves lists are the mod's. A map of them is for the mod |
-| Engine | **Rules**, the trees Massif has always grown. **Growth** (Experimental, offered in Grow trees with Conquest Reforged's blocks only for now; the game's blocks grow by Rules) grows them limb by limb towards the light, as a real tree fills its crown: a conifer's needles in pads and sprays, a broadleaf's leaves in clumps at its twigs' ends with the sky between them. With Conquest Reforged and a wood that has the mod's diagonal branches (oak, orange pine, beech, birch, acacia), it lays the tree as the mod's builders do: see below |
-| Form | **Alive**, or **Dead** (broken high up, a few bare limbs left), **Fallen** (lying along the ground, its root plate raised) or **Stump** (cut a block or a few above the ground) |
-| Height, Trunk width | The tree's size, up to 128 blocks tall and 9 across; each seed varies it a little |
-| Limbs | How many limbs leave the trunk, in a spiral (in whorls for a cone) |
-| Droop, Reach for the sun | How much branches bend down under their weight, and turn up to the light |
-| Crown | Cone, Round, Umbrella (flat clumps), Weeping (curtains of leaves), Palm (fronds) |
-| Clump size, Fullness | The clumps of leaves at the ends of the twigs; 0 % for a bare tree |
+| Size | The sizes the species comes in, **XS** to **XL**, from a sapling to a great tree: an oak 5, 11, 18 and 26 blocks tall. A taller tree is an older one, its trunk wider, its first limb higher, its crown broader and of more masses of leaves with sky between them |
+| Height | Any between them, up to 64 blocks; each seed varies it a little |
+| Block set | **Minecraft**, the game's blocks: logs, wood along the limbs, whole leaves; or **Conquest Reforged** (Experimental): the mod's thin logs, quarter logs, log branches, tufts and sprays of leaves. The tree is the same in both, and each species has its own wood and leaves in both (the mod must be read in **File ▸ Game & mods…**) |
+| Form | **Alive**, or **Dead** (broken high up, a few bare limbs left), **Fallen** (broken off its stump, its trunk along the ground before it with what is left of its limbs) or **Stump** (cut a block or a few above the ground) |
+| Trunk width | Against its species' own, which grows with its height |
+| Crown from, Crown width | How far up the trunk its leaves begin, and how far out they reach, as shares of the height |
+| Stems | Several leave one foot and lean apart, each with a crown of its own: common in birches and alders |
+| Fullness | How dense its leaves are; 0 % for a bare tree |
 | Leaf colour | Yellower or greener: patches of the leaves laid in a yellower or a darker kind, more of them the further from its own (the game's birch or dark oak leaves; the mod's autumn or dark beech, aspen, willow, larch… leaves) |
-| Snow | Layers of snow on the tops of the leaves and limbs open to the sky, on more of them and deeper as it rises |
+| Snow | Layers of snow on the tops of the leaves and limbs open to the sky, on more of them and deeper as it rises. In the game's blocks: the mod's sprays and tufts of leaves have no top for it to lie on |
 | Wood, Leaves | The blocks |
-| More settings | The trunk's flare, how far up it goes, where the limbs start, branch levels (1 to 4), their angle, length and how crooked they grow |
+| More settings | A name to save the settings as a new species, and what follows above from Trunk width on, with Wood and Leaves |
 
-Species grow at **Game** scale with **Survival** blocks in a new map. A map
+A palm, and a species saved with an older way of growing, keep the settings
+they had: **Scale** (**Game**, the game's sizes, an oak 5 to 8 blocks tall
+on a trunk of one; or **Grand**, two to four times as tall), **Blocks**
+(**Survival**, only logs and leaves; or **Detailed**, thin branches of
+fences and walls, trunks that flare at their foot with stairs and slabs), a
+**Crown**, **Limbs**, **Droop**, **Reach for the sun**, and in More settings
+the trunk's flare, branch levels, their angle, length and crookedness. Such a
+species says so under the list, and **Grow it the new way** gives it the
+present one, with its height, wood, leaves and seed.
+
+In the game's blocks, Populate and the Forest grow the built-in species as
+they always have, at **Game** scale with **Survival** blocks in a new map;
+`oak@habit` in a Forest slot or a script asks for the present way. A map
 made before 1.5.1 keeps the grand trees it had: its built-in species stay
 **Grand** in it, so its Forest, Populate and groups grow the same trees,
 block for block. The Forest node's **Size** and Populate's sizes still
@@ -1689,51 +1718,86 @@ off. A bare id grows as the species says. A graph made before 1.5.1 has its
 Forests' built-in species written so (`oak@grand`), so that it grows the
 trees it grew.
 
-**Growth with Conquest Reforged** lays a tree as the mod's builders lay
-theirs by hand, piece by piece. The trunk stands on one block, three
-quarters of a block across, in the mod's pillars and quarter logs, the
-quarter's corner following the trunk as it leans; a trunk thicker than a
-block stands in four quarters round a corner. Each block a limb crosses
-takes the diagonal branch whose shape runs most as the limb does there,
-each piece starting where the last ends, and the limb ends in a spray of
-twigs. No piece floats: every one hangs from the trunk. The leaves lie
-against the wood, never two face to face, in clumps with notches between
-them, the crown starting about a quarter of the way up and the main limbs
-showing where they leave the trunk; a pine's needles (Orange pine with
-Pine needles) lie in pads, clumps with rims and short twigs under them and
-needles standing up at their edges. A tree takes about the blocks a
-hand-built one of its height does: an oak 17 high about two hundred.
+The tree is drawn first: one or more stems that thin from the foot to the
+tip, thinner limbs that leave them, and the masses of leaves or the boughs
+they carry. A tall bare trunk keeps its girth up to its leaves and thins
+among them. A broadleaf's crown is a few great masses and many smaller ones,
+with openings through it where the limbs and the sky show; a narrow one, a
+birch's or a young oak's, thins out to a tip; a grown willow's is a dome from
+which curtains of leaves hang to a block or two over the ground, with a gap
+or two on its trunk. **Procedural** shows that drawing; **In blocks** lays
+the same lines in one set or the other.
 
-The settings stand in two columns beside the tree of the **Seed** in 3D,
-on a patch of its ground (grass, or podzol under a conifer, its shadow
-on it), seen in perspective as in the World 3D view: a drag turns it, from above
-or from below, a right or middle drag (or a drag with Shift) moves it, the
-wheel brings it nearer, a double click brings it back. Above it,
-**Procedural** shows the tree as it grows before it is laid in blocks,
+In **Conquest Reforged**'s, a young trunk is one of the mod's pillars, a wider
+one a quarter of a log or a whole one that follows the lean of the stem, and
+that of a great tree four quarters round a corner. Each block a limb crosses
+takes the diagonal branch that runs most as the limb does there, each piece
+starting where the last one ends, down to a spray of twigs. The leaves lie in
+masses, each on a limb of its own, never two blocks of them face to face; a
+conifer's boughs are the mod's own sprays of needles, a pine's pads needles
+that stand up at their edges, a willow's leaves strands that hang side by
+side, and a poplar's one close flame. In the **game**'s, the trunk is logs, two by two for a great tree,
+the limbs that reach out are wood with bark all round, and the leaves whole
+masses with sky between them.
+
+From a middle size up, the trunk steps down into the ground in its own bark,
+on two sides or three and unevenly, and an old tree has roots that run out.
+Where the ground falls away under the foot, it goes on down to the land, up
+to eight blocks; nothing is ever laid in the ground.
+
+The settings stand in one column, the few that matter first (species, size,
+blocks, form, seed), the rest under **More settings**. Beside them, the tree
+of the **Seed** in 3D has the rest of the window, always on the same stage:
+a meadow under a light sky, in daylight, with a person 1.8 blocks tall
+beside it to read its size by; its height and width are written in the
+corner. The whole tree is framed when the window opens and whenever the
+species, the size, the seed or the window changes. Turn it, and your angle
+is kept from then on: only the distance follows the size of the tree. The
+view is the same for the tree as it grows (**Procedural**) and **In blocks**,
+the game's or the mod's as **Block set** says, so that they can be compared.
+
+It moves as the other 3D views do: a drag turns the tree about the point of
+it under the pointer, never from under the ground; a right or middle drag
+(or a drag with Shift) moves it; the wheel or a pinch comes toward the
+pointer; W A S D, E and Q fly. The tree cannot be lost out of the view, nor
+the camera go through its trunk. A double click, or Home, shows all of it
+again. **Turn** lets it turn slowly by itself (not with **Reduce motion**).
+The trees are grown in the background: while a slider moves, the last one
+stays until the next is ready.
+
+A species saved with an older way of growing keeps it, and says so under the
+list: **Grow it the new way** takes the present one. The map's trees change
+only once the species is saved. A map played with Conquest Reforged opens on
+the mod's blocks; a wood or leaves of the game's then take the
+mod's nearest, and the other way round.
+
+**Procedural** shows the tree as it grows before it is laid in blocks, its
+bark and its leaves of those blocks' colours once their textures are read,
 drawn by the graphics card. Its trunk flares into buttresses where it meets
 the ground, and its limbs taper and join it smoothly. The bark of its species
 runs along the wood: an oak's ridges and fissures, a pine's plates turning
 orange up the trunk, a beech's smooth grey, a birch's white with dark marks
-and a black foot. Its leaves are lit through by the sun. It stands in a
-meadow whose grass sways in the wind (still when **Reduce motion** is on in
-Settings ▸ Accessibility), under a sky, with soft shadows on the tree and the
-ground. Without a graphics card, its limbs show as tapered tubes and its
-leaves as soft clumps. **Minecraft** and **Conquest** show its blocks of that set, each
+and a black foot. Its leaves are lit through by the sun. The grass sways in
+the wind (still when **Reduce motion** is on in Settings ▸ Accessibility).
+Without a graphics card, its limbs show as tapered tubes and its leaves as
+soft clumps. **In blocks** shows its blocks, each
 of its own model and textures as the game draws it (a whole block as a
 box, Conquest Reforged's branches, leaves and needles of their models,
-fences and walls joined), whatever the species' Block set (they follow it
-when it changes). Conquest Reforged, as a Block set and as a view, is
-offered only with the mod loaded in **File ▸ Game & mods…**. What lies
-under the foot shows as patches of the ground, as in the game. The next
+fences and walls joined). Conquest Reforged is offered as a Block set
+only with the mod loaded in **File ▸ Game & mods…**. What a tree
+lays in the ground under its foot is not drawn in the meadow. The next
 four seeds' trees are under it: a click takes one.
 
 **Save species** keeps the settings as that species in the map, and every
 tree of the map grown from it grows again as it now says — the Forest
 node's, Populate's, a vegetation group's, the Packs panel's and those Grow
-trees added. Type a name under **New species** to save them as a new
+trees added. Type a name under **New species**, in
+More settings, to save them as a new
 species of the map instead. See [Species of trees](#species-of-trees).
 
-The trunk flares at its foot, smoothed with stairs and slabs. A tree
+Trees grown the older way, a palm's and those that Populate and the Forest
+grow in the game's blocks, are laid as follows. **Detailed**, the trunk flares
+at its foot, smoothed with stairs and slabs. A tree
 whose trunk is two blocks wide or more has short roots of bark that spread
 low round its foot and sink into the ground, so that they hold to a slope,
 and the ground round the foot turns to rooted and coarse dirt (plain dirt
@@ -1976,140 +2040,79 @@ the others.
 
 ## Rivers
 
-The **River** tool (Water group) lays a river out from its source:
+The **River** tool (Water group) lays a river out from its source, on the
+map or in a 3D view, and shows it at once in the blocks it will be made of:
 
 ![The River tool in hand: its Tool Settings beside the map](images/river-tool.png)
 
 - **Click** on land: the river springs there, and its water finds its own
-  way down — down the slope, a block at a time; a hollow it meets fills up
-  to where it overflows, and it goes on from there — to the sea, into water
-  already there, or off the map. Before the click, hovering shows where the
-  water would go.
-- **Click elsewhere**: a point more, exactly where you clicked, and the
-  river ends there; each click on the land after that adds a point at the
-  end, the points already laid staying where they are. The way from one
-  point to the next is worked out over the land, as water would take it:
-  along the valleys, climbing as little as it can, into the water it
-  meets, keeping near the line between the two. The points are numbered
-  in the order the river runs through them: the source blue, the end
-  dark.
-- **Click on the river**, or drag it, anywhere along its course to bend
-  it: a point it must pass, between the two points that stretch joins.
-  Drag a point (its handle, the numbered circle) to move it: it alone
-  moves, by as much as the pointer, and a click on a handle without
-  dragging moves nothing. **Right-click** a point to take it away: the
-  others stay, the point before the end becomes the end, and the one after
-  the source the source.
-- **Dig river** (or Enter) digs it, one undoable step; **Cancel** (or Esc)
-  drops it. The bar over the map says how long it is and where it goes.
+  way down to the sea, into water already there, or off the map; a hollow
+  it meets fills up to where it overflows. Before the click, hovering on
+  the map shows where the water would go.
+- **Click elsewhere**: the river ends there; each click after that adds a
+  point at the end. The way from one point to the next follows the
+  valleys, climbing as little as it can. The points are numbered from the
+  source, which is blue.
+- **Drag the river**, anywhere along it, to bend it through a point; drag
+  a point to move it; **right-click** a point to take it away; turn the
+  **wheel** over a point to make the river wider or narrower there.
+- **Dig river** (or Enter) digs it, one step to undo; **Cancel** (or Esc)
+  drops it.
 
-Its settings: **Width** at the source, **Flow** (how much it grows
-downstream: up to five times wider and two and a half times deeper at its
-mouth; on the way, as the land draining into it grows, as water finds its
-way over the ground around it: it widens over some thirty blocks where a
-valley joins it, little along a stretch that gathers nothing),
-**Depth**, **Erosion** (how much it wears the land beside its bed: a wider
-valley), **Banks**, **Lakes** (which hollows fill: deep ones only, or every
-one, or none — through the others it cuts a gorge), the terrain of its bed
-and a river biome on its water. **Range** is the longest it runs from its
-source, in blocks: a course found further is cut short there.
+**A river stays an object of the map.** Click it with the tool, later or
+once the map is opened again, and its points and settings are back: change
+them and press **Update river**, or press **Remove** and the land, the
+water, the trees and the plants are again as they were before it. What was
+sculpted or painted over it since is kept.
 
-**Draw only** paints the course instead of digging it, as wide as it would
-be dug, and leaves the land as it is. **With** picks what it paints: a
-stream's profile (see [Streams](#streams)), which then cuts its own bed
-and lays its own water, or a terrain. The button then reads **Draw river**.
+Its settings: **Width** and **Depth** near its source on gentle land,
+**Flow** (how much it grows as it runs on: up to five times wider and two
+and a half times deeper, over thousands of blocks; it is never wider than a
+fourteenth of its length, and down to a third as wide where it is steep),
+**Bends** (how much it winds where the land lets it) and **Tributaries**
+(none, few or many rivers join it, found from the land around it). Under
+**Details**: **Valley** (how wide a floor it wears beside it on gentle
+land), **Gravel bars** (how much it parts round them where it is wide),
+**Delta** (how far up it parts into arms before a low coast), **Lakes**
+(which hollows fill: none, the deep ones, all; it cuts a gorge through the
+others), **Range** (the longest it runs from its source), its water, its
+biome, the terrain of its bed, and **Shuffle**, for other bends along the
+same way.
 
-- The course is made natural before it is shown and dug. Where it comes
-  back within a width of where it was before (water filling a shallow
-  hollow wanders round it), it goes straight across instead, unless that
-  would climb; its runs along the grid (the ways found across hollows and
-  over the land go from cell to cell) are smoothed over about its width,
-  without moving up a slope; and on gentle ground (a drop of less than one
-  block in twenty) it meanders: a wave across its way some ten times its
-  width long and up to half its width to either side, smaller where it
-  would climb out of its valley, none near its ends and the points you
-  dragged it through. None of this moves it more than half its width from
-  the way found, nor across itself or back on itself: a stretch between
-  two points that would is left as found. Then a smooth curve runs
-  through all of it, through every point you dragged it through and to
-  the end you clicked: what is dug is what was shown. While a point is
-  dragged its way is worked out coarsely; let go, finely, along the way
-  shown rather than down another valley.
-- Water runs from the source down. Its level along the river is the lowest
-  the land allows so far, a
-  little under the banks: it never rises downstream, whatever the bumps.
-- Where the land is really steep (the river would drop seven blocks or
-  more over the next 24, a grade of some 30 %), it falls from pool to pool
-  instead of stepping down a block every few blocks: its water stays level
-  in a pool dug into the slope, then falls three to five blocks into the
-  next one, the steeper the higher, with a plunge pool dug under each
-  fall, rounded out a quarter wider. On gentler ground (down a valley of
-  10 or 20 % too) it steps down a block at a time, rapids. Through a lake or a river on its
-  way, it keeps their level, and never falls below the water it ends in.
-- Its shape follows the land. On gentle ground the river is a little
-  wider, over a flat bed with rounded sides; where the land is steep (a
-  grade of 12 % or more over 16 blocks either way), it is narrower and a
-  quarter shallower, cut in a V. Its width wanders by about a tenth over
-  some fifty blocks, as a real river's does.
-- The bed is `depth` deep in the middle and rises to the water's edge;
-  banks climb back to the ground smoothly, over the chosen width at least,
-  and over two and a half times as far as the river lies under the land
-  around it (48 blocks at most): a valley sloping down to the water, not
-  the walls of a trench. The banks follow the river's level smoothed over
-  some twenty blocks either way, as one valley: past a fall they ramp
-  down rather than step, and no row of ledges lines them. Only the ground is lowered, but for a bank that
-  rises back towards the ground it had to hold the water.
-- Where the water runs slowly, on gentle ground, the bed has patches of
-  clay among its gravel.
-- A course that starts on a river is a branch, leaving it at its level; one
-  that ends on a river or a lake is a tributary, meeting it at its level.
-  Two branches that meet again make a split stream.
-- The bed gets a terrain (gravel by default), the water a river biome.
-  Its shallows are sand: the edges of the bed, the inside of its bends,
-  where the current is slow, with a strip of beach at the foot of the bank
-  there.
-- Into the sea, the river does not widen: its channel goes on under the
-  water, cut into the sea floor and down it, shallower and shallower until
-  it fades into the floor (or after six times its width), opening out a
-  third wider at most; its floor is sand, with a fan of sand where it
-  ends, and the river's biome thins out into the sea's. Its water never
-  goes under the sea's surface, even where it reaches the sea over a beach
-  at the water's level.
-- The lakes and the rivers it runs into keep their floor, their terrain
-  and their water.
+**Draw only** paints the course instead of digging it and leaves the land
+as it is. **With** picks what it paints: a stream's profile (see
+[Streams](#streams)), which then cuts its own bed and lays its own water,
+or a terrain. The button then reads **Draw river**.
 
-The water's level is a whole block per column, so it stands in steps
-along the river. The 3D View and 3D Sculpt draw each step as the game
-does: flowing water poured over the lower water, its surface sloping down
-from the water above (a fall: a curtain of it down to the water below),
-not a wall of water. The water stays in its bed: where a bank was dug lower
-than the water beside it, the bank rises back towards the ground it had
-to hold it, and where it cannot, the river's own water goes down to the
-bank's height. Water that was on the map before the river (painted by
-hand, or brought in from WorldPainter) is never lowered. Edit ▸ Whole map ▸
-Rivers holds its water the same way.
+How it is made:
 
-### Water in the game
+- **Its way.** On gentle land it winds, and a bend that comes to touch
+  itself is cut through, as real rivers do; on steep land it keeps to its
+  valley. It never crosses itself, and it passes every point you gave it.
+- **Its bed.** Deep under the outer bank of a bend, shallow inside it,
+  with a beach there and a cut bank opposite. Gravel where the water runs
+  fast, sand and clay where it is slow, rock and boulders in gorges.
+- **Its water.** It only ever goes down, a whole block at a time, level
+  from bank to bank, in rapids on gentle slopes and in a few high falls down
+  steep ones, with a plunge pool under each. Nothing leaks: ground
+  beside the water that is lower than it is raised to hold it.
+- **Where rivers meet.** A tributary turns into the river it joins and
+  comes down to its level before it. A lake keeps its shore, and the river
+  leaves it at its level.
+- **The sea.** The channel fades into the sea's floor.
+- **Snow and frost.** Under a cover of Frost its water is ice, but where it
+  falls, and its banks keep their snow.
+- **On dry land.** A river told to end in a meadow, or that finds no way
+  out, ends in a pond, its water under the grass.
+- Water that was on the map before it is kept at its level.
 
-Minecraft leaves the water of an exported world still until a block next
-to it changes: then every water block with open air beside it runs into
-it. Two sources beside the same block make a new source, so a pool one
-step under another rises to the upper level, then the next, until the
-water overflows its banks. On a WorldPainter map with rivers and lakes of
-5,888 blocks a side, nearly 400,000 blocks of water would appear that way,
-157,000 of them over dry land.
+The water's level is a whole block per column. The 3D views draw each step
+as the game does: flowing water poured over the lower water, not a wall of
+water.
 
-The export writes the water as the game leaves it once every block of it
-is updated, worked out with the game's own rules: a row of flowing water
-at the edge of each step, falling water where it drops. Only where two
-sources would make a new one, and a pool rise, are the sources beside it
-written as flowing water instead, which over other water never spreads.
-The game then finds nothing left to change: no pool rises, nothing
-overflows. Water painted over land lower than itself (on a slope, say)
-runs down that land in the export as it would in the game. Blocks of
-custom objects that stand in still water and can hold it (fences, slabs,
-stairs, leaves…) are written waterlogged, with no pocket of air. A world
-of lava is written as before.
+The **Rivers** node of the terrain generator (version 2) is made by the
+same engine, over a whole relief. Graphs made before keep the first version
+and the rivers they had. **Edit ▸ Whole map ▸ Rivers** uses it too.
 
 ## Paths
 
@@ -2411,8 +2414,8 @@ The whole story, with every setting, is in [Structures and villages](structures.
 
 ## The whole map at once
 
-**Edit ▸ Whole map** runs one of the terrain graph's filters over the whole
-map, without opening the graph:
+**Edit ▸ Whole map** runs one of the terrain graph's filters, or the River
+tool's engine, over the whole map, without opening the graph:
 
 ![Edit ▸ Whole map ▸ Erosion…: its settings and the map before and after](images/erosion-dialog.png)
 
@@ -2421,28 +2424,17 @@ map, without opening the graph:
   rain, erosion, deposition, capacity, evaporation, brush, seed).
 - **Thermal erosion**: loose rock slides wherever a slope is steeper than
   it can hold — scree at the feet of cliffs, softer ridges.
-- **Rivers**: traced where the water of the whole map runs, dug into the
-  bottoms of the valleys, wider downstream, with their lakes, keeping to
-  the water already on the map. They are shaped as the River tool's: down
-  steep valleys they fall from pool to pool, narrower and in a V; on gentle
-  ground they run wider over a flat bed; their width wanders a little; their
-  banks open out into a valley where they lie deep under the land; and into
-  the sea their channel goes on under the water, fading into the floor.
-  Under their water the bed is gravel, sand in the shallows (under one
-  block of water) and in the channels under the sea; the banks keep
-  their ground, and so does a bed the water leaves dry. Where a river runs
-  is set by how much land drains there: a share of the map's land, or on a
-  very large map, whose valleys each gather only a small share of it, a
-  catchment of some 900 blocks a side with the default setting (200 to
-  4,000 from many rivers to few). **Width** is the width of the greatest
-  river; the others are narrower as they gather less water, down to a
-  quarter of it, and a tributary that would be narrower still is left out.
-  The water holds as the game holds it, block by block: the bed under a
-  step stays under the water above it (no dam of land across a river), a
-  block of land left alone in the water goes under it, and a lake stands
-  at most a block over the water beside it. A lake covers a 64th of the
-  land at most (four times more with **Lakes** all the way up, four times
-  less near none): a wider hollow holds one in its bottom.
+- **Rivers**: found where the water of the whole map runs, with their lakes,
+  and laid by the engine of the [River tool](#rivers): a torrent with falls
+  and pools where the land is steep, bends, beaches and a valley where it is
+  gentle, arms before a low coast. They run into the water already on the
+  map, and never leak. **Width** and **Depth** are those of the greatest
+  river where it ends; the others are narrower as they gather less water.
+  **Threshold** sets how much land must drain to a place for a river to run
+  there: higher, fewer rivers. With a selection, they run through it alone,
+  banked at its edge. Their beds are gravel, sand, clay and rock, their water
+  has the river biome, and trees and plants in their way go. Scripts and
+  `massif-cli rivers` keep the first engine, so that they give what they gave.
 - **Lakes**: water fills the hollows up to where they spill, block by block:
   every lake stands at or under its rim on every side, in one level. No
   lake covers more than a 64th of the land (or 64 blocks a side): the
@@ -2623,9 +2615,11 @@ of the ground; the water and the ice of Frost stay as they are.
 
 **3D View** shows the whole map in 3D, block by block, with the game's textures. Put it in any area; each 3D View area has its own mode, water and camera.
 
-- Left drag turns the view, right drag moves it. Scroll flies toward the land under the cursor and back; Alt + scroll comes closer around the point the view turns about, Shift + scroll moves the view. Double-click looks at the point under the cursor.
-- **W A S D** (by their places: Z Q S D on an AZERTY keyboard) or the arrows fly over the map, **Q** and **E** go down and up, at the speed set by the slider at the view's bottom right (blocks a second, 1 to 400), the same near a wall as high over the map; **Shift** three times faster, **Alt** three times slower; the wheel while a flying key is held sets it. The same speed sets how far the mouse moves the camera: a right drag over the land, a turn of the wheel and the glide to a double-clicked point go further and faster at a high speed and slower at a low one (at 20, the default, as before). The 3D views keep one speed and the Render another, both with the project.
-- The eyes never go into a solid block, of the ground or of a structure (its walls, and its roofs' stairs and slabs, its fences, panes and doors as well; not its plants, torches, lanterns or carpets): flying (at any speed), zooming, panning, gliding to a double-clicked point or turning into one, the camera stops at it and slides along it, as a player does, and a block close to the eyes is never cut through. A camera put inside blocks (a path played, the minimap, Spectator turned off underground) goes to the nearest free spot, and the eyes never go under the bottom of the world. The ghost beside the speed (**Spectator**) lets the camera through, as the game's spectator mode, kept with the speed. The same corner says how the camera moves now (**Orbit** round the point looked at, or **Fly** with the keys) and its **Recentre** button puts the whole map in view.
+- **Left drag** turns the view about the point under the pointer (the land, a house, a tree's trunk near by), which keeps its place on the screen; far off toward the horizon, about a nearer point on the same line. **Right drag**, the middle button or **Shift** + left drag moves the view across: the land taken hold of stays under the pointer.
+- **Scroll** or a pinch comes toward what is under the pointer and goes back, a share of the way at a time, so slower and slower near it, and stops a block and a half before it: never through a wall, a roof or the ground. **Alt** + scroll does so toward the middle of the view, **Shift** + scroll goes forward or back over the land. Sideways, a trackpad's fingers do nothing. The mouse goes as far whatever the speed of flight.
+- **Double-click** brings the point under the pointer to the middle of the view, **.** comes in close on it (half the way), **Home** with the pointer over the view, or **Recentre** in the bottom right corner, puts the whole map in view. The camera glides there where nothing stands in between, else it is there at once.
+- **W A S D** or the arrows fly over the map, **Q** and **E** go down and up; a left drag then looks around. The slider at the view's bottom right sets the speed (blocks a second, 1 to 400): it is the speed 16 blocks over the ground, faster the higher over the land (at 300 blocks, some ten times), slower close to it, but not under 10 blocks a second unless a lower speed is set. **Shift** three times faster, **Alt** three times slower; the wheel while a flying key is held sets it. The 3D views keep one speed and the Render another, both with the project. Flight goes as far at any frame rate.
+- The eyes never go into a solid block: the ground, a structure's walls, roofs, stairs, slabs, fences, panes and shut doors, and, in the views that show the objects, the trunks and rocks within about 48 blocks. Whatever moves the camera, from however far, it stops at them and slides along them; a right drag against a slope or a wall climbs it. Leaves, plants, torches, lanterns, carpets, and doors, gates and trapdoors left open let it through, so an open door is the way into a house. A block close to the eyes is never cut through. A camera found inside blocks (blocks laid where it is, Spectator turned off underground) comes out gently at the nearest free spot; one put there (the minimap) is put out of them at once. The eyes never go under the bottom of the world, nor so far off the map that it is lost. The ghost beside the speed (**Spectator**) lets the camera through, as the game's spectator mode, kept with the speed. The same corner says how the camera moves now (**Orbit** or **Fly**).
 - The header picks the mode (**Terrain**, **Height**, **Slope**, **Biome**, **Relief**, **True Colour**), **Show water**, **X-ray** (the caves under the ground drawn through it, warm near the surface, cold deep down), **Spawn point** (the house's pin: the pin on the map and in 3D at once, as the same button of the map's header), **Objects** (the trees, bushes and rocks of the layers shown or hidden: shown by default in Terrain and True Colour, hidden in Height, Slope, Biome and Relief, each family of modes keeping its own choice) and **Density** (the land coloured by how many objects its layers will place, from few in blue to many in red), **Shaders** (the sun: the look of a Minecraft shader pack, with the sun's shadows cast by the hills and the trees, shade where blocks close in, warmer sunlight and the Render side's AgX colours; remembered from one session to the next), **Studio** (the aperture: a plain dark sky, without fog, haze, clouds or shaders, the land whole with its sides; remembered from one session to the next), and buttons to look at the middle of the map view or show the whole map. In Height, Slope and Biome the map's outer sides are drawn in a neutral grey rather than in each edge column's colour all the way down. The layers, slabs and stairs of **Smooth terrain** take the colours of these modes as the ground they lie on.
 - In an area too narrow for its header, the modes fold into one menu that shows the current one; narrower still, the last buttons go into the menu of the sliders at the end of the row, where they work the same. The map's header, 3D Sculpt's and the Render Viewport's **Preview** and **Rendered** fold the same way.
 
@@ -2708,10 +2702,9 @@ to the shared one.)
   player's view the blocks of those columns marked at any height, cliffs
   included. The tools that shape in 3D show the brush laid along the slope.
 - Shift + drag moves the view, Alt + drag (or the middle button) turns it.
-  The wheel flies toward the land under the cursor, down to a few blocks
-  over it on a map of any size, and the view turns about that point
-  from then on; Alt + wheel brings the view closer around what it turns
-  about; Shift + wheel moves forward over the land; ⌘ (Ctrl) + wheel
+  The wheel comes toward what is under the cursor, up to a block and a
+  half before it; Alt + wheel toward the middle of the view, Shift + wheel
+  forward over the land (see The 3D views); ⌘ (Ctrl) + wheel
   sizes the brush. In 3D a brush
   sculpts 64 blocks around at most: the work of a dab grows with the cube
   of its size — a dab of Raise / Lower takes about 18 ms at 64, 50 ms at
@@ -2731,9 +2724,22 @@ to the shared one.)
   most). On open land, a cliff of it too, they work on the columns as on
   the map.
 - **Player** walks in the view as in Minecraft with Axiom, to see and
-  sculpt the land at a player's height: it comes down where the middle of
-  the view looks, with Minecraft's body (0.6 × 1.8 blocks, its eyes at
-  1.62) and field of view.
+  sculpt the land at a player's height. The same button is in the header of
+  the **3D View** and of the **Render Viewport** (there you walk and look;
+  only 3D Sculpt works with its tool), and `P` over any of the three does
+  the same. The button comes down where the middle of the view looks, `P`
+  where the pointer is — on the ground, or on a roof —, with Minecraft's
+  body (0.6 × 1.8 blocks, its eyes at 1.62) and field of view (in the
+  Render, the lens of its camera). In the 3D View and the Render the view
+  takes the mouse at once.
+  - In the Render, what moves is the quick image of **Preview**; in
+    **Rendered**, the traced one comes over it when you stand still, and
+    refines. Where you stand is the camera: **Save image** draws from
+    there, and `I` keeps the place as a keyframe of the Timeline shown, the
+    next one three seconds after the last.
+  - Walls, fences, slabs, stairs and the trunks of trees stop the player
+    as in the game; slabs and stairs are walked up without a jump. Doors,
+    gates, plants and leaves let them through.
   - It looks like the game: the textures of the game's own blocks (read
     from the Minecraft installed on the computer, as the Blocks panel
     does), the game's light — tops full, the sides along z and x darker,
@@ -2775,8 +2781,8 @@ to the shared one.)
     of Ghost; inside the ground, the player comes up to the first air above.
   - Water slows and lets swim, and under it the world turns blue and dim,
     as in the game; matter sculpted over the player lifts them, and a fall
-    off the map puts them back where they last stood. Player off, the
-    orbit camera comes back from the player's eyes.
+    off the map puts them back where they last stood. Player off (its
+    button, or `P` again), the view goes on from the player's eyes.
 
 Sculpted matter is kept by cubes of 16 blocks, each standing for its whole
 cube. A brush on the map that moves the ground under it takes it along: in
@@ -3187,11 +3193,22 @@ Massif brings in what you already have:
   terrains are painted from height and slope. The home screen offers it
   too.
 - **OpenEXR** (`.exr`) height maps keep their floats whole, half or 32-bit:
-  Massif reads their `Y` channel (or the luminance of `R`, `G` and `B`),
-  shows the file's lowest and highest values, and starts with black and
-  white at those very heights (within the world's limits), so that heights
-  in blocks come back where they were; an EXR of fractions from 0 to 1
-  starts at the usual heights.
+  Massif reads their `Y` channel (or the luminance of `R`, `G` and `B`) and
+  shows the file's lowest and highest values.
+  - **Values from 0 to 1**, as Gaea and World Machine write them, are read as
+    in a PNG: 0 is black and 1 is white, whatever the file's own lowest and
+    highest. With black at Y −2000 and white at Y 2000, a peak of 0.7 stands
+    at Y 800. Values a little outside, down to −0.5 and up to 1.5, are not
+    cut: they go below black or above white in proportion.
+  - **Heights**, in blocks or metres (any value beyond those), come in at
+    their own heights (within the world's limits). There is no black or white
+    in such a file: the page asks which heights its lowest and highest values
+    stand for, **Lowest is Y** and **Highest is Y**, and starts with those two
+    values, so that heights in blocks come back where they were.
+  - What is not a number, or is infinite, counts as the lowest value.
+- **Stretch: To the file's lowest and highest** (off to start with) lays any
+  height map between the two heights set whatever its values are: its lowest
+  at one, its highest at the other.
 - **File ▸ Share Image…** draws pictures of the map ready to post on
   Discord or Reddit, and shows them as a carousel to pick from (the arrows,
   the thumbnails or ← →): **Diorama**, the whole map as a block with its
@@ -3225,9 +3242,13 @@ Massif brings in what you already have:
   across a border of the width and falloff you set, leaving everything
   outside its outline as it was; a **protected** area keeps every Apply
   out. See [Terrain graphs](terrain-graphs.md#graph-areas).
-- The Terrain Generator's **Heightmap** node reads OpenEXR too, its lowest
-  value as black and its highest as white; beside the file, the two values
-  are shown, and a click on them makes them **Low** and **High**.
+- The Terrain Generator's **Heightmap** node reads OpenEXR
+  the same way: 0 to 1 as a PNG, a file of heights from its lowest value at
+  **Low** to its highest at **High**. Beside the file, the two values are
+  shown; those of a file of heights become **Low** and **High** when it is
+  chosen, or by a click on them. **Stretch** reads any file from its lowest
+  value to its highest. A graph saved before keeps its relief: its node reads
+  every OpenEXR stretched until you update it, which turns **Stretch** on.
 
 ![The home screen's From a height map page with a 16-bit PNG chosen](images/from-height-map.png)
 
@@ -3385,8 +3406,9 @@ Import mask does: a plan drawn in an image editor, a forest mask from
 another tool, a biome map, a heightmap of a part of the map. Massif reads
 PNG (8 or 16 bits, grey, colour or palette, with or without alpha), TIFF
 (8, 16 or 32-bit integers or floats, in strips or tiles), BMP (1 to 32
-bits), JPEG and OpenEXR (as greys, its floats as they are; black and white
-of a height then start at its lowest and highest values). The image is read
+bits), JPEG and OpenEXR (as greys, its floats as they are: 0 is black and 1
+white, but for an image of heights, read from its lowest value to its highest,
+where black and white of a height then start). The image is read
 once in the background, for the range of its values and a picture of it,
 then the dialog opens.
 
@@ -3424,7 +3446,9 @@ each block takes the average of its pixels (colours: the middle one).
 is at or over the threshold; **Strength, scattered** paints that share of
 the columns (a grey of 30 % about 30 % of them), as a spray does, the same
 columns every time. The **Range** runs from black to white, or from the
-image's lowest value to its highest (floating point images start there).
+image's lowest value to its highest (where floating point images of heights,
+with values under −0.5 or over 1.5, start). Values past either end count as
+black or white.
 **Invert** turns it over; **Black leaves the map as it is** skips black
 pixels (and a JPEG's near-blacks), so that only what is drawn counts.
 Transparent pixels always leave the map as it is.
@@ -3949,12 +3973,14 @@ between and the interface stays smooth.
 Mods' blocks are drawn with their own models too: the JSON models of the
 game's kind and the OBJ models mods load with Forge's or Porting Lib's
 loader (Conquest Reforged's needles, leaf plates, branches and many of its
-props), turned as their block states say. A model may reach past its
-block, as Conquest Reforged's pine needles spread over the blocks around
-them: it is drawn there too, unless a whole block stands there. The
-textures of models larger than the game's 16 pixels (Conquest Reforged's
-are 32 and 64) keep up to 64 pixels, so fine needles stay sharp up close.
-The 3D views still draw such blocks as cubes or leave them out.
+props), turned as their block states say. Where a block has several models
+or textures that the game picks from by its place, as a mod's leaves do, so
+does the Render: no two tufts of a crown side by side are alike. A model may
+reach past its block, as Conquest Reforged's pine needles spread over the
+blocks around them: it is drawn there too, unless a whole block stands
+there. The textures of models larger than the game's 16 pixels (Conquest
+Reforged's are 32 and 64) keep up to 64 pixels, so fine needles stay sharp
+up close. The 3D View draws these models near the eyes only.
 
 Its panels are editors as any other, in the **Render** section of an
 area's chooser: **Render Viewport**, **Sun and Sky**, **Camera**, **Render
@@ -3979,12 +4005,13 @@ area draws the viewport at a time; a second one says where it is.
   far, the part around it is built in the background while the land
   already there stays shown, and takes its place once whole.
 - The view moves as the **3D View** does, with the same buttons and keys:
-  a **left drag** turns it, a **right drag** (or the middle button) moves it
-  over the land, the **wheel** comes toward the land under the pointer,
-  **Alt** + wheel closer around the point it turns about, **Shift** +
-  wheel forward or back. **Double-click** looks at the point there; **.**
-  comes in close on it (on the sky, the whole map). **Numpad 1, 3, 7** look
-  from the front, the right, above (with **Ctrl**, the other side);
+  a **left drag** turns it about the point under the pointer, a **right
+  drag** (or the middle button) moves it over the land, the **wheel** comes
+  toward what is under the pointer, **Alt** + wheel toward the middle of
+  the view, **Shift** + wheel forward or back. **Double-click** looks at
+  the point there; **.** comes in close on it; **Home** shows the whole
+  map. **Numpad 1, 3, 7** look from the front, the right, above (with
+  **Ctrl**, the other side), about the point looked at;
   **Shift-click** focuses the lens there. Moving the camera by hand stops a
   camera path playing.
 - The **map** button at the view's top right shows a minimap of the whole
@@ -4651,16 +4678,18 @@ In the 3D view:
 
 | Input | Action |
 |---|---|
-| Left drag / right drag | Turn / move the view |
-| Scroll, pinch | Come closer / go back |
+| Left drag / right drag, Shift + left drag | Turn about the point under the pointer / move the view |
+| Scroll, pinch | Come closer to what is under the pointer / go back (Alt: the middle of the view; Shift: forward over the land) |
 | W A S D or arrows, Q / E | Fly over the map, down / up, at the speed in the corner (Shift: faster, Alt: slower; the wheel while flying sets it) |
-| Double-click | Look at the point under the cursor |
+| Double-click, . | Look at the point under the cursor; in close on it |
+| Home, over the view | The whole map in view |
 | Header buttons | Look at the middle of the map view; show the whole map |
 | The dot on the 2D map | Where the 3D view is (the point it turns about, or the player, ringed), with a wedge the way it looks; it follows the view live, and dragging it moves the 3D view there. With the grid shown, a small faint plus marks the world's origin, x 0, z 0 |
 | In 3D Sculpt, with the tool of the Tools panel | Left uses it where the cursor points, right inverts; middle drag or Alt + drag turns, Shift + middle drag moves |
+| `P`, over the 3D View, 3D Sculpt or the Render Viewport | **Player**: walk from where the pointer is; again, leave, the view staying where the player stands |
 | 3D Sculpt's **Player**, cursor free (Axiom's editor) | Left drag looks around; right uses the tool under the cursor (Alt: inverts); middle picks the block; Ctrl (⌘) + left turns about the point, Ctrl + right moves, Ctrl + middle sizes the brush; the wheel sets the flight speed |
 | 3D Sculpt's **Player**, mouse taken (a click) | The mouse looks around; right uses the tool at the crosshair, left inverts; Esc gives the mouse back |
-| 3D Sculpt's **Player**, keys | W A S D walk, Ctrl or W twice sprints, Space jumps (twice: flies, up), Shift or Q sneaks (flying: down), G or N turns Ghost on and off (flies through the ground) |
+| **Player**, keys | W A S D walk, Ctrl or W twice sprints, Space jumps (twice: flies, up), Shift or Q sneaks (flying: down), G or N turns Ghost on and off (flies through the ground) |
 
 ### Moving smoothly
 
@@ -4684,7 +4713,8 @@ The map and the 3D view are made to follow the hand:
   middle of the view, and land exactly there.
 - In 3D, a turn or a move let go while moving goes on for a moment, flying
   with W A S D starts and stops over a tenth of a second, a double-click and
-  the header's *look at the map view* glide there.
+  the header's *look at the map view* glide there; none of it with **Reduce
+  motion** (Settings ▸ Accessibility).
 - While the 3D view moves it is drawn at 60 % of its size on a Retina
   screen (80 % elsewhere) and stretched, then sharp again 150 ms after it
   stops: tracing millions of pixels a frame was what made turning heavy.

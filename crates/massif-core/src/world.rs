@@ -264,6 +264,7 @@ impl PartialEq for Span {
 
 impl Span {
     /// How many numbers one person has.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub(crate) const SIZE: u32 = 1 << 16;
 
     /// The number after those `used`, within the span; `alone` when there is
@@ -308,6 +309,9 @@ pub struct Dimension {
     /// The trees terrain graphs' Forest nodes stood on it (see
     /// [`crate::forest`]).
     pub forest: std::sync::Arc<crate::forest::Forest>,
+    /// The rivers made with the River tool, in the order they were made
+    /// (see [`crate::hydro::tool`]).
+    pub rivers: crate::hydro::tool::Rivers,
     pub(crate) next_level_id: u32,
     pub(crate) span: Span,
 }
@@ -327,6 +331,7 @@ impl Dimension {
             areas: Vec::new(),
             settlements: Default::default(),
             forest: Default::default(),
+            rivers: Vec::new(),
             next_level_id: 1,
             span: Span::default(),
         }
@@ -348,6 +353,7 @@ impl Dimension {
             areas: self.areas.clone(),
             settlements: self.settlements.clone(),
             forest: self.forest.clone(),
+            rivers: self.rivers.clone(),
             next_level_id: self.next_level_id,
             span: self.span,
         }
@@ -372,6 +378,7 @@ impl Dimension {
             areas: Vec::new(),
             settlements: Default::default(),
             forest: Default::default(),
+            rivers: Vec::new(),
             next_level_id,
             span: Span::default(),
         }
@@ -416,6 +423,12 @@ impl Dimension {
         self.span.next(self.areas.iter().map(|a| a.id), || crate::areas::next_id(&self.areas))
     }
 
+    /// The number the next river made takes.
+    pub fn next_river_id(&self) -> u32 {
+        let used = || self.rivers.iter().map(|r| r.id);
+        self.span.next(used(), || used().max().unwrap_or(0) + 1)
+    }
+
     /// Remove a slab level. The ground cannot be removed.
     pub fn remove_level(&mut self, index: usize) -> Option<Level> {
         if index == 0 || index >= self.levels.len() {
@@ -430,6 +443,7 @@ impl Dimension {
 
     /// Levels were put in the stack by hand: those added next are numbered
     /// after them.
+    #[allow(dead_code)] // The upstream live engine uses it; kept so that its merges stay clean.
     pub(crate) fn levels_changed(&mut self) {
         self.next_level_id = self.next_level_id.max(self.levels.iter().map(|l| l.id.0 + 1).max().unwrap_or(1));
     }
@@ -465,6 +479,7 @@ impl Dimension {
             areas: self.areas.clone(),
             settlements: self.settlements.clone(),
             forest: self.forest.clone(),
+            rivers: self.rivers.clone(),
             next_level_id: self.next_level_id,
             span: self.span,
         }
@@ -484,6 +499,7 @@ impl Dimension {
             areas: self.areas.clone(),
             settlements: self.settlements.clone(),
             forest: self.forest.clone(),
+            rivers: self.rivers.clone(),
             next_level_id: self.next_level_id,
             span: self.span,
         }
@@ -570,6 +586,8 @@ impl Dimension {
         let before = self.structures.len();
         self.structures.retain(|s| touches(&s.columns()));
         dropped |= self.structures.len() < before;
+        // A river cut by the map's new edge is ground and water like any.
+        self.rivers.retain(|r| r.course.iter().all(|p| on_map(p.0.floor() as i32, p.1.floor() as i32)));
         if self.forest.trees().any(|t| !on_map(t.x, t.z)) {
             std::sync::Arc::make_mut(&mut self.forest).retain(|t| on_map(t.x, t.z));
             dropped = true;
