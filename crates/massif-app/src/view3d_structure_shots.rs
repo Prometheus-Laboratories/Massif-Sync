@@ -400,7 +400,7 @@ fn structure_shapes_and_plants_are_meshed() {
     world.dims[0].structures.push(std::sync::Arc::new(house));
     let style = crate::view3d::Style { mode: crate::map_render::MapMode::TrueColour, water: true, lava: false, notes: None, caves: massif_core::compose::Caves::Openings, xray: false, objects: true, density: false };
     let b = crate::view3d::build_tile(&world.dims[0], &world.registry, world.meta.sea_level as f32, world.meta.seed, pos, style);
-    let parts = b.faces.solid.iter().filter(|f| f.dir & crate::view3d::FINE != 0).count();
+    let parts = b.faces.solid.iter().filter(|f| f.dir & crate::view3d::GROWN == crate::view3d::FINE).count();
     assert!(parts > 500, "{parts} faces of parts of blocks");
     assert!(b.faces.plants.len() > 3000, "{} plants", b.faces.plants.len());
     assert!(b.faces.plants.iter().all(|f| f.dir == crate::view3d::CROSS));
