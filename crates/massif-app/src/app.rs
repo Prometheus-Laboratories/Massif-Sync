@@ -13249,8 +13249,10 @@ mod tests {
         }
         // Its land, once there.
         let dir = crate::server_link::folder(&address);
+        let world = dir.join("world-1");
+        std::fs::create_dir_all(&world).unwrap();
         let file = dir.join("request.massiflink");
-        std::fs::write(&file, r#"{"seq": 1, "world": "world-1", "dimension": "overworld", "area": [0, 0, 7, 7], "version": "26.4"}"#).unwrap();
+        std::fs::write(&file, serde_json::json!({"seq": 1, "world": world, "dimension": "overworld", "area": [0, 0, 7, 7], "version": "26.4"}).to_string()).unwrap();
         let app = h.state_mut();
         let mut link = crate::game_link::Link::new(file.clone(), crate::game_link::Request::read(&file).unwrap());
         link.sent = Some((app.doc.generation, app.doc.revision));

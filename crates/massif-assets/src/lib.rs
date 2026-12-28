@@ -1840,7 +1840,7 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
             _ => Vec::new(),
         })
         .collect();
-    let mut needed: Vec<&str> = blocks.iter().flat_map(|b| [&b.top, &b.side, &b.bottom]).flatten().chain(&later).map(String::as_str).collect();
+    let mut needed: Vec<&str> = blocks.iter().flat_map(|b| [&b.top, &b.side, &b.bottom, &b.overlay]).flatten().chain(&later).map(String::as_str).collect();
     needed.extend(["block/water_still", "block/lava_still", "environment/clouds", "environment/sun"]);
     needed.sort_unstable();
     needed.dedup();

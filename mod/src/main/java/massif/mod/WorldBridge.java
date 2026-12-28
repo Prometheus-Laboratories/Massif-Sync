@@ -284,10 +284,12 @@ public final class WorldBridge {
 		//?}
 	}
 
-	/** A section's biomes as Massif sends them, one per cell of 4 blocks, as the game holds them. */
+	/** A section's biomes as Massif sends them, one per cell of 4 blocks (on 26.4 one per block, or per cell from a Massif before 1.6), as the game holds them. */
 	static Optional<PalettedContainerRO<Holder<Biome>>> biomesSent(PalettedContainerFactory factory, Tag tag) {
 		//? if >=26.4 {
-		/*return factory.noiseBiomeContainerCodec().parse(NbtOps.INSTANCE, tag).result().map(cells -> {
+		/*Optional<PalettedContainerRO<Holder<Biome>>> whole = factory.biomeContainerCodec().parse(NbtOps.INSTANCE, tag).result().map(section -> section);
+		if (whole.isPresent()) return whole;
+		return factory.noiseBiomeContainerCodec().parse(NbtOps.INSTANCE, tag).result().map(cells -> {
 			var blocks = factory.createForBiomes();
 			for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) blocks.getAndSetUnchecked(x, y, z, cells.get(x >> 2, y >> 2, z >> 2));
 			return blocks;

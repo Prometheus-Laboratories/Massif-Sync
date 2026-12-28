@@ -230,15 +230,22 @@ impl Players {
         if self.lost.get_or_insert_with(Instant::now).elapsed() >= give_up {
             return;
         }
-        let Some(port) = std::fs::read_to_string(file).ok().and_then(|p| p.trim().parse::<u16>().ok()) else { return };
+        // The port, and on a second line the token the mod of the creator's Massif waits for before it answers.
+        let Some(told) = std::fs::read_to_string(file).ok() else { return };
+        let (port, token) = told.split_once('\n').unwrap_or((&told, ""));
+        let Ok(port) = port.trim().parse::<u16>() else { return };
+        let token = token.trim().to_owned();
         let (frame, socket, ctx) = (self.frame.clone(), self.socket.clone(), ctx.clone());
         // shortcut: a thread per attempt and connection, ended by the game closing the socket or `Drop`; fine for one game at a time.
         self.thread = std::thread::Builder::new()
             .name("game players".into())
             .spawn(move || {
-                let Ok(stream) = TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(200)) else { return };
+                let Ok(mut stream) = TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(200)) else { return };
                 let Ok(read) = stream.try_clone() else { return };
                 let _ = stream.set_nodelay(true);
+                if !token.is_empty() && std::io::Write::write_all(&mut stream, format!("{token}\n").as_bytes()).is_err() {
+                    return;
+                }
                 {
                     let Ok(mut socket) = socket.lock() else { return };
                     if socket.closed {
