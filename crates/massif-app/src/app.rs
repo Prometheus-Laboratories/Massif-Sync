@@ -4492,7 +4492,7 @@ impl MassifApp {
                     let role = role_label(&role);
                     notes.push(tr!("On {address} as {role}", address, role));
                 }
-                Event::Stage(_) | Event::Knocks(_) => {}
+                Event::Stage(_) | Event::Knocks(_) | Event::Players(_) => {}
                 Event::Say(text) => notes.push(text),
                 Event::Request(file) => open = Some(file),
                 Event::Closed(reason) => ended = Some(reason),
@@ -5039,11 +5039,24 @@ impl MassifApp {
             // The host's game's.
             (_, Some(crate::team::Team::Guest(guest)), _) => guest.players.shown(ctx, None).inspect(|_| ctx.request_repaint_after(std::time::Duration::from_millis(50))),
             (Some(players), team, Some((dir, dimension))) => {
+                // A server joined straight tells of its players itself; once left, none.
+                let mut live = false;
+                if dir.parent() == crate::server_link::folder("any").parent() {
+                    let server = self.server.as_mut().filter(|s| crate::server_link::folder(&s.address) == dir);
+                    live = server.is_some();
+                    if let Some(frame) = server.map_or_else(|| Some(Default::default()), |s| s.players.take()) {
+                        players.take_frame(frame);
+                    }
+                }
                 players.poll(ctx, std::time::Duration::from_secs(u64::from(self.settings.link_give_up_min) * 60));
                 if let Some(crate::team::Team::Host(host)) = team {
                     host.show_players(players.frame(Some(&dimension)).as_ref(), &dir);
                 }
-                players.shown(ctx, Some(&dimension))
+                players.shown(ctx, Some(&dimension)).inspect(|_| {
+                    if live {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    }
+                })
             }
             (_, Some(crate::team::Team::Host(host)), _) => {
                 host.show_players(None, std::path::Path::new(""));
@@ -12521,6 +12534,54 @@ mod tests {
             one.run_steps(1);
         }
         drop(socket);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Minecraft server joined straight, no game beside: its players show,
+    /// with the skin it sent before them, and no longer once one left it.
+    #[test]
+    fn a_server_joined_straight_shows_its_players() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut magic = [0; 7];
+            s.read_exact(&mut magic).unwrap();
+            s.write_all(crate::server_link::MAGIC).unwrap();
+            let mut png = Vec::new();
+            image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 100, 50, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let mut skin = 12u16.to_le_bytes().to_vec();
+            skin.extend_from_slice(b"skins/ab.png");
+            skin.extend_from_slice(&png);
+            crate::team::write_frame(&mut s, 0, br#"{"t":"in","role":"editor"}"#).unwrap();
+            crate::team::write_frame(&mut s, 1, &skin).unwrap();
+            crate::team::write_frame(&mut s, 0, br#"{"t":"players","dimension":"overworld","players":[{"name":"Steve","skin":"ab","slim":true,"parts":127,"at":[10.0,64.0,20.0],"scale":1.0,"turned":[0.0,0.0,0.0],"walk":[0.0,0.0],"pose":"stand"}]}"#).unwrap();
+            // Until the Massif leaves.
+            let _ = s.read_to_end(&mut Vec::new());
+        });
+        let mut h = harness(ThemeChoice::Dark);
+        h.run_steps(3);
+        h.state_mut().server = Some(crate::server_link::ServerLink::connect(address.clone(), crate::server_link::Hello { name: "Ann".into(), secret: "s".into(), whole: false, radius: 2 }));
+        let start = std::time::Instant::now();
+        while h.state().server.as_ref().is_some_and(|s| s.players.is_none()) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "no players came");
+            h.run_steps(1);
+        }
+        // Its land, once there.
+        let dir = crate::server_link::folder(&address);
+        let file = dir.join("request.massiflink");
+        std::fs::write(&file, r#"{"seq": 1, "world": "world-1", "dimension": "overworld", "area": [0, 0, 7, 7], "version": "26.4"}"#).unwrap();
+        let app = h.state_mut();
+        let mut link = crate::game_link::Link::new(file.clone(), crate::game_link::Request::read(&file).unwrap());
+        link.sent = Some((app.doc.generation, app.doc.revision));
+        app.game_link = Some(link);
+        h.run_steps(2);
+        let shown = h.state().players_shown.clone().expect("the server's players");
+        assert_eq!((shown.players()[0].name.as_str(), shown.has_skin("ab")), ("Steve", true));
+        h.state_mut().server = None;
+        h.run_steps(2);
+        assert!(h.state().players_shown.is_none(), "left, no players");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

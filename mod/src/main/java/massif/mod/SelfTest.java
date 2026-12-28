@@ -1,6 +1,9 @@
 package massif.mod;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
+import massif.mod.mixin.ServerConnectionListenerAccess;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
@@ -22,9 +25,23 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.levelgen.Heightmap;
 
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -212,6 +229,61 @@ final class SelfTest {
 				check(MassifServer.journal.log.size() == 1, "a player denied changed the log");
 				return true;
 			}));
+		List<JsonObject> told = new CopyOnWriteArrayList<>();
+		steps.add(new Step("a Massif joined through the port sees the players walk",
+			() -> join(((InetSocketAddress) ((ServerConnectionListenerAccess) server.getConnection()).massif$channels().getFirst().channel().localAddress()).getPort(), told),
+			() -> {
+				for (Remote r : Remote.waiting()) r.allow(false, "SelfTest");
+				p.setPos(p.getX() + 0.2, p.getY(), p.getZ());
+				for (JsonObject o : told) {
+					if (!o.get("t").getAsString().equals("players") || o.getAsJsonArray("players").isEmpty()) continue;
+					JsonObject seen = o.getAsJsonArray("players").get(0).getAsJsonObject();
+					if (seen.getAsJsonArray("walk").get(1).getAsFloat() < 0.5f) continue;
+					MassifServer.LOG.info("Massif selftest: told {}", o);
+					check(seen.get("name").getAsString().equals("SelfTest") && seen.getAsJsonArray("at").get(0).getAsDouble() > foot.getX(), "not where the player is");
+					// East, as they walk, as far as the head lets the body turn from it.
+					check(seen.getAsJsonArray("turned").get(0).getAsFloat() < -10, "the body not turned the way they walk");
+					return true;
+				}
+				return false;
+			}));
+	}
+
+	/** A Massif's side of a connection to the server's port: proves a key of its own, then keeps what it is told. */
+	private static void join(int port, List<JsonObject> told) {
+		Thread.ofPlatform().daemon().name("Massif selftest's Massif").start(() -> {
+			try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+				InputStream in = s.getInputStream();
+				OutputStream out = s.getOutputStream();
+				out.write(Remote.MAGIC);
+				in.readNBytes(Remote.MAGIC.length);
+				KeyPair key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+				while (true) {
+					byte[] size = in.readNBytes(4);
+					if (size.length < 4) return;
+					byte[] frame = in.readNBytes(ByteBuffer.wrap(size).order(ByteOrder.LITTLE_ENDIAN).getInt());
+					if (frame[0] != Remote.JSON) continue;
+					JsonObject o = JsonParser.parseString(new String(frame, 1, frame.length - 1, StandardCharsets.UTF_8)).getAsJsonObject();
+					told.add(o);
+					if (!o.get("t").getAsString().equals("prove")) continue;
+					Signature proof = Signature.getInstance("Ed25519");
+					proof.initSign(key.getPrivate());
+					proof.update(("massif-server:" + o.get("challenge").getAsString()).getBytes(StandardCharsets.UTF_8));
+					byte[] spki = key.getPublic().getEncoded();
+					JsonObject hello = new JsonObject();
+					hello.addProperty("t", "hello");
+					hello.addProperty("name", "Watcher");
+					hello.addProperty("key", HexFormat.of().formatHex(Arrays.copyOfRange(spki, spki.length - 32, spki.length)));
+					hello.addProperty("proof", HexFormat.of().formatHex(proof.sign()));
+					hello.addProperty("whole", false);
+					hello.addProperty("radius", 2);
+					byte[] body = hello.toString().getBytes(StandardCharsets.UTF_8);
+					out.write(ByteBuffer.allocate(5 + body.length).order(ByteOrder.LITTLE_ENDIAN).putInt(body.length + 1).put((byte) Remote.JSON).put(body).array());
+				}
+			} catch (Exception e) {
+				MassifServer.LOG.error("Massif selftest: the Massif joined through the port", e);
+			}
+		});
 	}
 
 	private static void send(ServerPlayer p, String op, java.util.function.Consumer<CompoundTag> with) {

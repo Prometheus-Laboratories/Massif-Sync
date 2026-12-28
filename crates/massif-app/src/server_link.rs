@@ -4,7 +4,7 @@
 //! folder that mirrors the one the server keeps for this Massif, so that the
 //! link with the game works on it unchanged. What the server writes there
 //! (the land, as a world of its own, the request, `standing.json`,
-//! `peers.json`, the others' live changes) comes into the folder here; what
+//! `peers.json`, the players' skins, the others' live changes) comes into the folder here; what
 //! Massif writes (its exports, `view.json`, its live changes, a Cancel) goes
 //! to the server.
 //!
@@ -69,6 +69,8 @@ pub enum Event {
     Stage(Stage),
     Knocks(Vec<Knock>),
     Say(String),
+    /// The server's players, as they are now.
+    Players(crate::game_players::Frame),
     /// The land came: the request to open (the first), or a new one.
     Request(PathBuf),
     Closed(String),
@@ -88,6 +90,8 @@ pub struct ServerLink {
     pub address: String,
     pub stage: Stage,
     pub knocks: Vec<Knock>,
+    /// The players last told of, until taken: kept for when the land opens.
+    pub players: Option<crate::game_players::Frame>,
     events: Receiver<Event>,
     out: Sender<Frame>,
     stop: Arc<AtomicBool>,
@@ -151,18 +155,23 @@ impl ServerLink {
                 }
             })
             .expect("a thread");
-        ServerLink { address, stage: Stage::Connecting, knocks: Vec::new(), events, out, stop }
+        ServerLink { address, stage: Stage::Connecting, knocks: Vec::new(), players: None, events, out, stop }
     }
 
     /// What happened since, the stage and the knocks kept up to date.
     pub fn take(&mut self) -> Vec<Event> {
-        let events: Vec<Event> = self.events.try_iter().collect();
-        for e in &events {
+        let mut events = Vec::new();
+        for e in self.events.try_iter() {
             match e {
-                Event::Stage(s) => self.stage = s.clone(),
-                Event::Knocks(k) => self.knocks = k.clone(),
+                Event::Players(p) => {
+                    self.players = Some(p);
+                    continue;
+                }
+                Event::Stage(ref s) => self.stage = s.clone(),
+                Event::Knocks(ref k) => self.knocks = k.clone(),
                 _ => {}
             }
+            events.push(e);
         }
         events
     }
@@ -224,6 +233,10 @@ fn run(address: &str, dir: &Path, hello: Hello, tx: &Sender<Event>, (out, out_rx
                     "wait" => Event::Stage(Stage::Waiting),
                     "in" => Event::Stage(Stage::In(text("role"))),
                     "say" => Event::Say(text("text")),
+                    "players" => match crate::game_players::posed(v) {
+                        Some(frame) => Event::Players(frame),
+                        None => continue,
+                    },
                     "bye" => {
                         stop.store(true, Ordering::Relaxed);
                         return Event::Closed(text("reason"));
@@ -472,6 +485,8 @@ mod tests {
             assert_eq!(hello["name"], "Ann");
             assert!(!hello.to_string().contains("a secret"));
             write_frame(&mut w, JSON, br#"{"t":"in","role":"editor"}"#).unwrap();
+            // As the mod's self-test logs it.
+            write_frame(&mut w, JSON, br#"{"t":"players","dimension":"overworld","players":[{"name":"Steve","skin":"","slim":false,"parts":0,"at":[8.5,64.0,8.5],"scale":1.0,"turned":[-50.0,0.0,0.0],"walk":[1.2,0.6],"pose":"stand"}]}"#).unwrap();
             let (k, p) = file_frame("world-7/region/r.0.0.mca", b"land");
             write_frame(&mut w, k, &p).unwrap();
             let (k, p) = file_frame("request.massiflink", br#"{"seq":7,"world":"world-7","dimension":"overworld","area":[0,0,1,1],"version":"26.4"}"#);
@@ -501,6 +516,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(link.stage, Stage::In("editor".into()));
+        let players = link.players.take().expect("the server's players").players;
+        assert_eq!((players[0].name.as_str(), players[0].quads.len()), ("Steve", 6 * 6 * 20));
         let request = request.unwrap();
         let r: Value = serde_json::from_slice(&std::fs::read(&request).unwrap()).unwrap();
         let world = PathBuf::from(r["world"].as_str().unwrap());

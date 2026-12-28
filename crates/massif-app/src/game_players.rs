@@ -6,6 +6,8 @@
 //! draw the players with their skin, the 2D maps their head where they
 //! stand, both with their name. A host of a session (see `team`) passes the
 //! frames and skins on to its guests, whose [`Players`] take them from it.
+//! A server joined straight (see `server_link`) has no game to draw them: it
+//! says where they stand and what they do, and they are posed here ([`posed`]).
 
 use egui::epaint::Vertex;
 use egui::{Color32, FontId, Mesh, Painter, Pos2, Rect, TextureHandle, TextureId, pos2, vec2};
@@ -36,6 +38,122 @@ pub struct Player {
 pub struct Frame {
     dimension: String,
     pub players: Vec<Player>,
+}
+
+/// A player as a server knows them (the mod's `ServerPlayers`).
+#[derive(Deserialize)]
+struct Stance {
+    name: String,
+    /// Empty until the server has it.
+    skin: String,
+    /// The arms of the skin 3 pixels wide.
+    slim: bool,
+    /// The parts of the skin's second layer shown, the game's `PlayerModelPart` bits.
+    parts: u8,
+    at: [f64; 3],
+    scale: f32,
+    /// Where the body and the head are turned, and how far the head looks down, in degrees.
+    turned: [f32; 3],
+    /// How far the legs are in their swing, and how wide they swing.
+    walk: [f32; 2],
+    pose: String,
+}
+
+/// The players a server told of, posed.
+pub fn posed(told: serde_json::Value) -> Option<Frame> {
+    #[derive(Deserialize)]
+    struct Told {
+        dimension: String,
+        players: Vec<Stance>,
+    }
+    let told: Told = serde_json::from_value(told).ok()?;
+    Some(Frame { dimension: told.dimension, players: told.players.into_iter().map(|s| Player { quads: s.quads(), name: s.name, skin: s.skin, at: s.at }).collect() })
+}
+
+impl Stance {
+    /// The faces of their model, as the game's own steps pose it
+    /// (`HumanoidModel.setupAnim`, `AvatarRenderer.setupRotations`).
+    // shortcut: arms at rest or swinging only, no blow, held item or swimming stroke; the server would have to tell them.
+    fn quads(&self) -> Vec<f32> {
+        use glam::{Mat3, Vec3, vec3};
+        let pose = self.pose.as_str();
+        let [body, head, pitch] = self.turned.map(f32::to_radians);
+        let lying = matches!(pose, "swim" | "crawl" | "glide");
+        let looks = if lying { vec3(-std::f32::consts::FRAC_PI_4, head - body, 0.0) } else { vec3(pitch, head - body, 0.0) };
+        let swing = |half: f32, wide: f32| (self.walk[0] * 0.6662 + half * std::f32::consts::PI).cos() * wide * self.walk[1];
+        let (mut arms, mut legs) = ([vec3(swing(1.0, 1.0), 0.0, 0.05), vec3(swing(0.0, 1.0), 0.0, -0.05)], [vec3(swing(0.0, 1.4), 0.005, 0.005), vec3(swing(1.0, 1.4), -0.005, -0.005)]);
+        // How far down the head and the rest above the legs come, and the legs go back.
+        let (mut low, mut back, mut bent) = ([0.0, 0.0], 0.0, 0.0);
+        match pose {
+            "sit" => {
+                arms.iter_mut().for_each(|a| a.x -= std::f32::consts::PI / 5.0);
+                legs = [vec3(-1.4137, 0.31416, 0.07854), vec3(-1.4137, -0.31416, -0.07854)];
+            }
+            "crouch" => {
+                arms.iter_mut().for_each(|a| a.x += 0.4);
+                (low, back, bent) = ([4.2, 3.2], 4.0, 0.5);
+            }
+            _ => {}
+        }
+        let (wide, out) = if self.slim { (3.0, -2.0) } else { (4.0, -3.0) };
+        let (arm, leg) = (vec3(wide, 12.0, 4.0), vec3(4.0, 12.0, 4.0));
+        // Each part: its joint, how it turns, its box (in pixels, down positive, the front negative), where it and
+        // its second layer are on the skin, that layer's bit and how much larger it is.
+        let parts = [
+            (vec3(0.0, low[0], 0.0), looks, vec3(-4.0, -8.0, -4.0), vec3(8.0, 8.0, 8.0), (0.0, 0.0), (32.0, 0.0), 6, 0.5),
+            (vec3(-5.0, 2.0 + low[1], 0.0), arms[0], vec3(out, -2.0, -2.0), arm, (40.0, 16.0), (40.0, 32.0), 3, 0.25),
+            (vec3(1.9, 12.0, back), legs[1], vec3(-2.0, 0.0, -2.0), leg, (16.0, 48.0), (0.0, 48.0), 4, 0.25),
+            (vec3(5.0, 2.0 + low[1], 0.0), arms[1], vec3(-1.0, -2.0, -2.0), arm, (32.0, 48.0), (48.0, 48.0), 2, 0.25),
+            (vec3(-1.9, 12.0, back), legs[0], vec3(-2.0, 0.0, -2.0), leg, (0.0, 16.0), (0.0, 32.0), 5, 0.25),
+            (vec3(0.0, low[1], 0.0), vec3(bent, 0.0, 0.0), vec3(-4.0, 0.0, -2.0), vec3(8.0, 12.0, 4.0), (16.0, 16.0), (16.0, 32.0), 1, 0.25),
+        ];
+        let down = match pose {
+            "swim" => -std::f32::consts::FRAC_PI_2 - pitch,
+            "glide" => -std::f32::consts::FRAC_PI_2 - pitch,
+            _ => -std::f32::consts::FRAC_PI_2,
+        };
+        // A model's point in blocks from where they stand.
+        let place = |p: Vec3| {
+            // Pixels to blocks, up positive, the front at -z.
+            let mut p = vec3(-p.x, 24.016 - p.y, p.z) * 0.9375 / 16.0;
+            match pose {
+                "crouch" => p.y -= 0.125,
+                "lie" => p = vec3(-p.x, -p.z, 1.52 - p.y),
+                _ => {}
+            }
+            if lying {
+                if pose != "glide" {
+                    p += vec3(0.0, -1.0, 0.3);
+                }
+                p = Mat3::from_rotation_x(down) * p;
+            }
+            Mat3::from_rotation_y(std::f32::consts::PI - body) * p * self.scale
+        };
+        let mut quads = Vec::with_capacity(72 * 20);
+        for (joint, turn, from, size, skin, over, bit, larger) in parts {
+            let turn = Mat3::from_rotation_z(turn.z) * Mat3::from_rotation_y(turn.y) * Mat3::from_rotation_x(turn.x);
+            for ((u, v), larger) in std::iter::once((skin, 0.0)).chain((self.parts >> bit & 1 == 1).then_some((over, larger))) {
+                let (a, b) = (from - larger, from + size + larger);
+                let Vec3 { x: w, y: h, z: d } = size;
+                let (l, r) = (u + d, u + d + w);
+                let (t, m) = (v + d, v + d + h);
+                // As the game's `ModelPart.Cube`: top, bottom, then round from the right side.
+                let faces = [
+                    [(b.x, a.y, b.z, r, v), (a.x, a.y, b.z, l, v), (a.x, a.y, a.z, l, t), (b.x, a.y, a.z, r, t)],
+                    [(b.x, b.y, a.z, r + w, t), (a.x, b.y, a.z, r, t), (a.x, b.y, b.z, r, v), (b.x, b.y, b.z, r + w, v)],
+                    [(a.x, a.y, a.z, l, t), (a.x, a.y, b.z, u, t), (a.x, b.y, b.z, u, m), (a.x, b.y, a.z, l, m)],
+                    [(b.x, a.y, a.z, r, t), (a.x, a.y, a.z, l, t), (a.x, b.y, a.z, l, m), (b.x, b.y, a.z, r, m)],
+                    [(b.x, a.y, b.z, r + d, t), (b.x, a.y, a.z, r, t), (b.x, b.y, a.z, r, m), (b.x, b.y, b.z, r + d, m)],
+                    [(a.x, a.y, b.z, r + d + w, t), (b.x, a.y, b.z, r + d, t), (b.x, b.y, b.z, r + d, m), (a.x, b.y, b.z, r + d + w, m)],
+                ];
+                for (x, y, z, u, v) in faces.into_iter().flatten() {
+                    let p = place(joint + turn * vec3(x, y, z));
+                    quads.extend_from_slice(&[p.x, p.y, p.z, u / 64.0, v / 64.0]);
+                }
+            }
+        }
+        quads
+    }
 }
 
 /// What the views draw this frame: the players, and their skins loaded.
@@ -142,7 +260,7 @@ impl Players {
             .ok();
     }
 
-    /// A frame from the session's host.
+    /// A frame from the session's host, or from the server joined.
     pub fn take_frame(&mut self, frame: Frame) {
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(frame));
     }
@@ -198,7 +316,16 @@ fn read_skin(png: &[u8]) -> Option<egui::ColorImage> {
     let mut limits = image::Limits::default();
     (limits.max_image_width, limits.max_image_height) = (Some(2048), Some(2048));
     reader.limits(limits);
-    let image = reader.decode().ok()?.to_rgba8();
+    let mut image = reader.decode().ok()?.to_rgba8();
+    if image.width() == 64 && image.height() == 32 {
+        // A skin from before 1.8, as Mojang still keeps it: one arm and one leg, for both sides.
+        // shortcut: not mirrored, as the game does; it shows on few skins.
+        let old = std::mem::replace(&mut image, image::RgbaImage::new(64, 64));
+        image::imageops::replace(&mut image, &old, 0, 0);
+        for (from, to) in [((0, 16), (16, 48)), ((40, 16), (32, 48))] {
+            image::imageops::replace(&mut image, &*image::imageops::crop_imm(&old, from.0, from.1, 16, 16), to.0, to.1);
+        }
+    }
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
@@ -407,16 +534,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A player posed here stands as the game's own frame has them, face by
+    /// face; what they do moves the faces as it should, none turned inside out.
+    #[test]
+    fn a_player_a_server_tells_of_is_posed_as_the_game_does() {
+        let game: Frame = serde_json::from_str(include_str!("testdata/player-frame.json")).unwrap();
+        let told = |pose: &str, turned: [f32; 3]| {
+            let v = serde_json::json!({"t": "players", "dimension": "overworld", "players": [{"name": "Player0", "skin": "", "slim": true, "parts": 127, "at": [0.5, -60.0, 0.5], "scale": 1.0, "turned": turned, "walk": [0.0, 0.0], "pose": pose}]});
+            posed(v).unwrap().players.remove(0)
+        };
+        let ours = told("stand", [0.0; 3]);
+        assert_eq!((ours.at, ours.quads.len()), (game.players[0].at, game.players[0].quads.len()));
+        for (i, (a, b)) in ours.quads.iter().zip(&game.players[0].quads).enumerate() {
+            // The arms sway a little in the game.
+            let near = if i % 5 < 3 { 0.05 } else { 0.001 };
+            assert!((a - b).abs() < near, "face {}, number {}: {a}, the game's {b}", i / 20, i % 20);
+        }
+        // The middle of the face, of the top of the head, and of the feet.
+        let points = |p: &Player| {
+            let middle = |face: usize| -> [f32; 3] { std::array::from_fn(|k| (0..4).map(|c| p.quads[face * 20 + c * 5 + k]).sum::<f32>() / 4.0) };
+            (middle(3), middle(0), middle(25))
+        };
+        let (face, top, _) = points(&told("stand", [90.0, 90.0, 0.0]));
+        assert!(face[0] < -0.2 && face[2].abs() < 0.01 && top[1] > 1.8, "yaw 90 looks west: {face:?}");
+        let (_, top, _) = points(&told("crouch", [0.0; 3]));
+        assert!((1.4..1.6).contains(&top[1]), "{top:?}");
+        for pose in ["swim", "crawl", "glide"] {
+            let (_, top, feet) = points(&told(pose, [0.0; 3]));
+            assert!(top[2] > feet[2] + 1.0 && top[1] < 0.9, "{pose}: head first along the ground, {top:?} {feet:?}");
+        }
+        // In a bed whose head is south: the head south, the face up, the feet north.
+        let (face, top, feet) = points(&told("lie", [0.0; 3]));
+        assert!(top[2] > 0.2 && feet[2] < -1.3 && face[1] > 0.2, "{face:?} {top:?} {feet:?}");
+        // Seen from well above, each pose shows as many faces as a box each turned right side out can.
+        for pose in ["stand", "crouch", "sit", "swim", "crawl", "glide", "lie"] {
+            let p = told(pose, [30.0, 40.0, 10.0]);
+            for part in p.quads.chunks(120) {
+                let corner = |i: usize| std::array::from_fn::<f64, 3, _>(|k| part[i * 5 + k] as f64);
+                let middle: V3 = std::array::from_fn(|k| (0..24).map(|i| corner(i)[k]).sum::<f64>() / 24.0);
+                for f in 0..6 {
+                    let n = cross(sub(corner(f * 4 + 1), corner(f * 4)), sub(corner(f * 4 + 2), corner(f * 4)));
+                    assert!(dot(n, sub(corner(f * 4), middle)) > 0.0, "{pose}: a face turned inside");
+                }
+            }
+        }
+    }
+
     /// A player as the game sent them (a frame of the mod's client test,
     /// standing), drawn as a 3D view would from the front, the side, the
     /// back and above, and their head as on a map, for the eye
-    /// (MASSIF_SNAPSHOT_DIR). The skin is a pattern: the face pale with dark
+    /// (MASSIF_SNAPSHOT_DIR); under it, a row for each pose made here. The skin is a pattern: the face pale with dark
     /// eyes, the rest of the head brown, the body green, the arms yellow,
     /// the legs blue, a red band round the hat.
     #[test]
     fn a_player_drawn() {
         let Some(out) = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(PathBuf::from) else { return };
-        let frame: Frame = serde_json::from_str(include_str!("testdata/player-frame.json")).unwrap();
+        let mut frame: Frame = serde_json::from_str(include_str!("testdata/player-frame.json")).unwrap();
+        for (pose, pitch, walk) in [("stand", 0.0, [0.0, 0.0]), ("stand", 20.0, [0.5, 1.0]), ("crouch", 0.0, [0.0, 0.0]), ("sit", 0.0, [0.0, 0.0]), ("swim", 0.0, [0.0, 0.0]), ("glide", 10.0, [0.0, 0.0]), ("lie", 0.0, [0.0, 0.0])] {
+            let told = serde_json::json!({"dimension": "overworld", "players": [{"name": pose, "skin": "", "slim": true, "parts": 127, "at": [0.5, -60.0, 0.5], "scale": 1.0, "turned": [0.0, 0.0, pitch], "walk": walk, "pose": pose}]});
+            frame.players.append(&mut posed(told).unwrap().players);
+        }
         let mut skin = image::RgbaImage::new(64, 64);
         let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 4]| (x0..x1).for_each(|x| (y0..y1).for_each(|y| skin.put_pixel(x, y, image::Rgba(c))));
         fill(0, 0, 32, 16, [110, 70, 40, 255]);
@@ -432,25 +609,27 @@ mod tests {
         let skin = egui::ColorImage::from_rgba_unmultiplied([64, 64], skin.as_raw());
         let frame = Arc::new(frame);
         let mut texture: Option<TextureHandle> = None;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 300.0)).wgpu().build_ui(move |ui| {
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 300.0 * frame.players.len() as f32)).wgpu().build_ui(move |ui| {
             let id = texture.get_or_insert_with(|| ui.ctx().load_texture("skin", skin.clone(), egui::TextureOptions::NEAREST)).id();
-            let shown = Shown { frame: frame.clone(), skins: HashMap::from([(frame.players[0].skin.clone(), id)]) };
-            let p = &frame.players[0];
             let painter = ui.painter();
             painter.rect_filled(ui.max_rect(), 0, Color32::from_rgb(120, 160, 220));
-            for (k, yaw) in [0.0, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, -0.8].into_iter().enumerate() {
-                let rect = Rect::from_min_size(pos2(k as f32 * 200.0, 0.0), vec2(200.0, 300.0));
-                let pitch = if k == 3 { 0.9 } else { 0.1 };
-                let camera = crate::view3d::Camera { target: [p.at[0], p.at[1] + 0.9, p.at[2]], yaw, pitch, distance: 3.5 };
-                let origin = (camera.target[0].floor() as i32, camera.target[2].floor() as i32);
-                let g = camera.globals(origin, rect.width() / rect.height(), 512.0, crate::view3d::Sky::flat([0; 3]), 300);
-                let m = glam::Mat4::from_cols_array_2d(&g.view_proj);
-                draw_3d(&ui.painter_at(rect), &shown, camera.eye(), None, |q| {
-                    let v = m * glam::Vec4::new((q[0] - origin.0 as f64) as f32, q[1] as f32, (q[2] - origin.1 as f64) as f32, 1.0);
-                    (v.w > 0.1).then(|| pos2(rect.center().x + v.x / v.w * rect.width() * 0.5, rect.center().y - v.y / v.w * rect.height() * 0.5))
-                });
+            for (row, p) in frame.players.iter().enumerate() {
+                let top = row as f32 * 300.0;
+                let shown = Shown { frame: Arc::new(Frame { dimension: String::new(), players: vec![p.clone()] }), skins: HashMap::from([(p.skin.clone(), id)]) };
+                for (k, yaw) in [0.0, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, -0.8].into_iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(k as f32 * 200.0, top), vec2(200.0, 300.0));
+                    let pitch = if k == 3 { 0.9 } else { 0.1 };
+                    let camera = crate::view3d::Camera { target: [p.at[0], p.at[1] + 0.9, p.at[2]], yaw, pitch, distance: 3.5 };
+                    let origin = (camera.target[0].floor() as i32, camera.target[2].floor() as i32);
+                    let g = camera.globals(origin, rect.width() / rect.height(), 512.0, crate::view3d::Sky::flat([0; 3]), 300);
+                    let m = glam::Mat4::from_cols_array_2d(&g.view_proj);
+                    draw_3d(&ui.painter_at(rect), &shown, camera.eye(), None, |q| {
+                        let v = m * glam::Vec4::new((q[0] - origin.0 as f64) as f32, q[1] as f32, (q[2] - origin.1 as f64) as f32, 1.0);
+                        (v.w > 0.1).then(|| pos2(rect.center().x + v.x / v.w * rect.width() * 0.5, rect.center().y - v.y / v.w * rect.height() * 0.5))
+                    });
+                }
+                draw_heads(&ui.painter_at(Rect::from_min_size(pos2(800.0, top), vec2(200.0, 300.0))), &shown, |x, z| pos2(900.0 + (x - p.at[0]) as f32, top + 150.0 + (z - p.at[2]) as f32));
             }
-            draw_heads(&ui.painter_at(Rect::from_min_size(pos2(800.0, 0.0), vec2(200.0, 300.0))), &shown, |x, z| pos2(900.0 + (x - p.at[0]) as f32, 150.0 + (z - p.at[2]) as f32));
         });
         h.run_steps(2);
         h.render().unwrap().save(out.join("game-player.png")).unwrap();

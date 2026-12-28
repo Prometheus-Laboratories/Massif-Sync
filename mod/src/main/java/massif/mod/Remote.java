@@ -30,8 +30,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -131,6 +133,9 @@ final class Remote implements Who {
 	private Link.View told;
 	private List<Link.Mate> toldTeam = List.of();
 	private final Map<String, JsonObject> seen = new HashMap<>();
+	/** The players as last sent, and the skins sent. */
+	private String players = "";
+	private final Set<String> skins = new HashSet<>();
 
 	private Remote(Channel channel, MinecraftServer server) {
 		this.channel = channel;
@@ -343,6 +348,15 @@ final class Remote implements Who {
 		stage = Stage.GONE;
 		OUT.execute(channel::close);
 		gone(was);
+	}
+
+	/** The server's players, a tick's, not in line behind the land: a connection busy with it, or slow, misses some. */
+	void players(String frame, List<ServerPlayers.Skin> with) {
+		if (frame.equals(players) || !channel.isWritable()) return;
+		players = frame;
+		// Each skin before the frames that name it.
+		for (ServerPlayers.Skin s : with) if (skins.add(s.name)) frame(FILE, filed("skins/" + s.name + ".png", s.png));
+		frame(JSON, frame.getBytes(StandardCharsets.UTF_8));
 	}
 
 	// ----------------------------------------------------- frames in --
@@ -806,6 +820,7 @@ final class Remote implements Who {
 
 	static void tickAll(MinecraftServer server) {
 		for (Remote r : new ArrayList<>(all)) r.tick();
+		ServerPlayers.show(in(), MassifServer.online.apply(server));
 	}
 
 	static void stopped() {
