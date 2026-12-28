@@ -11,7 +11,6 @@ pub mod connected;
 pub mod instance;
 pub mod kubejs;
 pub mod materials;
-pub mod models;
 pub mod true_color;
 pub mod zip;
 
@@ -474,8 +473,6 @@ pub struct Catalogue {
     /// files name them (`layers`, `type`, `waterlogged`): what a mod's
     /// blocks have when no list of them says it.
     pub state_properties: HashMap<String, Vec<String>>,
-    /// The shapes of the blocks that are no whole cubes: see [`models`].
-    pub models: models::Source,
 }
 
 /// A biome as the game or a mod defines it.
@@ -1322,7 +1319,7 @@ fn two_halves(state: &Value) -> bool {
 }
 
 /// How the game tints a block's tinted faces.
-pub fn tint_of(id: &str) -> Tint {
+fn tint_of(id: &str) -> Tint {
     let n = id.rsplit(':').next().unwrap_or(id);
     match n {
         "spruce_leaves" => Tint::Fixed([0x61, 0x99, 0x61]),
@@ -1725,8 +1722,21 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
         .into_par_iter()
         .filter_map(|key| {
             let (k, n) = texture_files.get(key)?;
-            let (texture, sheet_joined) = connected_frame(&archives[*k].0, n)?;
-            Some((key.to_owned(), Arc::new(texture), sheet_joined))
+            let bytes = archives[*k].0.read(n)?.ok()?;
+            let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+            let (w, h) = img.dimensions();
+            // A texture of Fusion's (connected, continuous or random) is a
+            // sheet of tiles: the block shows one. Animated textures are a
+            // strip of square frames.
+            let meta = archives[*k].0.read(&format!("{n}.mcmeta")).and_then(Result::ok).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let (x, y, tw, th) = meta.as_ref().and_then(|m| fusion_tile(m, w, h)).unwrap_or((0, 0, w, w.min(h)));
+            // Fusion's sheet, for the views that join its tiles.
+            let sheet_joined = meta.as_ref().filter(|m| m.get("fusion").is_some()).and_then(|m| {
+                let sheet = Texture { width: w, height: h, rgba: img.as_raw().clone() };
+                connected::fusion(m, &sheet, n)
+            });
+            let frame = image::imageops::crop_imm(&img, x, y, tw, th).to_image();
+            Some((key.to_owned(), Arc::new(Texture { width: tw, height: th, rgba: frame.into_raw() }), sheet_joined))
         })
         .collect();
     let mut joined: connected::Table = HashMap::new();
@@ -1863,7 +1873,6 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
     Ok(Catalogue {
         stonecutting,
         state_properties,
-        models: models::Source::of(archives.iter().map(|(_, p)| p.clone().unwrap_or_else(|| path.to_owned())).collect()),
         version: version.to_owned(),
         source: path.to_owned(),
         blocks,
@@ -1876,26 +1885,6 @@ pub fn load_with_mods(path: &Path, version: &str, mods: &[PathBuf]) -> Result<Ca
         colors: Arc::new(rules),
         connected: Arc::new(joined),
     })
-}
-
-/// The texture `n` of an archive as a block shows it, and the sheet of tiles
-/// it joins, for one of Fusion's.
-fn connected_frame(archive: &zip::Archive, n: &str) -> Option<(Texture, Option<connected::Connected>)> {
-    let bytes = archive.read(n)?.ok()?;
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8();
-    let (w, h) = img.dimensions();
-    // A texture of Fusion's (connected, continuous or random) is a sheet of
-    // tiles: the block shows one. Animated textures are a strip of square
-    // frames.
-    let meta = archive.read(&format!("{n}.mcmeta")).and_then(Result::ok).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let (x, y, tw, th) = meta.as_ref().and_then(|m| fusion_tile(m, w, h)).unwrap_or((0, 0, w, w.min(h)));
-    // Fusion's sheet, for the views that join its tiles.
-    let joined = meta.as_ref().filter(|m| m.get("fusion").is_some()).and_then(|m| {
-        let sheet = Texture { width: w, height: h, rgba: img.as_raw().clone() };
-        connected::fusion(m, &sheet, n)
-    });
-    let frame = image::imageops::crop_imm(&img, x, y, tw, th).to_image();
-    Some((Texture { width: tw, height: th, rgba: frame.into_raw() }, joined))
 }
 
 /// The blocks of some tags, the tags they name (`#minecraft:small_flowers`)

@@ -41,61 +41,6 @@ pub struct Atlas {
     /// The layers of still water and of lava.
     pub water: u16,
     pub lava: u16,
-    /// The models of the materials that are no whole cubes.
-    pub models: Models,
-    /// For every material, the faces of its model (none: a cube).
-    pub quads: Vec<Vec<AtlasQuad>>,
-}
-
-/// A face of a model (see [`massif_assets::models::Quad`]), its texture a
-/// layer of the atlas, untinted.
-pub struct AtlasQuad {
-    pub at: [[f32; 3]; 4],
-    pub uv: [[f32; 2]; 4],
-    pub normal: [f32; 3],
-    pub layer: u16,
-    pub tinted: bool,
-    pub shade: bool,
-}
-
-/// What the builds of the tiles know of the models: which materials have
-/// one. Numbered as the registry they were made for (`key`).
-#[derive(Default)]
-pub struct Models {
-    pub key: u64,
-    /// For every material, the faces of its model (0: a cube) and what
-    /// tints it.
-    pub of: Vec<(u8, Tint)>,
-    /// The materials of the plants of cover `n` start at `covers[n - 1]`: two
-    /// a plant, its lower half (or the plant) and its upper one.
-    covers: Vec<u32>,
-}
-
-impl Models {
-    /// The faces and tint of material `m`; `None`: a cube.
-    pub fn model(&self, m: u16) -> Option<(u8, Tint)> {
-        self.of.get(m as usize).copied().filter(|s| s.0 > 0)
-    }
-
-    /// The material of plant `plant` of cover `cover`, of its upper half
-    /// with `upper`, when it has a model.
-    pub fn plant(&self, cover: u16, plant: usize, upper: bool) -> Option<u16> {
-        let m = u16::try_from(*self.covers.get((cover as usize).checked_sub(1)?)? as usize + plant * 2 + upper as usize).ok()?;
-        self.model(m).map(|_| m)
-    }
-}
-
-/// The states of the covers' plants, two each (see [`Models`]): materials
-/// after the objects'.
-fn plant_states(reg: &Registry) -> impl Iterator<Item = String> {
-    reg.covers.iter().flat_map(|c| &c.plants).flat_map(|(s, _)| {
-        if !massif_core::registry::is_tall_plant(s) {
-            return [s.clone(), String::new()];
-        }
-        let (name, props) = s.split_once('[').unwrap_or((s, ""));
-        let kept: String = props.trim_end_matches(']').split(',').filter(|kv| !kv.is_empty() && !kv.trim().starts_with("half=")).map(|kv| format!(",{kv}")).collect();
-        ["lower", "upper"].map(|half| format!("{name}[half={half}{kept}]"))
-    })
 }
 
 impl Atlas {
@@ -107,8 +52,6 @@ impl Atlas {
             colors: Vec::new(),
             water: 0,
             lava: 0,
-            models: Models::default(),
-            quads: Vec::new(),
         }
     }
 }
@@ -190,31 +133,6 @@ pub fn atlas(reg: &Registry, cat: &Catalogue, most: usize) -> Atlas {
         materials.push(faces);
     }
     out.materials = materials;
-    // The models, plants' included: their textures with their holes.
-    let plants: Vec<String> = plant_states(reg).collect();
-    let all: Vec<&str> = reg.blocks.iter().map(|b| b.state.as_str()).chain(reg.objects.iter().flat_map(|o| o.palette.iter().map(String::as_str))).chain(plants.iter().map(String::as_str)).collect();
-    let mut cut: HashMap<String, Option<u16>> = HashMap::new();
-    for (state, model) in all.iter().zip(cat.models_of(&all)) {
-        let mut quads = Vec::new();
-        for q in model.iter().flat_map(|m| &m.quads).take(u8::MAX as usize) {
-            let layer = *cut.entry(q.texture.clone()).or_insert_with(|| {
-                let tex = cat.model_texture(&q.texture).filter(|_| out.layers.len() < most.min(u16::MAX as usize))?;
-                out.layers.push(make_layer(&tex, [255; 3], Kind::Cutout));
-                Some((out.layers.len() - 1) as u16)
-            });
-            if let Some(layer) = layer {
-                quads.push(AtlasQuad { at: q.at, uv: q.uv, normal: q.normal, layer, tinted: q.tinted, shade: q.shade });
-            }
-        }
-        out.models.of.push((quads.len() as u8, massif_assets::tint_of(state.split('[').next().unwrap_or(state))));
-        out.quads.push(quads);
-    }
-    let mut next = (all.len() - plants.len()) as u32;
-    for c in &reg.covers {
-        out.models.covers.push(next);
-        next += 2 * c.plants.len() as u32;
-    }
-    out.models.key = materials_key(reg);
     out.water = layer(&mut out, &mut index, "block/water_still", Tint::Water, Kind::Fluid);
     out.lava = layer(&mut out, &mut index, "block/lava_still", Tint::None, Kind::Fluid);
     out
@@ -231,9 +149,6 @@ enum Kind {
     Leaves,
     /// Water and lava keep their transparency.
     Fluid,
-    /// A model's: its clear pixels are holes, of the others' mean colour so
-    /// that the levels of detail do not darken.
-    Cutout,
 }
 
 /// A texture as a layer: 16 × 16 (others are resampled), tinted, its clear
@@ -254,7 +169,6 @@ fn make_layer(tex: &Texture, tint: [u8; 3], kind: Kind) -> Layer {
     let mean: [u32; 3] = std::array::from_fn(|k| sum[k] / n.max(1) * tint[k] as u32 / 255);
     let under = match kind {
         Kind::Leaves => mean.map(|v| v * 2 / 5),
-        Kind::Cutout => mean,
         _ => mean.map(|v| v * 3 / 5),
     };
     for y in 0..SIDE {
@@ -272,7 +186,7 @@ fn make_layer(tex: &Texture, tint: [u8; 3], kind: Kind) -> Layer {
                     _ => ((c * a + under[k] * (255 - a)) / 255) as u8 as u32,
                 } as u8;
             }
-            out[o + 3] = if matches!(kind, Kind::Fluid | Kind::Cutout) { p[3] } else { 255 };
+            out[o + 3] = if kind == Kind::Fluid { p[3] } else { 255 };
         }
     }
     out
@@ -375,10 +289,6 @@ pub fn materials_key(reg: &Registry) -> u64 {
     for o in &reg.objects {
         o.palette.hash(&mut h);
     }
-    for c in &reg.covers {
-        c.plants.len().hash(&mut h);
-        c.plants.iter().for_each(|p| p.0.hash(&mut h));
-    }
     h.finish()
 }
 
@@ -410,8 +320,6 @@ pub const LOOK_WGSL: &str = r#"
 @group(2) @binding(3) var cloud_map: texture_2d<f32>;
 // The own colour of every material (see `Atlas::colors`), laid out as `mats`.
 @group(2) @binding(4) var mat_colors: texture_2d<f32>;
-// The models (see `Renderer3d::make_atlas`).
-@group(2) @binding(5) var quads: texture_2d<f32>;
 
 // The rock under the soil: stone, deepslate under y 0.
 const ROCK: u32 = 65535u;
