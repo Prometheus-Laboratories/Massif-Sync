@@ -233,6 +233,13 @@ const LAKE_DEPTH: f32 = 12.0;
 /// meets other data, its bathymetry or the edges of the area, as often as
 /// its shore).
 pub fn find_lakes(grid: &[f32], nx: usize, nz: usize, metres_per_sample: f64, water: Option<f32>) -> Lakes {
+    find_lakes_in(grid, nx, nz, metres_per_sample, water, false)
+}
+
+/// [`find_lakes`], in heights `rounded` or not: a gentle slope rounded is
+/// a stair of flats that meet along seams too, each a band where a water's
+/// are broad (see [`BROAD`]).
+pub fn find_lakes_in(grid: &[f32], nx: usize, nz: usize, metres_per_sample: f64, water: Option<f32>, rounded: bool) -> Lakes {
     let mut lakes = Lakes::default();
     if nx < 3 || nz < 3 {
         return lakes;
@@ -323,8 +330,13 @@ pub fn find_lakes(grid: &[f32], nx: usize, nz: usize, metres_per_sample: f64, wa
         }
         a
     }
+    let mut wide_as = vec![0usize; levels.len()];
+    if rounded {
+        flat_of.iter().for_each(|&f| wide_as[f as usize] += 1);
+    }
+    let broad = |f: u32, n: usize| !rounded || wide_as[f as usize] as f64 * metres_per_sample >= BROAD * n as f64;
     for (&(a, b), &n) in &contacts {
-        if n >= seam {
+        if n >= seam && broad(a, n) && broad(b, n) {
             let (ra, rb) = (find(&mut root, a), find(&mut root, b));
             root[ra.max(rb) as usize] = ra.min(rb);
         }
@@ -529,6 +541,9 @@ const LAKE_TOUCH: usize = 4;
 /// Flats that meet along a seam are one lake when their levels are no
 /// further apart than this, in metres.
 const LAKE_SEAM_STEP: f32 = 15.0;
+/// How far a flat of rounded heights goes from its seam with another at
+/// least, on average, for the two to be one water, in metres.
+const BROAD: f64 = 150.0;
 /// How long a seam between two flats is at least, in metres (and 8 samples).
 const LAKE_SEAM: f64 = 300.0;
 /// Samples beside a lake within this many metres of its levels are the
@@ -760,6 +775,83 @@ pub fn settle(grid: &mut [f32], nx: usize, nz: usize, step: f32) {
         });
         *m = (base + middle.unwrap_or(0) as f32) * step;
     });
+}
+
+/// Dry land in the water of rounded heights that is no more than its noise:
+/// at most this large, in square metres, and this high over the water, in
+/// metres (or two steps of the rounding).
+const ISLET: f64 = 10_000.0;
+const ISLET_HIGH: f32 = 1.0;
+
+/// Clear the water of heights rounded to `step` metres. The `lakes` no
+/// higher than the tides that open on the sea are the sea, whose surface
+/// the data gives a step or two high; and the islets of the data's noise go
+/// under the water around them.
+pub fn clear_water(grid: &mut [f32], nx: usize, nz: usize, metres_per_sample: f64, step: f32, lakes: &mut Lakes) {
+    if lakes.of.is_empty() {
+        lakes.of = vec![0; grid.len()];
+    }
+    let beside = |k: usize| {
+        let (i, j) = (k % nx, k / nx);
+        [(i > 0, k.wrapping_sub(1)), (i + 1 < nx, k + 1), (j > 0, k.wrapping_sub(nx)), (j + 1 < nz, k + nx)].into_iter().filter(|o| o.0).map(|o| o.1)
+    };
+    let low: Vec<bool> = std::iter::once(false).chain(lakes.levels.iter().map(|&l| l <= WATER_NEAR)).collect();
+    let mut opens = vec![0usize; low.len()];
+    loop {
+        opens.fill(0);
+        for (k, &l) in lakes.of.iter().enumerate() {
+            if low[l as usize] {
+                opens[l as usize] += beside(k).any(|o| grid[o] <= 0.0 || beside(o).any(|o| grid[o] <= 0.0)) as usize;
+            }
+        }
+        if opens.iter().all(|&n| n < LAKE_TOUCH) {
+            break;
+        }
+        for (l, m) in lakes.of.iter_mut().zip(grid.iter_mut()) {
+            if opens[*l as usize] >= LAKE_TOUCH {
+                (*l, *m) = (0, 0.0);
+            }
+        }
+    }
+    let most = (ISLET / (metres_per_sample * metres_per_sample)) as usize;
+    let mut seen = vec![false; grid.len()];
+    let (mut land, mut stack) = (Vec::new(), Vec::new());
+    for start in 0..grid.len() {
+        let dry = |k: usize| grid[k] > 0.0 && lakes.of[k] == 0;
+        if seen[start] || !dry(start) {
+            continue;
+        }
+        seen[start] = true;
+        land.clear();
+        stack.push(start);
+        let (mut high, mut sea, mut lake) = (0f32, false, 0u16);
+        while let Some(k) = stack.pop() {
+            land.push(k);
+            high = high.max(grid[k]);
+            for o in beside(k) {
+                if dry(o) {
+                    if !seen[o] {
+                        seen[o] = true;
+                        stack.push(o);
+                    }
+                } else if lakes.of[o] == 0 {
+                    sea = true;
+                } else if lake == 0 || lakes.levels[lakes.of[o] as usize - 1] < lakes.levels[lake as usize - 1] {
+                    lake = lakes.of[o];
+                }
+            }
+        }
+        let level = if sea || lake == 0 { 0.0 } else { lakes.levels[lake as usize - 1] };
+        if land.len() <= most && (sea || lake != 0) && high <= level + (2.0 * step).max(ISLET_HIGH) {
+            for &k in &land {
+                if sea {
+                    grid[k] = 0.0;
+                } else {
+                    lakes.of[k] = lake;
+                }
+            }
+        }
+    }
 }
 
 /// Give gentle ground back the slopes its heights lost, rounded to `step`

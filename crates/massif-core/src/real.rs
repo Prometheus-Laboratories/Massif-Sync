@@ -832,8 +832,9 @@ impl Samples {
         }
         // Lakes found in the heights as they came, before the coasts are
         // shaped.
-        self.lakes = crate::coast::find_lakes(&self.metres, self.nx, self.nz, mps, water);
+        self.lakes = crate::coast::find_lakes_in(&self.metres, self.nx, self.nz, mps, water, self.rounding > 0.0);
         if self.rounding > 0.0 && missing < self.metres.len() {
+            crate::coast::clear_water(&mut self.metres, self.nx, self.nz, mps, self.rounding, &mut self.lakes);
             crate::coast::unround(&mut self.metres, self.nx, self.nz, self.rounding, &self.lakes);
         }
         let coast = crate::coast::shape(&mut self.metres, self.nx, self.nz, mps, square);
@@ -2486,5 +2487,43 @@ mod tests {
         // The land by it is no longer in steps of half a metre.
         let row = |i: usize| samples.metres[256 * samples.nx + i];
         assert!((420..500).any(|i| (row(i) * 2.0).fract() != 0.0), "slopes given back");
+    }
+
+    /// By hand: the water of real places from the tiles kept on disk, drawn.
+    /// MASSIF_REAL_WATER: the tiles' folder (`…/terrarium/mapterhorn`);
+    /// MASSIF_REAL_AREA: "name:lat,lon,blocks a metre,width; …";
+    /// MASSIF_SNAPSHOT_DIR.
+    #[test]
+    fn a_real_water_drawn() {
+        let (Ok(from), Ok(spec), Ok(out)) = (std::env::var("MASSIF_REAL_WATER"), std::env::var("MASSIF_REAL_AREA"), std::env::var("MASSIF_SNAPSHOT_DIR")) else { return };
+        for place in spec.split(';') {
+            let (name, nums) = place.trim().split_once(':').unwrap();
+            let v: Vec<f64> = nums.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            let area = Area { lat: v[0], lon: v[1], blocks_per_metre: v[2], width: v[3] as i32, depth: v[3] as i32 };
+            let z = area.zoom(MAX_TILES).min(v.get(4).map_or(18, |&z| z as u8));
+            let tiles: HashMap<TileKey, Arc<DemTile>> = area
+                .tiles(z)
+                .into_iter()
+                .filter_map(|key| {
+                    let p = parent_of(key, z - 1);
+                    let bytes = std::fs::read(format!("{from}/{}/{}/{}.webp", p.z, p.x, p.y)).ok()?;
+                    let sq = decode_square(&bytes).ok()?;
+                    Some((key, Arc::new(cut(&sq.metres, sq.side, p, key))))
+                })
+                .collect();
+            let source = Tiles::new(z, tiles);
+            let mut s = Samples::read(&area, &source, spacing(&area, metres_per_px(area.lat, z)));
+            let began = std::time::Instant::now();
+            let square = source.square_px() as f64 * metres_per_px(area.lat, z);
+            let prepared = s.prepare_at(area.blocks_per_metre, Some(square), None);
+            eprintln!("{name}: z{z}, {} tiles, rounded to {} m, {prepared:?}, levels {:?}, {:.1} s", source.tiles.len(), s.rounding, s.lakes.levels, began.elapsed().as_secs_f32());
+            let step = (s.nx / 2048).max(1);
+            let rgb = image::RgbImage::from_fn((s.nx / step) as u32, (s.nz / step) as u32, |i, j| {
+                let k = j as usize * step * s.nx + i as usize * step;
+                let m = s.metres[k];
+                image::Rgb(if s.lakes.level(k).is_some() { [90, 150, 230] } else if m <= 0.0 { [40, 80, 170] } else if m < 2.0 { [230, 210, 150] } else { [70 + (m * 4.0) as u8 % 60, 150, 70] })
+            });
+            rgb.save(format!("{out}/{name}-water.png")).unwrap();
+        }
     }
 }
