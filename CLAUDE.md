@@ -39,6 +39,11 @@ Several sessions work on this repository at the same time, each with its own sub
 - Put `export PATH="$HOME/.cargo/bin:$PATH"` first in every command (Homebrew's cargo crashes). `rust-toolchain.toml` pins the toolchain.
 - Run every build and test through `tools/task.sh cargo <args>` (for example `tools/task.sh cargo test -p massif-core`), never `cargo` directly. The machine runs at most two builds at once across all sessions, installs included, each with four jobs; a build waits for a free slot by itself, so never write a wait loop around it.
 - Build the app always with the same command, `tools/task.sh cargo build --workspace --bin massif`: each other choice of crates (`-p massif-app`) builds the dependencies again with options of its own the first time, about 11 minutes on Windows, where an edit to the app then takes 23 s.
+- The user must not wait on builds. While they wait for a change:
+  - For a small visual change, build the app first and give them its path, saying that the tests are still to come; then build and run the tests, and report any failure. What touches saved maps, import, export or the mod is tested first.
+  - The tests are a second program, compiled apart: never build both at once, nor the code without the fix, before the app is in their hands.
+  - Work in a worktree already built (`git switch -c <name>` in one whose work is finished): a new one compiles everything, about an hour on the user's Windows PC when it is busy.
+  - Put requests that come together in one build. Before a long build, look at what the other sessions are building, and stop your own builds that no longer serve.
 - Never run `cargo fmt`. The code is formatted by hand with long lines. Write new code in the style around it.
 - Tests:
   - `cargo test --workspace`;

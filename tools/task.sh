@@ -59,6 +59,12 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
 
+# Whether process $1 is a run of this script. Git Bash's ps on Windows has no
+# -o: without /proc every slot and turn looked abandoned, and nothing waited.
+running() {
+    if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline"; else ps -p "$1" -o command=; fi 2>/dev/null | grep -q "task.sh"
+}
+
 clean() { [ -z "$(git -C "$1" status --porcelain --untracked-files=no)" ]; }
 
 # Build caches on an external disk when it is plugged in: each worktree's
@@ -92,7 +98,7 @@ take_turn() {
     said=""
     while ! mkdir "$1" 2>/dev/null; do
         owner=$(cat "$1/pid" 2>/dev/null || true)
-        if [ -n "$owner" ] && ! ps -p "$owner" -o command= 2>/dev/null | grep -q "task.sh"; then
+        if [ -n "$owner" ] && ! running "$owner"; then
             rm -rf "$1"
             continue
         fi
@@ -128,7 +134,7 @@ take_slot() {
                 return 0
             fi
             owner=$(cat "$slot/pid" 2>/dev/null || true)
-            if { [ -n "$owner" ] && ! ps -p "$owner" -o command= 2>/dev/null | grep -q "task.sh"; } || { [ -z "$owner" ] && [ -n "$(find "$slot" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }; then
+            if { [ -n "$owner" ] && ! running "$owner"; } || { [ -z "$owner" ] && [ -n "$(find "$slot" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }; then
                 rm -rf "$slot"
                 continue
             fi
