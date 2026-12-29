@@ -227,7 +227,7 @@ fn wood() -> (World, [f64; 2]) {
 /// player standing before the house in the view `kind`, all of it built.
 fn before_the_house(kind: EditorKind, traced: bool) -> (H, Rect) {
     let (world, at) = wood();
-    let mut h: H = Harness::builder().with_size(vec2(1600.0, 900.0)).with_pixels_per_point(1.0).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+    let mut h: H = Harness::builder().with_size(vec2(1600.0, 900.0)).with_pixels_per_point(1.0).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
         theme::install(&cc.egui_ctx);
         let mut app = MassifApp::for_tests(world);
         app.settings.theme = ThemeChoice::Dark;

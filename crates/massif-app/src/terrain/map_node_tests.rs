@@ -97,7 +97,7 @@ fn a_large_map_in_the_viewer() {
     panel.look.resolution = res;
     panel.look.three_d = false;
     panel.split = 0.78;
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1600.0, 900.0)).with_pixels_per_point(1.0).with_accessibility_check(false).wgpu().build_eframe(move |_| PanelApp { panel, theme: egui::Theme::Dark });
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1600.0, 900.0)).with_pixels_per_point(1.0).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |_| PanelApp { panel, theme: egui::Theme::Dark });
     let shot = |h: &mut egui_kittest::Harness<PanelApp>, name: &str| {
         if let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR") {
             h.render().unwrap().save(std::path::Path::new(&dir).join(format!("map-node-{tag}-{res}-{name}.png"))).unwrap();
