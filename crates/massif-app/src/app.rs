@@ -4076,6 +4076,7 @@ impl MassifApp {
             _ => self.doc.world.meta.palette.clone(),
         };
         let mut form = RealForm::new(target, sea, self.real, crate::tiles::TileStore::global(), palette, self.all_palettes());
+        form.rules = self.tools.auto.clone();
         // Larger than 32,768 blocks a side with Settings ▸ Experimental ▸
         // Larger maps, as a new map.
         if self.settings.large_maps {

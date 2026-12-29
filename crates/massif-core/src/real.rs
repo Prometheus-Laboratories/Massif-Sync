@@ -332,6 +332,11 @@ pub trait Elevation: Sync {
     /// The height at `east`, `south` metres from the area's centre; `None`
     /// where there is no data.
     fn metres(&self, area: &Area, east: f64, south: f64) -> Option<f32>;
+    /// The step its heights over the sea are rounded to, in metres; 0 when
+    /// they are not, or finer than matters.
+    fn rounding(&self) -> f32 {
+        0.0
+    }
 }
 
 /// Terrarium tiles of one zoom.
@@ -535,6 +540,13 @@ impl Elevation for Tiles {
         let (lat, lon) = area.lat_lon(east, south);
         self.at(lat, lon)
     }
+
+    /// Mapterhorn rounds its heights by the zoom, to half a metre at zoom
+    /// 13: the coarsest step nearly all the pixels over the sea are on.
+    fn rounding(&self) -> f32 {
+        let some: Vec<f32> = self.tiles.values().flat_map(|t| t.metres.iter().step_by(97).copied()).filter(|&m| m > 0.0).collect();
+        [4.0f32, 2.0, 1.0, 0.5, 0.25, 0.125].into_iter().find(|q| !some.is_empty() && some.iter().filter(|&&m| (m / q).fract() == 0.0).count() * 50 >= some.len() * 49).unwrap_or(0.0)
+    }
 }
 
 /// The height at `(x, y)` of a grid of pixels `px` gives (centred on whole
@@ -732,6 +744,10 @@ pub struct Samples {
     /// The gullies cut below what the data tells (see
     /// [`Samples::erode`]).
     pub gullies: Option<crate::gullies::Gullies>,
+    /// The step the heights were rounded to (see [`Elevation::rounding`]).
+    pub rounding: f32,
+    /// How high the grain of the ground is (see [`GRAIN_BLOCKS`]).
+    pub grain: f32,
 }
 
 impl Samples {
@@ -749,7 +765,28 @@ impl Samples {
                 source.metres(area, bx / area.blocks_per_metre, bz / area.blocks_per_metre).unwrap_or(f32::NAN)
             })
             .collect();
-        Samples { spacing, nx, nz, metres, lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None }
+        Samples { spacing, nx, nz, metres, lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: source.rounding(), grain: GRAIN_BLOCKS }
+    }
+
+    /// The same ground (its gullies left out) as a map of a block a sample,
+    /// grown to whole tiles by its last samples: a small map to paint as the
+    /// large one is.
+    pub fn small(&self) -> Samples {
+        let up = |n: usize| n.div_ceil(TILE_SIZE as usize) * TILE_SIZE as usize;
+        let (nx, nz) = (up(self.nx), up(self.nz));
+        let from: Vec<usize> = (0..nx * nz).map(|k| (k / nx).min(self.nz - 1) * self.nx + (k % nx).min(self.nx - 1)).collect();
+        let of = if self.lakes.of.is_empty() { Vec::new() } else { from.iter().map(|&k| self.lakes.of[k]).collect() };
+        Samples {
+            spacing: 1.0,
+            nx,
+            nz,
+            metres: from.iter().map(|&k| self.metres[k]).collect(),
+            lakes: crate::coast::Lakes { of, levels: self.lakes.levels.clone() },
+            smooth: self.smooth,
+            gullies: None,
+            rounding: 0.0,
+            grain: self.grain / self.spacing as f32,
+        }
     }
 
     /// The lowest and highest real heights read, `None` when none was.
@@ -789,9 +826,16 @@ impl Samples {
         self.fill_gaps();
         let mps = self.spacing / blocks_per_metre.max(1e-9);
         let square = square_metres.map(|m| (m / mps) as f32);
+        // Rounded heights settled first: the water's to find it whole.
+        if self.rounding > 0.0 && missing < self.metres.len() {
+            crate::coast::settle(&mut self.metres, self.nx, self.nz, self.rounding);
+        }
         // Lakes found in the heights as they came, before the coasts are
         // shaped.
         self.lakes = crate::coast::find_lakes(&self.metres, self.nx, self.nz, mps, water);
+        if self.rounding > 0.0 && missing < self.metres.len() {
+            crate::coast::unround(&mut self.metres, self.nx, self.nz, self.rounding, &self.lakes);
+        }
         let coast = crate::coast::shape(&mut self.metres, self.nx, self.nz, mps, square);
         crate::coast::round(&mut self.metres, self.nx, self.nz, mps, self.smooth);
         crate::coast::dig_lakes(&mut self.metres, self.nx, self.nz, mps, &self.lakes);
@@ -1121,12 +1165,14 @@ pub const PAINT_DITHER: (f32, f32) = (7.0, 4.0);
 pub struct Grain {
     noise: crate::noise::Noise,
     wave: f64,
+    /// How high, in blocks either way.
+    high: f32,
 }
 
 impl Grain {
     /// The grain of samples `spacing` blocks apart.
     pub fn new(spacing: f64) -> Grain {
-        Grain { noise: crate::noise::Noise::new(0x9ea1_2e11), wave: (3.0 * spacing).max(8.0) }
+        Grain { noise: crate::noise::Noise::new(0x9ea1_2e11), wave: (3.0 * spacing).max(8.0), high: GRAIN_BLOCKS }
     }
 
     /// The grain of column `(x, z)`, `h` blocks high over water at
@@ -1139,7 +1185,7 @@ impl Grain {
         }
         let (u, v) = ((x as f64 + 0.5) / self.wave, (z as f64 + 0.5) / self.wave);
         let n = self.noise.simplex(u, v) * 0.8 + self.noise.simplex(u * 2.0 + 17.1, v * 2.0 - 5.3) * 0.2;
-        n.clamp(-1.0, 1.0) as f32 * GRAIN_BLOCKS * near
+        n.clamp(-1.0, 1.0) as f32 * self.high * near
     }
 }
 
@@ -1169,7 +1215,7 @@ impl<'a> Ground<'a> {
         let blocks = (BEACH_METRES * area.blocks_per_metre).clamp(2.0, 2.0 * BEACH_REACH as f64);
         let reach = (blocks / samples.spacing).ceil().max(1.0) as usize;
         let shore = within_reach(&wet, samples.nx, reach);
-        Self { samples, fit, theme, sea, snow: snow_line(area.lat), origin, limits, shore, grain: Grain::new(samples.spacing) }
+        Self { samples, fit, theme, sea, snow: snow_line(area.lat), origin, limits, shore, grain: Grain { high: samples.grain, ..Grain::new(samples.spacing) } }
     }
 
     /// The real height of column `(bx, bz)` (`f32::MIN` where there is no
@@ -1231,25 +1277,18 @@ impl<'a> Ground<'a> {
 }
 
 /// The ground the samples make seen from afar, read every `step` blocks,
-/// `nx` × `nz`: its heights in blocks, the level of its lakes (`f32::MIN`
-/// where there is none), and the colours of its terrains (sRGB), by the
-/// rules a new world is first painted with.
-pub fn glance(samples: &Samples, fit: &Fit, area: &Area, registry: &crate::registry::Registry, step: f64, nx: usize, nz: usize) -> (Vec<f32>, Vec<f32>, Vec<[u8; 3]>) {
+/// `nx` × `nz`: its heights in blocks, and the level of its lakes
+/// (`f32::MIN` where there is none), by the rules a map of it is made by.
+pub fn glance(samples: &Samples, fit: &Fit, area: &Area, registry: &crate::registry::Registry, step: f64, nx: usize, nz: usize) -> (Vec<f32>, Vec<f32>) {
     let ground = Ground::new(samples, fit, area, crate::generate::Theme::new(registry), fit.sea, (0, 0), (fit.low, fit.high));
     let block = |i: usize| ((i as f64 + 0.5) * step) as i32;
-    let columns: Vec<(f32, f32)> = (0..nx * nz).into_par_iter().map(|k| ground.column(block(k % nx), block(k / nx))).collect();
-    let rest: Vec<(f32, [u8; 3])> = (0..nx * nz)
+    (0..nx * nz)
         .into_par_iter()
         .map(|k| {
-            let (i, j) = (k % nx, k / nx);
-            let h = |i: usize, j: usize| columns[j.min(nz - 1) * nx + i.min(nx - 1)].1;
-            let slope = (h(i + 1, j) - h(i.saturating_sub(1), j)).abs().max((h(i, j + 1) - h(i, j.saturating_sub(1))).abs()) / (2.0 * step as f32);
-            let (x, z) = (block(i), block(j));
-            let terrain = ground.terrain(x, z, columns[k].0, columns[k].1, slope);
-            (ground.lake(x, z).map_or(f32::MIN, |l| l as f32), registry.terrain(terrain).color)
+            let (x, z) = (block(k % nx), block(k / nx));
+            (ground.column(x, z).1, ground.lake(x, z).map_or(f32::MIN, |l| l as f32))
         })
-        .collect();
-    (columns.iter().map(|c| c.1).collect(), rest.iter().map(|r| r.0).collect(), rest.iter().map(|r| r.1).collect())
+        .unzip()
 }
 
 /// The surface of a lake `metres` high, in blocks: the water's level, no
@@ -1694,12 +1733,12 @@ mod tests {
         let (x, y) = ((501 * 256 + 20) as f64 + 0.5, (300 * 256 + 20) as f64 + 0.5);
         let (lat, lon) = from_px(x, y, z);
         assert_eq!(tiles.at(lat, lon), None);
-        let mut s = Samples { spacing: 1.0, nx: 4, nz: 3, metres: vec![1.0, 2.0, 3.0, 4.0, 1.0, f32::NAN, f32::NAN, 4.0, 1.0, 2.0, 3.0, 4.0], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None };
+        let mut s = Samples { spacing: 1.0, nx: 4, nz: 3, metres: vec![1.0, 2.0, 3.0, 4.0, 1.0, f32::NAN, f32::NAN, 4.0, 1.0, 2.0, 3.0, 4.0], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: 0.0, grain: GRAIN_BLOCKS };
         s.fill_gaps();
         assert_eq!(s.missing(), 0);
         assert!(s.metres[5] > 1.0 && s.metres[5] < 3.5 && s.metres[6] > 2.0 && s.metres[6] < 4.0, "{:?}", s.metres);
         // A grid without any data is left as it is.
-        let mut none = Samples { spacing: 1.0, nx: 2, nz: 2, metres: vec![f32::NAN; 4], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None };
+        let mut none = Samples { spacing: 1.0, nx: 2, nz: 2, metres: vec![f32::NAN; 4], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: 0.0, grain: GRAIN_BLOCKS };
         none.fill_gaps();
         assert_eq!(none.missing(), 4);
     }
@@ -2419,5 +2458,33 @@ mod tests {
             assert!(g.abs() <= GRAIN_BLOCKS, "{g}");
             assert_eq!(g, Grain::new(3.0).at(x, z, 90.0, 62.0), "the same every time");
         }
+    }
+
+    /// A fjord whose surface its source gives at 1 m, rounded to half metres
+    /// and speckled by its noise with samples a step higher.
+    #[test]
+    fn a_rounded_water_has_no_islets_of_noise() {
+        struct Fjord;
+        impl Elevation for Fjord {
+            fn metres(&self, _: &Area, east: f64, south: f64) -> Option<f32> {
+                let shore = east.abs() - 500.0;
+                let noise = crate::noise::dither((east / 4.0) as i32, (south / 4.0) as i32, 9) > 0.55;
+                let m = if shore > 0.0 { 3.0 + shore as f32 * 0.1 } else if noise { 1.5 } else { 1.0 };
+                Some((m * 2.0).round() / 2.0)
+            }
+            fn rounding(&self) -> f32 {
+                0.5
+            }
+        }
+        let area = Area { lat: 78.0, lon: 15.0, blocks_per_metre: 0.5, width: 1024, depth: 1024 };
+        let mut samples = Samples::read(&area, &Fjord, 2.0);
+        assert!(samples.metres.iter().filter(|&&m| m == 1.5).count() > 5000, "speckled");
+        samples.prepare(area.blocks_per_metre, None);
+        assert_eq!(samples.lakes.levels.len(), 1, "one water: {:?}", samples.lakes.levels);
+        let dry = (0..200 * 200).filter(|k| samples.lake_at(312.0 + (k % 200) as f64 * 2.0, 312.0 + (k / 200) as f64 * 2.0).is_none()).count();
+        assert_eq!(dry, 0, "islets in the fjord");
+        // The land by it is no longer in steps of half a metre.
+        let row = |i: usize| samples.metres[256 * samples.nx + i];
+        assert!((420..500).any(|i| (row(i) * 2.0).fract() != 0.0), "slopes given back");
     }
 }

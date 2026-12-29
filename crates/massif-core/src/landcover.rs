@@ -420,7 +420,11 @@ pub struct Painted {
 pub fn paint(edit: &mut Edit, reg: &Registry, raster: &Raster, area: &Area, origin: (i32, i32), fit: &Fit, rect: BlockRect, steps: &crate::auto::Steps) -> Painted {
     let mut out = Painted::default();
     let mut fin = reg.clone();
+    let had = fin.annotations.custom.len();
     let veg = crate::populate::install_vegetation(&mut fin);
+    // Hidden at first: over a whole map, their colours would stand in for
+    // the ground's own.
+    fin.annotations.custom[had..].iter_mut().for_each(|c| c.hidden = true);
     // The biomes the classes may be, by their numbers in the registry.
     let biome_ids: Vec<(&str, u16)> = BIOMES.iter().filter_map(|&id| reg.biome_by_id(id).map(|b| (id, b.0))).collect();
     let keep: Vec<bool> = reg.biomes.iter().map(|b| ["ocean", "river", "beach", "shore"].iter().any(|k| b.id.contains(k))).collect();

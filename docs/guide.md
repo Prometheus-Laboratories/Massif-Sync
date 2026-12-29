@@ -3532,8 +3532,9 @@ painted after the biomes, so a desert is sand. The edges between classes
 are made ragged by a pixel or so, as land cover is. A palette of
 annotation layers, **Vegetation** (Dense vegetation, Open vegetation,
 Grassland, Sparse vegetation, No vegetation), says how much grows on each
-column; **Populate** follows it. It is never exported: paint or erase it
-to change where trees grow. Land cover: ESA WorldCover 10 m 2021 v200,
+column; **Populate** follows it. Its layers are hidden at first, for the
+ground to show its own blocks: their eyes in the Layers panel show them.
+They are never exported: paint or erase them to change where trees grow. Land cover: ESA WorldCover 10 m 2021 v200,
 © ESA WorldCover project / Contains modified Copernicus Sentinel data
 (2021) processed by ESA WorldCover consortium, CC BY 4.0.
 

@@ -1196,41 +1196,7 @@ impl Job {
             let rules = massif_core::real::rules_at(&rules, area.lat);
             let painted_land = snapshot.is_none() || job.repaint;
             let paint = |world: &mut World, history: &mut massif_core::history::History, origin: (i32, i32), rect: massif_core::BlockRect| {
-                let base = massif_core::auto::base_terrain(&world.dims[dim], &world.registry);
-                let reader = massif_core::auto::Reader::new(&rules, &world.registry, sea).with_base(base).with_dither(massif_core::real::PAINT_DITHER.0, massif_core::real::PAINT_DITHER.1);
-                // Real biomes: the automatic ones first (the sea's, the
-                // lakes', the beaches'), the land's from its cover over
-                // them, then the terrains each biome calls for.
-                if let Some(raster) = cover.as_ref().filter(|_| painted_land) {
-                    let mut painted = massif_core::auto::biomes_over_the_map_with(&mut history.edit(world, 0), &reader, &p.pass);
-                    if painted.cancelled {
-                        return painted;
-                    }
-                    let reg = world.registry.clone();
-                    let land = massif_core::landcover::paint(&mut history.edit(world, 0), &reg, raster, &area, origin, &fit, rect, &p.pass);
-                    crate::startup::note(&format!("land cover painted: {} columns, by class/10 {:?}", land.columns, land.classes));
-                    if land.cancelled {
-                        painted.cancelled = true;
-                        return painted;
-                    }
-                    if let Some(r) = land.registry {
-                        world.registry = r;
-                    }
-                    painted.tiles.extend(land.tiles);
-                    let terrains = massif_core::auto::paint_over_the_map_with(&mut history.edit(world, 0), &reader, &p.pass);
-                    painted.cancelled = terrains.cancelled;
-                    painted.tiles.extend(terrains.tiles);
-                    return painted;
-                }
-                let mut painted = massif_core::auto::paint_over_the_map_with(&mut history.edit(world, 0), &reader, &p.pass);
-                // A land painted from the place gets its biomes too: the sea's
-                // ocean, its lakes river, its beaches beach.
-                if painted_land && !painted.cancelled {
-                    let biomes = massif_core::auto::biomes_over_the_map_with(&mut history.edit(world, 0), &reader, &p.pass);
-                    painted.cancelled = biomes.cancelled;
-                    painted.tiles.extend(biomes.tiles);
-                }
-                painted
+                paint_real(world, history, dim, &rules, cover.as_ref().filter(|_| painted_land), &area, origin, &fit, rect, painted_land, massif_core::real::PAINT_DITHER.1, &p.pass)
             };
             match snapshot {
                 None => {
@@ -1334,6 +1300,50 @@ impl Job {
             }
         })
     }
+}
+
+/// Paint dimension `dim` of a map of real place `area`, its heights by
+/// `fit`, over `rect`, with `rules` and the land `cover` when there is
+/// one; its biomes too when its land is painted from the place (`land`).
+/// `origin`: the column at the area's north-west corner; `dither`: how far
+/// the heights cut at wander, in blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_real(world: &mut World, history: &mut massif_core::history::History, dim: usize, rules: &massif_core::auto::AutoRules, cover: Option<&massif_core::landcover::Raster>, area: &massif_core::real::Area, origin: (i32, i32), fit: &massif_core::real::Fit, rect: massif_core::BlockRect, land: bool, dither: f32, pass: &massif_core::auto::Steps) -> massif_core::auto::Changes {
+    let base = massif_core::auto::base_terrain(&world.dims[dim], &world.registry);
+    let reader = massif_core::auto::Reader::new(rules, &world.registry, fit.sea as i32).with_base(base).with_dither(massif_core::real::PAINT_DITHER.0, dither);
+    // Real biomes: the automatic ones first (the sea's, the lakes', the
+    // beaches'), the land's from its cover over them, then the terrains
+    // each biome calls for.
+    if let Some(raster) = cover {
+        let mut painted = massif_core::auto::biomes_over_the_map_with(&mut history.edit(world, 0), &reader, pass);
+        if painted.cancelled {
+            return painted;
+        }
+        let reg = world.registry.clone();
+        let land = massif_core::landcover::paint(&mut history.edit(world, 0), &reg, raster, area, origin, fit, rect, pass);
+        crate::startup::note(&format!("land cover painted: {} columns, by class/10 {:?}", land.columns, land.classes));
+        if land.cancelled {
+            painted.cancelled = true;
+            return painted;
+        }
+        if let Some(r) = land.registry {
+            world.registry = r;
+        }
+        painted.tiles.extend(land.tiles);
+        let terrains = massif_core::auto::paint_over_the_map_with(&mut history.edit(world, 0), &reader, pass);
+        painted.cancelled = terrains.cancelled;
+        painted.tiles.extend(terrains.tiles);
+        return painted;
+    }
+    let mut painted = massif_core::auto::paint_over_the_map_with(&mut history.edit(world, 0), &reader, pass);
+    // A land painted from the place gets its biomes too: the sea's ocean,
+    // its lakes river, its beaches beach.
+    if land && !painted.cancelled {
+        let biomes = massif_core::auto::biomes_over_the_map_with(&mut history.edit(world, 0), &reader, pass);
+        painted.cancelled = biomes.cancelled;
+        painted.tiles.extend(biomes.tiles);
+    }
+    painted
 }
 
 /// What the relief of real place `name` lacked and how it was made good,

@@ -75,6 +75,8 @@ fn a_land_cover_paints_biomes_and_vegetation() {
     let painted = paint(&mut history.edit(&mut world, 0), &reg, &raster, &area, (0, 0), &fit, BlockRect::new(0, 0, 256, 128), &Steps::default());
     history.commit();
     world.registry = painted.registry.clone().unwrap();
+    let layers: Vec<bool> = world.registry.annotations.custom.iter().filter(|c| c.palette == crate::populate::VEGETATION_PALETTE).map(|c| c.hidden).collect();
+    assert_eq!(layers, [true; 5], "the ground shows, not its vegetation layers");
     assert!(painted.columns > 32_000, "{}", painted.columns);
     let jungle = reg.biome_by_id("minecraft:jungle").unwrap().0;
     let desert = reg.biome_by_id("minecraft:desert").unwrap().0;

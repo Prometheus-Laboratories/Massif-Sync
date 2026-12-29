@@ -197,12 +197,12 @@ fn memory_note(ui: &mut Ui, w: i32, d: i32, was: u64) {
 /// [`massif_core::real::Samples::prepare_at`]).
 pub const WATER_DATUM: f32 = massif_core::coast::LAKE_LEVEL;
 /// Samples a side of the preview.
-const PREVIEW_N: usize = 512;
+const PREVIEW_N: usize = 1024;
 /// The map of tiles and the preview, in points.
 const PICKER: egui::Vec2 = vec2(450.0, 190.0);
 const PREVIEW: egui::Vec2 = vec2(450.0, 270.0);
 /// Tiles of elevation the preview reads at most.
-const PREVIEW_TILES: usize = 25;
+const PREVIEW_TILES: usize = 49;
 /// Where the preview is first seen from: turned from the south, looking
 /// down (degrees), and how far (see [`shade::Camera::Orbit`]).
 const EYE: (f32, f32, f32) = (25.0, 34.0, 0.95);
@@ -291,9 +291,15 @@ pub struct RealForm {
     /// The graphics card the preview is lit on: without one, it is seen
     /// from above.
     pub gpu: Option<Arc<massif_terrain::gpu::Gpu>>,
+    /// The automatic paint's rules, which the map is painted by.
+    pub rules: massif_core::auto::AutoRules,
+    /// The land cover the preview read last, and of where.
+    cover: Cover,
     sources: bool,
     store: Arc<TileStore>,
 }
+
+type Cover = Arc<std::sync::Mutex<Option<(String, Arc<massif_core::landcover::Raster>)>>>;
 
 impl RealForm {
     pub fn new(target: Target, sea_level: i32, kept: Option<Remembered>, store: Arc<TileStore>, palette: BlockPalette, palettes: Vec<BlockPalette>) -> Self {
@@ -336,6 +342,8 @@ impl RealForm {
             drawing: None,
             eye: EYE,
             gpu: None,
+            rules: Default::default(),
+            cover: Default::default(),
             sources: false,
             store,
         }
@@ -991,9 +999,12 @@ impl RealForm {
     fn make_scene(&mut self, ctx: &egui::Context) -> Option<String> {
         if let Some(rx) = &self.making {
             match rx.try_recv() {
+                // Seen as soon as it is made; painted from the land cover
+                // when that is read.
                 Ok(made) => {
                     self.made = Some(made);
-                    self.making = None;
+                    ctx.request_repaint();
+                    return None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
                 Err(_) => self.making = None,
@@ -1027,24 +1038,45 @@ impl RealForm {
         }
         let file = self.file.clone().filter(|_| !self.online);
         let file_key = file.as_ref().map(|f| (f.path.clone(), f.metres_per_px, f.low, f.high));
-        let key = format!("{a:?}{:?}{}{}{file_key:?}{complete}{}", self.vertical, self.coast, self.erosion, self.palette.name);
+        let key = format!("{a:?}{:?}{}{}{}{file_key:?}{complete}{}", self.vertical, self.coast, self.erosion, self.biomes, self.palette.name);
         if self.made.as_ref().is_some_and(|m| m.key == key) {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.making = Some(rx);
-        let (job, ctx) = (self.job(), ctx.clone());
+        let (job, ctx, rules, cover, store) = (self.job(), ctx.clone(), self.rules.clone(), self.cover.clone(), self.store.clone());
         let _ = std::thread::Builder::new().name("massif real preview".into()).spawn(move || {
-            let scene = match file {
-                Some(f) => Scene::make(&job, &f.grid(), None),
+            let (source, square): (Box<dyn Elevation>, _) = match &file {
+                Some(f) => (Box::new(f.grid()), None),
                 None => {
                     let tiles = Tiles::new(z, tiles);
                     let square = tiles.square_px() as f64 * metres_per_px(job.area.lat, z);
-                    Scene::make(&job, &tiles, Some(square))
+                    (Box::new(tiles), Some(square))
                 }
             };
-            let _ = tx.send(Made { key, scene: scene.map(Arc::new), complete });
-            ctx.request_repaint();
+            let send = |key: String, raster: Option<&massif_core::landcover::Raster>| {
+                let scene = Scene::make(&job, source.as_ref(), square, &rules, raster);
+                let _ = tx.send(Made { key, scene: scene.map(Arc::new), complete });
+                ctx.request_repaint();
+            };
+            let mut raster = None;
+            if job.biomes {
+                let place = format!("{:?}", job.area);
+                raster = cover.lock().expect("not poisoned").as_ref().filter(|(p, _)| *p == place).map(|(_, r)| r.clone());
+                if raster.is_none() {
+                    send(format!("{key}, its land cover to come"), None);
+                    let (step, zero) = (step_of(&job.area), std::sync::atomic::AtomicUsize::new(0));
+                    if let Ok(c) = store.land_cover(&job.area.bounds(), job.area.blocks_per_metre / step, &zero, &zero, &Default::default()) {
+                        let read = Arc::new(c.raster);
+                        // Read whole, it serves the next settings too.
+                        if c.failed == 0 {
+                            *cover.lock().expect("not poisoned") = Some((place, read.clone()));
+                        }
+                        raster = Some(read);
+                    }
+                }
+            }
+            send(key, raster.as_deref());
         });
         None
     }
@@ -1091,9 +1123,9 @@ impl RealForm {
 impl Scene {
     /// The ground `job` makes of `source`, as the job itself makes it, on
     /// fewer samples.
-    fn make(job: &RealJob, source: &dyn Elevation, square: Option<f64>) -> Option<Scene> {
+    fn make(job: &RealJob, source: &dyn Elevation, square: Option<f64>, rules: &massif_core::auto::AutoRules, cover: Option<&massif_core::landcover::Raster>) -> Option<Scene> {
         let a = &job.area;
-        let step = (a.width.max(a.depth) as f64 / PREVIEW_N as f64).max(1.0);
+        let step = step_of(a);
         let mut samples = Samples::read(a, source, step);
         samples.smooth = job.coast;
         let water = (job.vertical.datum > WATER_DATUM).then_some(job.vertical.datum);
@@ -1105,7 +1137,8 @@ impl Scene {
         let mut registry = massif_core::World::new(Default::default()).registry;
         massif_core::materials::apply(&mut registry, &job.palette);
         let (nx, nz) = (samples.nx, samples.nz);
-        let (mut heights, lakes, mut ground) = massif_core::real::glance(&samples, &fit, a, &registry, step, nx, nz);
+        let mut ground = ground_colours(job, &samples, &fit, rules, cover);
+        let (mut heights, lakes) = massif_core::real::glance(&samples, &fit, a, &registry, step, nx, nz);
         // A lake is its surface, blue: the light draws the sea alone.
         for ((h, &level), c) in heights.iter_mut().zip(&lakes).zip(&mut ground) {
             if level > *h {
@@ -1121,6 +1154,48 @@ impl Scene {
         let colors = (0..3).flat_map(|k| ground.iter().map(move |c| 0.55 * shade::linear(c[k]))).collect();
         Some(Scene { heights: Grid3d::new(lod, rect, heights), colors: Grid3d::new(lod, rect, colors), scale, span, fit })
     }
+}
+
+/// Blocks from one sample of the preview of `area` to the next.
+fn step_of(area: &Area) -> f64 {
+    (area.width.max(area.depth) as f64 / PREVIEW_N as f64).max(1.0)
+}
+
+/// The colours (sRGB) of the ground `job` makes of `samples`: a small map
+/// of them, a block a sample, is made and painted as the map itself is.
+fn ground_colours(job: &RealJob, samples: &Samples, fit: &Fit, rules: &massif_core::auto::AutoRules, cover: Option<&massif_core::landcover::Raster>) -> Vec<[u8; 3]> {
+    use massif_core::TILE_SIZE;
+    let k = (1.0 / samples.spacing) as f32;
+    let area = Area { blocks_per_metre: job.area.blocks_per_metre / samples.spacing, width: samples.nx as i32, depth: samples.nz as i32, ..job.area };
+    let (sea, v) = (fit.sea, &job.vertical);
+    let fit = Fit { up: fit.up * k, down: fit.down * k, low: sea + (fit.low - sea) * k, high: sea + (fit.high - sea) * k, ..*fit };
+    let mut small = samples.small();
+    small.erode(area.blocks_per_metre, strength(job.erosion), if v.datum > WATER_DATUM { v.datum } else { 0.0 }, 4.0);
+    let mut world = massif_core::real::new_world("", &small, &fit, &area, v.sea_level, v.low, v.high);
+    massif_core::materials::apply(&mut world.registry, &job.palette);
+    let mut rules = massif_core::real::rules_at(rules, area.lat);
+    let land = &mut rules.land;
+    for blocks in [&mut land.deep_water, &mut land.shore_height, &mut land.hills, &mut land.mountains, &mut land.peaks] {
+        *blocks *= k;
+    }
+    land.river_width = (land.river_width as f32 * k) as i32;
+    let corner = |n: usize| -(n as i32 / TILE_SIZE / 2) * TILE_SIZE;
+    let origin = (corner(small.nx), corner(small.nz));
+    let mut history = massif_core::history::History::new(1);
+    history.begin("preview", 0);
+    crate::jobs::paint_real(&mut world, &mut history, 0, &rules, cover, &area, origin, &fit, BlockRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX), true, massif_core::real::PAINT_DITHER.1 * k, &Default::default());
+    drop(history);
+    let colour_of: Vec<[u8; 3]> = world.registry.terrains.iter().map(|t| t.color).collect();
+    let ground = world.dims[0].ground();
+    let mut out = vec![[0; 3]; samples.nx * samples.nz];
+    for (n, tile) in out.chunks_mut(samples.nx).enumerate().flat_map(|(j, row)| row.chunks_mut(TILE_SIZE as usize).enumerate().map(move |(t, cells)| ((t as i32 * TILE_SIZE, j as i32), cells))) {
+        let (x, z) = (origin.0 + n.0, origin.1 + n.1);
+        let Some(t) = ground.view(massif_core::TilePos::containing(x, z)) else { continue };
+        for (i, c) in tile.iter_mut().enumerate() {
+            *c = colour_of[t.terrain.get(massif_core::coords::local_index(x + i as i32, z)) as usize];
+        }
+    }
+    out
 }
 
 /// A distance, in metres or kilometres.
@@ -1280,9 +1355,11 @@ pub mod tests {
             // shows is drawn too, from its first eye and nearer.
             let erosion = std::env::var("MASSIF_REAL_EROSION").ok().and_then(|v| v.parse().ok()).unwrap_or(EROSION);
             if let Some(gpu) = massif_terrain::gpu::Gpu::headless() {
-                let job = RealJob { name: name.into(), area, vertical, source: Source::Online, target: Target::NewWorld, resize: None, repaint: true, palette: BlockPalette::vanilla(), coast: massif_core::real::SMOOTH_COAST, erosion, biomes: false };
+                let job = RealJob { name: name.into(), area, vertical, source: Source::Online, target: Target::NewWorld, resize: None, repaint: true, palette: BlockPalette::vanilla(), coast: massif_core::real::SMOOTH_COAST, erosion, biomes: true };
+                let zero = std::sync::atomic::AtomicUsize::new(0);
+                let cover = store.land_cover(&area.bounds(), area.blocks_per_metre / step_of(&area), &zero, &zero, &Default::default()).ok();
                 let began = std::time::Instant::now();
-                let scene = Scene::make(&job, &source, Some(square)).unwrap();
+                let scene = Scene::make(&job, &source, Some(square), &Default::default(), cover.as_ref().map(|c| &c.raster)).unwrap();
                 eprintln!("{name}: the preview's ground in {:.2} s", began.elapsed().as_secs_f32());
                 for (file, distance) in [("3d", EYE.2), ("3d-near", 0.3)] {
                     let relief = shade::Relief { heights: &scene.heights, colors: Some(&scene.colors), sea: (scene.fit.sea + 1.0) * scene.scale, water: None };

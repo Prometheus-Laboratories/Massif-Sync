@@ -47,6 +47,7 @@ fn real_biomes_drawn() {
     let places = [
         ("hawaii", "Hilo and Mauna Kea", massif_core::real::Area { lat: 19.80, lon: -155.32, blocks_per_metre: 0.0625, width: 3072, depth: 3072 }),
         ("desert", "Liwa oasis", massif_core::real::Area { lat: 23.13, lon: 53.77, blocks_per_metre: 0.125, width: 2048, depth: 2048 }),
+        ("svalbard", "Longyearbyen", massif_core::real::Area { lat: 78.2231, lon: 15.75, blocks_per_metre: 0.5, width: 2048, depth: 2048 }),
     ];
     let only = std::env::var("MASSIF_REAL_ONLY").ok();
     for (key, name, area) in places.into_iter().filter(|p| only.as_deref().is_none_or(|o| o == p.0)) {

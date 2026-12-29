@@ -725,6 +725,64 @@ pub fn median_run(runs: &mut [u32]) -> f32 {
     (*median as f32).clamp(1.0, 32.0)
 }
 
+/// How far around a rounded height is looked at, in samples.
+const SETTLE: usize = 3;
+
+/// Settle heights rounded to `step` metres. Where the ground hardly slopes
+/// or is water, a rounded height is as often a step up as not, by the
+/// data's noise: a fjord's surface came speckled with islets a step high.
+/// Each sample whose neighbourhood keeps within two steps takes the step
+/// most in the middle there. The sea's (0 m and under) stay.
+pub fn settle(grid: &mut [f32], nx: usize, nz: usize, step: f32) {
+    let from = grid.to_vec();
+    grid.par_iter_mut().enumerate().for_each(|(k, m)| {
+        if *m <= 0.0 {
+            return;
+        }
+        let (i, j) = (k % nx, k / nx);
+        let rows = j.saturating_sub(SETTLE)..(j + SETTLE + 1).min(nz);
+        let around = || rows.clone().flat_map(|z| &from[z * nx + i.saturating_sub(SETTLE)..z * nx + (i + SETTLE + 1).min(nx)]);
+        let (lo, hi) = around().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        if hi == lo || hi - lo > 2.1 * step {
+            return;
+        }
+        let base = (lo / step).round();
+        let mut count = [0usize; 5];
+        let mut all = 0;
+        for &v in around() {
+            count[((v / step).round() - base).clamp(0.0, 4.0) as usize] += 1;
+            all += 1;
+        }
+        let mut under = 0;
+        let middle = count.iter().position(|&n| {
+            under += n;
+            2 * under > all
+        });
+        *m = (base + middle.unwrap_or(0) as f32) * step;
+    });
+}
+
+/// Give gentle ground back the slopes its heights lost, rounded to `step`
+/// metres: they are smoothed, each within the half step it was rounded by.
+/// Steep ground, the `lakes` and their shores, and the land by the sea
+/// stay.
+pub fn unround(grid: &mut [f32], nx: usize, nz: usize, step: f32, lakes: &Lakes) {
+    let from = grid.to_vec();
+    let mut smooth = grid.to_vec();
+    gaussian(&mut smooth, nx, nz, SETTLE as f32);
+    grid.par_iter_mut().enumerate().for_each(|(k, m)| {
+        let (i, j) = (k % nx, k / nx);
+        if *m < BAND_IN || i == 0 || j == 0 || i + 1 == nx || j + 1 == nz {
+            return;
+        }
+        let around = [k - nx - 1, k - nx, k - nx + 1, k - 1, k, k + 1, k + nx - 1, k + nx, k + nx + 1];
+        if around.iter().any(|&o| lakes.level(o).is_some() || (from[o] - *m).abs() > 1.05 * step) {
+            return;
+        }
+        *m = smooth[k].clamp(*m - 0.5 * step, *m + 0.5 * step);
+    });
+}
+
 /// Blur a grid with a Gaussian of `sigma` samples (three box blurs).
 pub fn gaussian(grid: &mut [f32], nx: usize, nz: usize, sigma: f32) {
     if sigma < 0.5 {
