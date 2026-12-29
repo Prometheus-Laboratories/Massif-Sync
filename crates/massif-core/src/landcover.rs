@@ -249,6 +249,27 @@ impl Raster {
         self.classes[y as usize * self.width + x as usize]
     }
 
+    /// The share of water at `lat`, `lon`, 0 to 1, read smooth between the
+    /// four pixels around it, so that a shore has no pixels' corners;
+    /// `None` where most of them tell nothing (no data, or snow, which
+    /// covers frozen water and land alike).
+    pub fn water(&self, lat: f64, lon: f64) -> Option<f32> {
+        let half = self.deg / 2.0;
+        let u = ((lon - self.west) / self.deg - 0.5).rem_euclid(1.0) as f32;
+        let v = ((self.north - lat) / self.deg - 0.5).rem_euclid(1.0) as f32;
+        let (mut known, mut water) = (0.0, 0.0);
+        for (dlat, wv) in [(half, 1.0 - v), (-half, v)] {
+            for (dlon, wu) in [(-half, 1.0 - u), (half, u)] {
+                let c = self.at(lat + dlat, lon + dlon);
+                if c != 0 && c != class::SNOW {
+                    known += wu * wv;
+                    water += if c == class::WATER { wu * wv } else { 0.0 };
+                }
+            }
+        }
+        (known >= 0.5).then(|| water / known)
+    }
+
     /// Running sums of its bare land (one row and one column more than
     /// it), for [`Raster::bare_around`].
     pub fn bare_sums(&self) -> Vec<u32> {

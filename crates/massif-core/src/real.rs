@@ -748,9 +748,66 @@ pub struct Samples {
     pub rounding: f32,
     /// How high the grain of the ground is (see [`GRAIN_BLOCKS`]).
     pub grain: f32,
+    /// What the land cover says of each sample, water or land (see
+    /// [`Samples::know_water`]); empty when it was not asked.
+    pub cover: Vec<Cover>,
 }
 
+/// What the land cover says of a sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cover {
+    /// No data, or snow: it lies on ice and land alike.
+    Unknown,
+    Water,
+    Land,
+}
+
+/// Water of the land cover no higher than this, in metres, is the sea's:
+/// surveys flown at different tides give the head of a fjord in squares a
+/// metre or two apart.
+const TIDES: f32 = 4.0;
+/// A flat of which the land cover says this share is land is no lake.
+const LAKE_DRY: f64 = 0.7;
+
 impl Samples {
+    /// Learn from the land cover of `area` where the water is. To call
+    /// before [`Samples::prepare_at`].
+    pub fn know_water(&mut self, area: &Area, raster: &crate::landcover::Raster) {
+        let (nx, spacing) = (self.nx, self.spacing);
+        let (w, d) = (area.width as f64, area.depth as f64);
+        self.cover = (0..self.metres.len())
+            .into_par_iter()
+            .map(|k| {
+                let (bx, bz) = (((k % nx) as f64 + 0.5) * spacing - w / 2.0, ((k / nx) as f64 + 0.5) * spacing - d / 2.0);
+                let (lat, lon) = area.lat_lon(bx / area.blocks_per_metre, bz / area.blocks_per_metre);
+                match raster.water(lat, lon) {
+                    None => Cover::Unknown,
+                    Some(share) if share >= 0.5 => Cover::Water,
+                    Some(_) => Cover::Land,
+                }
+            })
+            .collect();
+    }
+
+    /// The flats that the land cover says are land are no lakes: squares of
+    /// a survey, a shore's or a river's.
+    fn drop_dry_lakes(&mut self) {
+        if self.cover.is_empty() || self.lakes.levels.is_empty() {
+            return;
+        }
+        let mut of = vec![(0usize, 0usize); self.lakes.levels.len() + 1];
+        for (&l, &c) in self.lakes.of.iter().zip(&self.cover) {
+            of[l as usize].0 += 1;
+            of[l as usize].1 += (c == Cover::Land) as usize;
+        }
+        for l in &mut self.lakes.of {
+            let (all, land) = of[*l as usize];
+            if land as f64 >= LAKE_DRY * all as f64 {
+                *l = 0;
+            }
+        }
+    }
+
     /// Read `area` from `source` every `spacing` blocks.
     pub fn read(area: &Area, source: &dyn Elevation, spacing: f64) -> Samples {
         let spacing = spacing.max(1e-3);
@@ -765,7 +822,7 @@ impl Samples {
                 source.metres(area, bx / area.blocks_per_metre, bz / area.blocks_per_metre).unwrap_or(f32::NAN)
             })
             .collect();
-        Samples { spacing, nx, nz, metres, lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: source.rounding(), grain: GRAIN_BLOCKS }
+        Samples { spacing, nx, nz, metres, lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: source.rounding(), grain: GRAIN_BLOCKS, cover: Vec::new() }
     }
 
     /// The same ground (its gullies left out) as a map of a block a sample,
@@ -786,6 +843,7 @@ impl Samples {
             gullies: None,
             rounding: 0.0,
             grain: self.grain / self.spacing as f32,
+            cover: Vec::new(),
         }
     }
 
@@ -826,6 +884,15 @@ impl Samples {
         self.fill_gaps();
         let mps = self.spacing / blocks_per_metre.max(1e-9);
         let square = square_metres.map(|m| (m / mps) as f32);
+        // The sea is where the land cover has water, whatever its tide was.
+        // (Not when the map's water is a lake's: it has no tides.)
+        if water.is_none() {
+            for (m, &c) in self.metres.iter_mut().zip(&self.cover) {
+                if c == Cover::Water && *m > 0.0 && *m <= TIDES {
+                    *m = 0.0;
+                }
+            }
+        }
         // Rounded heights settled first: the water's to find it whole.
         if self.rounding > 0.0 && missing < self.metres.len() {
             crate::coast::settle(&mut self.metres, self.nx, self.nz, self.rounding);
@@ -833,6 +900,7 @@ impl Samples {
         // Lakes found in the heights as they came, before the coasts are
         // shaped.
         self.lakes = crate::coast::find_lakes_in(&self.metres, self.nx, self.nz, mps, water, self.rounding > 0.0);
+        self.drop_dry_lakes();
         if self.rounding > 0.0 && missing < self.metres.len() {
             crate::coast::clear_water(&mut self.metres, self.nx, self.nz, mps, self.rounding, &mut self.lakes);
             crate::coast::unround(&mut self.metres, self.nx, self.nz, self.rounding, &self.lakes);
@@ -840,7 +908,8 @@ impl Samples {
         let coast = crate::coast::shape(&mut self.metres, self.nx, self.nz, mps, square);
         crate::coast::round(&mut self.metres, self.nx, self.nz, mps, self.smooth);
         crate::coast::dig_lakes(&mut self.metres, self.nx, self.nz, mps, &self.lakes);
-        Prepared { missing, coast, lakes: self.lakes.levels.len() }
+        let left: std::collections::HashSet<u16> = self.lakes.of.iter().copied().filter(|&l| l > 0).collect();
+        Prepared { missing, coast, lakes: left.len() }
     }
 
     /// The level of the lake at `(bx, bz)` blocks from the area's
@@ -1734,12 +1803,12 @@ mod tests {
         let (x, y) = ((501 * 256 + 20) as f64 + 0.5, (300 * 256 + 20) as f64 + 0.5);
         let (lat, lon) = from_px(x, y, z);
         assert_eq!(tiles.at(lat, lon), None);
-        let mut s = Samples { spacing: 1.0, nx: 4, nz: 3, metres: vec![1.0, 2.0, 3.0, 4.0, 1.0, f32::NAN, f32::NAN, 4.0, 1.0, 2.0, 3.0, 4.0], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: 0.0, grain: GRAIN_BLOCKS };
+        let mut s = Samples { spacing: 1.0, nx: 4, nz: 3, metres: vec![1.0, 2.0, 3.0, 4.0, 1.0, f32::NAN, f32::NAN, 4.0, 1.0, 2.0, 3.0, 4.0], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: 0.0, grain: GRAIN_BLOCKS, cover: Vec::new() };
         s.fill_gaps();
         assert_eq!(s.missing(), 0);
         assert!(s.metres[5] > 1.0 && s.metres[5] < 3.5 && s.metres[6] > 2.0 && s.metres[6] < 4.0, "{:?}", s.metres);
         // A grid without any data is left as it is.
-        let mut none = Samples { spacing: 1.0, nx: 2, nz: 2, metres: vec![f32::NAN; 4], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: 0.0, grain: GRAIN_BLOCKS };
+        let mut none = Samples { spacing: 1.0, nx: 2, nz: 2, metres: vec![f32::NAN; 4], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None, rounding: 0.0, grain: GRAIN_BLOCKS, cover: Vec::new() };
         none.fill_gaps();
         assert_eq!(none.missing(), 4);
     }
@@ -2489,10 +2558,45 @@ mod tests {
         assert!((420..500).any(|i| (row(i) * 2.0).fract() != 0.0), "slopes given back");
     }
 
+    /// The head of a fjord surveyed at two tides, and a flat terrace: the
+    /// land cover tells the sea from the land.
+    #[test]
+    fn the_land_cover_tells_where_the_water_is() {
+        use crate::landcover::{Raster, class};
+        struct Head;
+        impl Elevation for Head {
+            fn metres(&self, _: &Area, east: f64, south: f64) -> Option<f32> {
+                Some(match () {
+                    _ if east.abs() < 200.0 => if south < 0.0 { 1.0 } else { 2.5 },
+                    _ if east > 300.0 => 12.0,
+                    _ => 3.0 + (east.abs() - 200.0).min(150.0) as f32 * 0.1,
+                })
+            }
+        }
+        let area = Area { lat: 60.0, lon: 6.0, blocks_per_metre: 1.0, width: 1024, depth: 1024 };
+        let b = area.bounds();
+        let mut raster = Raster::new(&b, 0);
+        for k in 0..raster.classes.len() {
+            let lon = raster.west + ((k % raster.width) as f64 + 0.5) * raster.deg;
+            let east = area.offset(area.lat, lon).0;
+            raster.classes[k] = if east.abs() < 200.0 { class::WATER } else { class::GRASSLAND };
+        }
+        let mut blind = Samples::read(&area, &Head, 4.0);
+        assert!(blind.prepare(1.0, None).lakes > 0, "a lake where the heights are flat");
+        let mut samples = Samples::read(&area, &Head, 4.0);
+        samples.know_water(&area, &raster);
+        assert_eq!(samples.prepare(1.0, None).lakes, 0);
+        for z in [100.0, 500.0, 900.0] {
+            assert!(samples.at(512.0, z).unwrap() <= 0.0, "the sea at both tides");
+            assert!(samples.at(900.0, z).unwrap() > 11.0, "the terrace dry");
+        }
+    }
+
     /// By hand: the water of real places from the tiles kept on disk, drawn.
     /// MASSIF_REAL_WATER: the tiles' folder (`…/terrarium/mapterhorn`);
     /// MASSIF_REAL_AREA: "name:lat,lon,blocks a metre,width; …";
-    /// MASSIF_SNAPSHOT_DIR.
+    /// MASSIF_SNAPSHOT_DIR; MASSIF_REAL_COVER: the land cover's folder
+    /// (`…/cache/worldcover`), to use it too.
     #[test]
     fn a_real_water_drawn() {
         let (Ok(from), Ok(spec), Ok(out)) = (std::env::var("MASSIF_REAL_WATER"), std::env::var("MASSIF_REAL_AREA"), std::env::var("MASSIF_SNAPSHOT_DIR")) else { return };
@@ -2513,6 +2617,26 @@ mod tests {
                 .collect();
             let source = Tiles::new(z, tiles);
             let mut s = Samples::read(&area, &source, spacing(&area, metres_per_px(area.lat, z)));
+            // The land cover kept beside the tiles (…/cache/worldcover).
+            if let Ok(dir) = std::env::var("MASSIF_REAL_COVER") {
+                use crate::landcover::{Cog, Raster, decode_square, tile_name, tiles_over};
+                let b = area.bounds();
+                let level = Raster::level_for(&b, area.blocks_per_metre, 64 << 20);
+                let mut raster = Raster::new(&b, level);
+                for corner in tiles_over(&b) {
+                    let dir = format!("{dir}/{}", tile_name(corner.0, corner.1));
+                    let Ok(head) = std::fs::read(format!("{dir}/head.bin")) else { continue };
+                    let cog = Cog::read(&mut |at, len| head.get(at as usize..at as usize + len).map(<[u8]>::to_vec).ok_or_else(|| "past the head".to_owned())).unwrap();
+                    let lv = cog.levels.get(level as usize).or(cog.levels.last()).unwrap();
+                    for k in raster.squares(corner, lv) {
+                        if let Ok(bytes) = std::fs::read(format!("{dir}/{}-{k}.bin", lv.width)) {
+                            raster.put(corner, lv, k, &decode_square(&bytes, lv.square).unwrap());
+                        }
+                    }
+                }
+                eprintln!("{name}: land cover over {:.0} %", raster.covered() * 100.0);
+                s.know_water(&area, &raster);
+            }
             let began = std::time::Instant::now();
             let square = source.square_px() as f64 * metres_per_px(area.lat, z);
             let prepared = s.prepare_at(area.blocks_per_metre, Some(square), None);

@@ -1165,6 +1165,9 @@ impl Job {
             p.step.store(1, Relaxed);
             let mut samples = Samples::read(&area, source.as_ref(), spacing(&area, data_metres));
             samples.smooth = job.coast;
+            if let Some(cover) = &cover {
+                samples.know_water(&area, cover);
+            }
             drop(source);
             // Gaps in the data given the heights around them, and the coasts
             // shaped.

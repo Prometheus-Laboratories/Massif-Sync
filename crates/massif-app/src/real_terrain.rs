@@ -1128,6 +1128,9 @@ impl Scene {
         let step = step_of(a);
         let mut samples = Samples::read(a, source, step);
         samples.smooth = job.coast;
+        if let Some(cover) = cover {
+            samples.know_water(a, cover);
+        }
         let water = (job.vertical.datum > WATER_DATUM).then_some(job.vertical.datum);
         samples.prepare_at(a.blocks_per_metre, square, water);
         // Gullies narrower than a few samples would only be noise.
