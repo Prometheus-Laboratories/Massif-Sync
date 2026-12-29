@@ -26,6 +26,10 @@ Massif opens in its own window on the 33 × 33 chunks around you (528 × 528 blo
 - **Admin…**, for admins only: the build log and who may link (see Admins below).
 - G again, or **Back to game**, closes the screen; the link stays.
 
+| Live: written at once, outlined in your colour | Preview: shown to you only until Apply |
+| --- | --- |
+| ![A tower of gold written by Massif, outlined](images/minecraft-live.png) | ![A pillar of diamond in the preview, beside the outline of a tower it takes away](images/minecraft-preview.png) |
+
 ## Commands
 
 The G screen can also be typed in the chat:
@@ -88,6 +92,8 @@ Operators of the server (level 2 and above), and the host of a singleplayer or L
 
 - **Build log**: every change written from Massif, newest first: when, who (in their colour), how many blocks and chunks of biomes. **Shown: everyone** picks one player at a time. **Undo** takes a change back, **Redo** writes it again. A block comes back only where the world still holds what that change wrote (for a redo, what it replaced), so what others built since stays. The player's Massif no longer matches the world there until they press **New area here**.
 - **Players**: everyone who has linked with Massif, in their colour. Each is **Allowed**, **Denied** or **Default**, which follows **Players not decided for** at the top (denied until an admin allows them). An admin is always allowed.
+
+![The build log: each change with its time, its player in their colour, its blocks, and Undo](images/minecraft-admin.png)
 
 Who may link, the colours and the log are kept in the world's folder, `massif/journal.json`, with what each change replaced and wrote in `massif/log/<id>.nbt`: the last 1,000 changes. The server's own log names each change, undo and choice as it is made.
 
