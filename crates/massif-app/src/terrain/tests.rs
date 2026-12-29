@@ -14,7 +14,9 @@ fn snapshot_dir() -> Option<PathBuf> {
 }
 
 pub(super) fn example(name: &str) -> Graph {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../massif-terrain/examples/graphs").join(format!("{name}.json"));
+    // (Where the tests run, which may not be where they were compiled: see tools/tests.py.)
+    let crate_dir = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let path = std::path::Path::new(&crate_dir).join("../massif-terrain/examples/graphs").join(format!("{name}.json"));
     Graph::from_json(&std::fs::read_to_string(&path).expect("the example graph")).expect("it reads")
 }
 
@@ -213,9 +215,9 @@ fn the_panel_renders() {
 }
 
 /// The panel as the app runs it, its graphics at hand for the 3D view.
-struct PanelApp {
-    panel: super::TerrainPanel,
-    theme: egui::Theme,
+pub(super) struct PanelApp {
+    pub(super) panel: super::TerrainPanel,
+    pub(super) theme: egui::Theme,
 }
 
 impl eframe::App for PanelApp {
@@ -324,8 +326,9 @@ fn arranging_lays_out_in_layers() {
         new.arrange();
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (a, b, c) = (graph_readability(&loaded), graph_readability(&old), graph_readability(&new));
-        eprintln!("{name} ({} nodes, {} frames): crossings / overlaps / wire length / wires over nodes as loaded {a:?}, in columns {b:?}, arranged {c:?} in {ms:.1} ms", graph.nodes.len(), graph.frames.len());
+        eprintln!("{name} ({} nodes, {} frames): crossings / overlaps / wire length / wires over nodes as loaded {a:?}, in columns {b:?}, arranged {c:?} in {ms:.1} ms, bends (most, all) {:?}", graph.nodes.len(), graph.frames.len(), { let u = untidy(&new); (u.0, u.1) });
         assert_eq!(c.1, 0, "{name}: nothing overlaps");
+        assert!(untidy(&new).1 <= graph.nodes.len(), "{name}: fewer bends than nodes, {:?}", untidy(&new));
         assert!(c.0 <= b.0, "{name}: fewer crossings than in columns");
         assert!(c.3 <= b.3, "{name}: fewer wires over nodes than in columns");
         // Every node stays in its frames, each frame round its nodes.
@@ -560,6 +563,241 @@ fn the_search_finds_nodes() {
     assert!(takes_terrain.iter().any(|s| s.id == "output.map"));
     assert!(takes_terrain.iter().all(|s| s.inputs.iter().any(|i| PortKind::Terrain.conversion(i.kind).is_some()) || s.open_inputs.is_some()));
     assert!(super::canvas::find("zzqx", None).is_empty());
+}
+
+/// A word mistyped still finds its node, a search with few results
+/// suggests what is close, and nonsense finds nothing.
+#[test]
+fn the_search_forgives_typing_faults() {
+    let g = Graph::default();
+    let first = |q: &str| super::canvas::find_in(&g, q, None).first().map(|e| e.label.clone()).unwrap_or_default();
+    assert!(first("erro").starts_with("Erosion"), "{}", first("erro"));
+    for q in ["erosoin", "eroson", "errosion"] {
+        assert!(first(q).contains("rosion"), "{q}: {}", first(q));
+    }
+    assert!(super::canvas::find("termal", None).iter().any(|s| s.id == "erosion.thermal"));
+    assert!(super::canvas::find("mix colors", None).iter().any(|s| s.id == "color.mix"), "two words, one spelt otherwise");
+    // Few results: others of the same family after them, none twice.
+    let (hits, close) = super::canvas::search_in(&g, "thermal", None);
+    assert!(hits.len() < super::canvas::FEW && !close.is_empty(), "{} and {}", hits.len(), close.len());
+    assert!(close.iter().all(|c| hits.iter().all(|h| h.id != c.id)));
+    assert!(close.iter().any(|c| c.family == hits[0].family));
+    let (hits, close) = super::canvas::search_in(&g, "zzqx", None);
+    assert!(hits.is_empty() && close.is_empty(), "{:?}", close.iter().map(|e| &e.label).collect::<Vec<_>>());
+    // Enough results: nothing more.
+    assert!(super::canvas::search_in(&g, "noise", None).1.is_empty());
+}
+
+/// Lays out a script whose links skip over nodes, as an AI writes them.
+const LINKED: &str = r#"project "Linked" {
+    base = FractalNoise(scale: 2400, height: 600);
+    detail = FractalNoise(scale: 300, height: 80);
+    relief = Blend(base, detail);
+    eroded = Erosion(relief);
+    slope = SlopeMask(eroded);
+    heights = HeightMask(eroded);
+    soft = Blur(eroded);
+    rough = Terraces(soft);
+    both = Blend(rough, base, detail);
+    worn = ThermalErosion(both);
+    output height = worn;
+    output temperature = base;
+}
+"#;
+
+/// The wires' reroute points, the most and in all; the nodes the wires run
+/// over, as drawn; the nodes standing on another.
+fn untidy(p: &super::TerrainPanel) -> (usize, usize, usize, usize) {
+    let r = graph_readability(p);
+    let bends = p.layout.reroutes.values().map(Vec::len);
+    (bends.clone().max().unwrap_or(0), bends.sum(), r.3, r.1)
+}
+
+/// Apply lays a script's graph out left to right, nothing on anything else,
+/// its links with two bends at most; a node added to it stands in free room
+/// beside what feeds it, the others where they were; one undo each.
+/// MASSIF_SNAPSHOT_DIR renders both.
+#[test]
+fn a_script_applied_is_laid_out() {
+    let apply = |p: &mut super::TerrainPanel, text: &str| {
+        p.script.open = true;
+        p.script.text = text.into();
+        super::script::apply(p).unwrap();
+    };
+    let mut p = cpu_panel();
+    p.set_graph(super::TerrainPanel::starter());
+    apply(&mut p, LINKED);
+    let (most, all, over, on) = untidy(&p);
+    eprintln!("applied: bends {most} at most, {all} in all, over {over} nodes, {on} nodes on another");
+    assert!(p.graph.nodes.values().any(|n| n.kind.starts_with("output.map") && n.inputs.contains_key("temperature")), "the temperature is linked");
+    assert_eq!(on, 0);
+    assert!(most <= 2, "{:?}", p.layout.reroutes);
+    for (to, n) in &p.graph.nodes {
+        for src in n.inputs.values() {
+            let from = massif_terrain::model::Source::parse(src).node;
+            assert!(p.pos(from)[0] < p.pos(to)[0], "{from} left of {to}");
+        }
+    }
+    // One node more, between two: the rest keeps its places, or moves right
+    // as one to make room.
+    let before = p.document();
+    apply(&mut p, &LINKED.replace("    worn = ThermalErosion(both);", "    smooth = Blur(both);\n    worn = ThermalErosion(smooth);"));
+    assert!(p.graph.nodes.contains_key("smooth"));
+    let (most, _, _, on) = untidy(&p);
+    assert_eq!(on, 0, "{:?}", p.graph.ui);
+    assert!(most <= 2);
+    for id in ["base", "detail", "relief", "eroded", "both"] {
+        assert_eq!(p.pos(id), before.ui[id].pos, "{id}");
+    }
+    assert!(p.pos("smooth")[0] > p.pos("both")[0] && p.pos("smooth")[0] < p.pos("worn")[0]);
+    assert!(p.undo());
+    assert!(!p.graph.nodes.contains_key("smooth"));
+    assert_eq!(p.document().ui, before.ui);
+    // Every example too.
+    for (title, src) in massif_terrain::mscript::EXAMPLES {
+        let mut p = cpu_panel();
+        p.set_graph(super::TerrainPanel::starter());
+        apply(&mut p, src);
+        let (most, all, over, on) = untidy(&p);
+        eprintln!("{title}: bends {most} at most, {all} in all, over {over} nodes, {on} nodes on another");
+        assert_eq!(on, 0, "{title}");
+        assert!(most <= 2, "{title}: {:?}", p.layout.reroutes);
+    }
+    let Some(dir) = snapshot_dir() else { return };
+    let Some(gpu) = Gpu::headless() else { return };
+    let engine = Arc::new(Engine::with_gpu(gpu, Default::default()));
+    for (theme, tag) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+        render_editor_sized(&dir, &format!("script-applied-{tag}"), theme, 1.0, engine.clone(), super::TerrainPanel::starter(), egui::vec2(1600.0, 900.0), |p| {
+            p.script.open = true;
+            p.script.text = LINKED.into();
+            super::script::apply(p).unwrap();
+            p.script.open = false;
+        }, |_| ());
+    }
+}
+
+/// A script calls a composite installed from the Workshop by its name,
+/// without importing it: the graph gets its copy, once, as when it is
+/// picked in the Node Library; a name close to it is suggested.
+#[test]
+fn a_script_calls_workshop_composites() {
+    crate::workshop::set_composites(vec![caldera_installed()]);
+    let mut p = cpu_panel();
+    p.set_graph(super::TerrainPanel::starter());
+    p.script.open = true;
+    p.script.text = "a = Caldera(size: 0.8);\nb = caldera(size: 0.4);\nc = Blend(a.height, b.height);\noutput height = c;\n".into();
+    let doc = p.document();
+    p.script.check(|| doc);
+    assert!(p.script.errors.iter().all(|e| e.warning), "{:?}", p.script.errors);
+    super::script::apply(&mut p).unwrap();
+    assert_eq!(p.graph.nodes["a"].kind, "project:caldera");
+    assert_eq!(p.graph.nodes["b"].kind, "project:caldera");
+    assert_eq!(p.graph.components.keys().filter(|k| k.contains("caldera")).count(), 1);
+    let mut q = super::TerrainPanel::with_graph(Arc::new(Engine::new(Default::default())), Graph::default());
+    q.add_installed("workshop:massif.caldera/caldera", [0.0, 0.0]).unwrap();
+    let (made, picked) = (&p.graph.components["project:caldera"], &q.graph.components["project:caldera"]);
+    assert_eq!((&made.source, &made.nodes, &made.outputs, &made.exposed), (&picked.source, &picked.nodes, &picked.outputs, &picked.exposed), "as picked in the library");
+    let (_, diags) = massif_terrain::compile::compile(&p.graph, massif_terrain::space::Space::new(p.graph.terrain.size), 256);
+    assert!(diags.iter().all(|d| d.severity != massif_terrain::compile::Severity::Error), "{diags:?}");
+    assert!(super::script::guide_for(&p).contains("- Caldera("), "Copy for AI lists it");
+    p.script.text = "a = Calderra();\noutput height = a.height;\n".into();
+    let doc = p.document();
+    p.script.check(|| doc);
+    assert!(p.script.errors[0].message.contains("Caldera"), "{:?}", p.script.errors);
+    // Its package gone, the graph's own copy still answers; without one,
+    // the name is unknown.
+    crate::workshop::set_composites(Vec::new());
+    p.script.text = "a = Caldera();\noutput height = a.height;\n".into();
+    super::script::apply(&mut p).unwrap();
+    p.set_graph(super::TerrainPanel::starter());
+    assert!(super::script::apply(&mut p).unwrap_err().contains("Caldera"));
+}
+
+/// A node of type `spec`, as new.
+fn bare(spec: &massif_terrain::registry::NodeSpec) -> massif_terrain::model::Node {
+    serde_json::from_value(serde_json::json!({ "type": spec.type_name() })).unwrap()
+}
+
+/// Node Properties in a narrow panel: the controls of every type of node
+/// stay inside it. MASSIF_SNAPSHOT_DIR renders some.
+#[test]
+fn narrow_properties_hold_their_controls() {
+    let mut past = Vec::new();
+    for width in [200.0f32, 250.0, 330.0] {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(width, 2400.0)).with_accessibility_check(false).build_ui_state(
+            |ui, p: &mut super::TerrainPanel| {
+                if ui.ctx().cumulative_pass_nr() == 0 {
+                    crate::theme::install(ui.ctx());
+                }
+                super::props::ui(p, ui);
+            },
+            cpu_panel(),
+        );
+        for spec in massif_terrain::registry::all() {
+            let mut g = Graph::default();
+            g.nodes.insert("a_node_with_a_long_id".into(), bare(spec));
+            h.state_mut().set_graph(g);
+            h.state_mut().selected = vec!["a_node_with_a_long_id".into()];
+            h.state_mut().show_advanced = true;
+            h.run_steps(2);
+            use egui_kittest::kittest::{By, NodeT, Queryable};
+            for n in h.get_all(By::new().predicate(|n| n.role() != egui::accesskit::Role::Window)) {
+                let Some(b) = n.accesskit_node().bounding_box() else { continue };
+                let r = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+                if r.is_finite() && r.width() > 0.0 && (r.right() > width + 0.5 || r.left() < -0.5) {
+                    past.push(format!("{width}: {} {:?} {:?} {r:?}", spec.id, n.accesskit_node().role(), n.accesskit_node().label().or(n.accesskit_node().value())));
+                }
+            }
+        }
+    }
+    eprintln!("{} controls past the edges", past.len());
+    assert!(past.is_empty(), "{:#?}", &past[..past.len().min(60)]);
+}
+
+/// Node Properties 220 points wide, for pictures of its rows.
+#[test]
+fn narrow_properties_render() {
+    let Some(dir) = snapshot_dir() else { return };
+    if Gpu::headless().is_none() {
+        return;
+    }
+    for (kind, name) in [("erosion.hydraulic", "erosion"), ("shape.primitive", "shape"), ("color.satmap", "satmap"), ("combine.blend", "blend"), ("mountain.range", "range")] {
+        let Some(spec) = massif_terrain::registry::latest(kind).or_else(|| massif_terrain::registry::all().iter().copied().find(|s| s.id.starts_with(kind.split('.').next().unwrap()))) else { continue };
+        for width in [220.0f32, 340.0] {
+            let mut p = cpu_panel();
+            let mut g = Graph::default();
+            g.nodes.insert("node".into(), bare(spec));
+            p.set_graph(g);
+            p.selected = vec!["node".into()];
+            p.show_advanced = true;
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(width, 900.0)).with_accessibility_check(false).wgpu().build_ui_state(
+                |ui, p: &mut super::TerrainPanel| {
+                    if ui.ctx().cumulative_pass_nr() == 0 {
+                        crate::theme::install(ui.ctx());
+                    }
+                    ui.ctx().set_theme(egui::Theme::Dark);
+                    egui::Frame::new().fill(crate::theme::Palette::of(ui).panel).inner_margin(8.0).show(ui, |ui| super::props::ui(p, ui));
+                },
+                p,
+            );
+            h.run_steps(4);
+            h.render().unwrap().save(dir.join(format!("props-{name}-{width}.png"))).unwrap();
+        }
+    }
+}
+
+/// The Node Library's search after a word mistyped, and one with few
+/// results.
+#[test]
+fn the_forgiving_search_renders() {
+    let Some(dir) = snapshot_dir() else { return };
+    let Some(gpu) = Gpu::headless() else { return };
+    let engine = Arc::new(Engine::with_gpu(gpu, Default::default()));
+    for (q, tag) in [("erro", "fault"), ("thermal", "few")] {
+        render_editor_sized(&dir, &format!("library-search-{tag}"), egui::Theme::Dark, 1.0, engine.clone(), showcase(), egui::vec2(1600.0, 900.0), |p| {
+            p.library_query = q.into();
+        }, |_| ());
+    }
 }
 
 /// The document keeps the graph the panel edits: written when changed,
@@ -858,10 +1096,10 @@ fn blend_grows_on_the_canvas() {
     let mut p = cpu_panel();
     p.set_graph(Graph::from_json(r#"{ "nodes": { "a": { "type": "noise.fbm" }, "b": { "type": "noise.fbm", "params": { "seed": 3 } }, "n": { "type": "combine.blend@2", "inputs": { "in.1": "a", "in.2": "b" } } } }"#).unwrap());
     let labels: Vec<String> = super::canvas::input_labels(&p, "n");
-    assert_eq!(labels, ["A", "B", "Mask B", "C"]);
+    assert_eq!(labels, ["A · Base", "B", "Mask B", "C"]);
     p.connect("a", 0, "n", "in.3");
     p.end_edit();
-    assert_eq!(super::canvas::input_labels(&p, "n"), ["A", "B", "Mask B", "C", "Mask C", "D"]);
+    assert_eq!(super::canvas::input_labels(&p, "n"), ["A · Base", "B", "Mask B", "C", "Mask C", "D"]);
     // A new Blend from the library is the version that grows.
     assert_eq!(massif_terrain::registry::latest("combine.blend").unwrap().version, 2);
 }
@@ -872,9 +1110,15 @@ fn blend_grows_on_the_canvas() {
 fn mix_colours_names_its_inputs_from_a() {
     let mut p = cpu_panel();
     p.set_graph(Graph::from_json(r#"{ "nodes": { "a": { "type": "color.solid" }, "b": { "type": "color.solid" }, "n": { "type": "color.mix@2", "inputs": { "in.2": "a", "in.3": "b" } } } }"#).unwrap());
-    assert_eq!(super::canvas::input_labels(&p, "n"), ["A", "B", "Mask B", "C", "Mask C", "D"]);
+    assert_eq!(super::canvas::input_labels(&p, "n"), ["A · Base", "B", "Mask B", "C", "Mask C", "D"]);
     p.set_graph(Graph::from_json(r#"{ "nodes": { "a": { "type": "color.solid" }, "b": { "type": "color.solid" }, "n": { "type": "color.mix@2", "inputs": { "in.1": "a", "in.2": "b" } } } }"#).unwrap());
-    assert_eq!(super::canvas::input_labels(&p, "n"), ["A", "B", "Mask B", "C"]);
+    assert_eq!(super::canvas::input_labels(&p, "n"), ["A · Base", "B", "Mask B", "C"]);
+    // A new one, nothing wired yet, says what it takes.
+    p.set_graph(Graph::from_json(r#"{ "nodes": { "n": { "type": "color.mix@2" } } }"#).unwrap());
+    assert_eq!(super::canvas::input_labels(&p, "n"), ["A · Base", "B", "Mask B"]);
+    // A mask wired before its input keeps its row.
+    p.set_graph(Graph::from_json(r#"{ "nodes": { "m": { "type": "noise.fbm" }, "n": { "type": "color.mix@2", "inputs": { "mask.3": "m" } } } }"#).unwrap());
+    assert_eq!(super::canvas::input_labels(&p, "n"), ["A · Base", "B", "Mask B", "C", "Mask C", "D"]);
 }
 
 /// A link between sockets of types nothing converts is refused, saying
@@ -1347,7 +1591,8 @@ fn a_script_makes_the_graph() {
     let first = p.document().ui.keys().next().cloned().unwrap();
     p.script.text = format!("{}\nextra = FractalNoise(scale: 300);\n", p.script.text.trim_end().trim_end_matches('}'));
     p.script.text.push_str("}\n");
-    p.script.check();
+    let doc = p.document();
+    p.script.check(|| doc);
     assert!(p.script.errors.iter().all(|e| e.warning), "{:?}", p.script.errors);
     super::script::apply(&mut p).unwrap();
     assert!(p.document().nodes.contains_key("extra"));
@@ -1356,7 +1601,8 @@ fn a_script_makes_the_graph() {
     assert!(!p.document().nodes.contains_key("extra"));
     // A mistake leaves the graph as it is.
     p.script.text = "a = FractalNoize();".into();
-    p.script.check();
+    let doc = p.document();
+    p.script.check(|| doc);
     assert!(p.script.errors[0].message.contains("FractalNoise"));
     assert!(super::script::apply(&mut p).is_err());
     assert!(super::script::guide_for(&p).contains("- FractalNoise("));
@@ -2018,27 +2264,7 @@ fn the_viewer_settings_are_in_one_place() {
 
 /// The CPU time this process has used, user and system, in seconds.
 fn cpu() -> f64 {
-    #[repr(C)]
-    struct Timeval {
-        sec: i64,
-        usec: i64,
-    }
-    #[repr(C)]
-    struct Rusage {
-        user: Timeval,
-        system: Timeval,
-        rest: [i64; 14],
-    }
-    unsafe extern "C" {
-        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-    }
-    let mut u = Rusage { user: Timeval { sec: 0, usec: 0 }, system: Timeval { sec: 0, usec: 0 }, rest: [0; 14] };
-    // SAFETY: getrusage fills the struct it is given.
-    if unsafe { getrusage(0, &mut u) } != 0 {
-        return 0.0;
-    }
-    let t = |t: &Timeval| t.sec as f64 + (t.usec & 0xffff_ffff) as f64 / 1e6;
-    t(&u.user) + t(&u.system)
+    crate::devtools::cpu_time().map_or(0.0, |t| t.as_secs_f64())
 }
 
 /// How long Apply takes, the archipelago example written over new maps of
@@ -2153,7 +2379,7 @@ fn a_script_seen_in_3d() {
     let graph = if script.ends_with(".json") {
         Graph::from_json(&text).unwrap()
     } else {
-        let mut loader = massif_terrain::mscript::FileLoader { dir: std::path::Path::new(&script).parent().map(|p| p.to_path_buf()) };
+        let mut loader = massif_terrain::mscript::FileLoader { dir: std::path::Path::new(&script).parent().map(|p| p.to_path_buf()), composites: Vec::new() };
         let compiled = massif_terrain::mscript::compile_named(&script, &text, &mut loader);
         for e in &compiled.errors {
             eprintln!("{}:{}: {}", e.span.line, e.span.col, e.message);
@@ -2435,9 +2661,9 @@ fn a_flat_map_keeps_its_albedo() {
     }
     let picture = h.state().panel.viewer3d.as_ref().expect("the 3D picture");
     assert!(picture.range.1 - picture.range.0 < 6.0, "a relief under 6 blocks: {:?}", picture.range);
-    let relief = h.state().panel.view3d.data().expect("the 3D relief");
-    let n = relief.colors.len() as f64;
-    let mean = |k: usize| relief.colors.iter().map(|c| c[k] as f64).sum::<f64>() / n;
+    let colors = &h.state().panel.view3d.sent_colors;
+    let n = colors.len() as f64;
+    let mean = |k: usize| colors.iter().map(|c| c[k] as f64).sum::<f64>() / n;
     let (r, g, b) = (mean(0), mean(1), mean(2));
     assert!(r > g + 30.0 && r > b + 40.0, "Badlands' orange, not green and white: {r:.0} {g:.0} {b:.0}");
 }
@@ -2601,6 +2827,42 @@ fn two_viewers_render() {
     }
     settle(&mut h);
     h.render().unwrap().save(dir.join(format!("two-viewers-{ppp}x.png"))).unwrap();
+}
+
+/// The relief the 3D viewer draws, made on every core, is the one a single
+/// core makes, to the bit. With MASSIF_PERF, at 4096 samples a side, the
+/// time each takes (the best of three).
+#[test]
+fn the_viewer_s_relief_is_the_same_on_every_core() {
+    use super::eval::{Extra, relief_3d};
+    use massif_terrain::kernel::Grid;
+    use massif_terrain::space::Rect;
+    let perf = std::env::var_os("MASSIF_PERF").is_some();
+    let n = if perf { 4096usize } else { 257 };
+    let grid = |planes: usize, f: &dyn Fn(usize, f32, f32) -> f32| Grid { lod: 0, rect: Rect { x: 0, z: 0, w: n as u32, h: n as u32 }, planes, data: (0..planes).flat_map(|p| (0..n * n).map(move |k| (p, (k % n) as f32, (k / n) as f32))).map(|(p, x, z)| f(p, x, z)).collect() };
+    let heights = grid(1, &|_, x, z| 60.0 + 50.0 * (x * 0.031).sin() * (z * 0.023).cos() + 4.0 * (x * 0.7).sin());
+    let colors = grid(3, &|p, x, z| ((x * 0.013 + z * 0.017 + p as f32) % 1.3) - 0.1);
+    let mask = grid(1, &|_, x, _| (x * 0.05).sin());
+    let extra = Extra { water: Some(grid(1, &|_, _, _| 55.0)), layers: vec![(grid(1, &|_, x, _| 90.0 + (x * 0.1).sin()), grid(1, &|_, _, z| 89.0 + (z * 0.1).sin()), Some(colors.clone())); 2] };
+    let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    for (surface, given) in [(Surface::Colour, true), (Surface::Colour, false), (Surface::Clay, false)] {
+        let make = || relief_3d(&heights, given.then_some(&colors), Some(Overlay { mask: &mask, color: [255, 80, 20], opacity: 0.6 }), surface, 50.0, n as f32, 1.5, &extra);
+        let timed = |f: &dyn Fn() -> crate::terrain_view::ViewData| {
+            let runs = if perf { 3 } else { 1 };
+            let mut out = None;
+            let best = (0..runs).map(|_| { let t = std::time::Instant::now(); out = Some(f()); t.elapsed() }).min().unwrap();
+            (out.unwrap(), best.as_secs_f64() * 1e3)
+        };
+        let (a, single) = timed(&|| one.install(make));
+        let (b, every) = timed(&make);
+        if perf {
+            println!("relief of {n}², {surface:?}, colours given {given}: {single:.0} ms on one core, {every:.0} ms on all");
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert!(a.colors == b.colors && a.light == b.light && bits(&a.heights) == bits(&b.heights) && bits(&a.water) == bits(&b.water), "{surface:?}");
+        assert_eq!(a.slabs.len(), b.slabs.len());
+        assert!(a.slabs.iter().zip(&b.slabs).all(|(a, b)| a.colors == b.colors && a.top_bottom == b.top_bottom));
+    }
 }
 
 /// The process's resident memory, MB.
@@ -2768,15 +3030,19 @@ fn satmap_palettes_render() {
 /// Applies `graph` to area `area` of `doc` (none: the whole map), to the
 /// end.
 fn apply_to(doc: &mut crate::doc::Document, graph: &Graph, area: Option<u32>) -> super::apply::Done {
+    apply_on(&Arc::new(Engine::new(Default::default())), doc, graph, area)
+}
+
+/// [`apply_to`] with an engine of the caller's.
+pub(super) fn apply_on(engine: &Arc<Engine>, doc: &mut crate::doc::Document, graph: &Graph, area: Option<u32>) -> super::apply::Done {
     let blocks = crate::blocks::BlockLibrary::default();
-    let engine = Arc::new(Engine::new(Default::default()));
     let mut env = massif_terrain::world::MapEnv::new(&doc.world, doc.dim, 1, ".");
     if let Some(id) = area {
         let a = doc.dimension().areas.iter().find(|a| a.id == id).unwrap().clone();
         env = env.in_area(&a, Arc::new(super::apply::area_weights(doc, id).unwrap()));
     }
     let env: Arc<dyn massif_terrain::kernel::Env> = Arc::new(env);
-    let mut a = super::apply::Applying::start(engine, graph, doc, env, 1, false, area).unwrap();
+    let mut a = super::apply::Applying::start(engine.clone(), graph, doc, env, 1, false, area).unwrap();
     let t0 = std::time::Instant::now();
     loop {
         if let Some(r) = a.step(doc, &blocks, None) {
@@ -2802,7 +3068,7 @@ fn all_tiles(doc: &mut crate::doc::Document) -> Vec<Vec<(massif_core::TilePos, O
 }
 
 /// The height of the ground at `(x, z)`.
-fn ground_at(doc: &crate::doc::Document, x: i32, z: i32) -> f32 {
+pub(super) fn ground_at(doc: &crate::doc::Document, x: i32, z: i32) -> f32 {
     massif_core::ops::height_at(doc.dimension(), 0, x, z, massif_core::ops::Surface::Top).unwrap()
 }
 
@@ -4039,7 +4305,7 @@ fn a_terrain_made_by_regions_is_brought_down_sample_by_sample() {
     let engine = Engine::new(Default::default());
     let (h, w) = (c.output("height").unwrap(), c.output("water").unwrap());
     let done = std::sync::Mutex::new(Vec::new());
-    let made = by_regions(&engine, &c, &[(h, Reduce::Mean), (w, Reduce::Water)], Some(0), 0, 2, &never, &|k, n| done.lock().unwrap().push((k, n))).unwrap();
+    let made = by_regions(&engine, &c, &[(h, Reduce::Mean), (w, Reduce::Water)], Some(0), 0, 2, &never, &|k, n| done.lock().unwrap().push((k, n)), &Arc::default()).unwrap();
     assert_eq!(done.lock().unwrap().last(), Some(&(4, 4)), "four regions of 4,096², then done");
     let direct = engine.region(&c, h, 2, c.space.whole(2), &never).unwrap();
     let down = &made[&h];
@@ -4099,7 +4365,12 @@ fn viewer_by_regions() {
                 break;
             }
         }
-        println!("{size}: {:.1} s, {regions:?} regions, resident {before:.0} MB before, {most:.0} MB at most", t0.elapsed().as_secs_f64());
+        // What stays once it is shown and nothing moves.
+        for _ in 0..20 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        println!("{size}: {:.1} s, {regions:?} regions, resident {before:.0} MB before, {most:.0} MB at most; held once shown {:.0} MB", t0.elapsed().as_secs_f64(), crate::devtools::memory_in_use().unwrap_or(0) as f64 / 1048576.0);
     }
 }
 
@@ -4187,14 +4458,7 @@ fn app_limits() -> egui_wgpu::WgpuSetup {
 
 /// CPU time of this process so far, in seconds.
 fn cpu_seconds() -> f64 {
-    let mut u = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage fills the struct it is given.
-    unsafe {
-        libc::getrusage(libc::RUSAGE_SELF, u.as_mut_ptr());
-        let u = u.assume_init();
-        let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
-        t(u.ru_utime) + t(u.ru_stime)
-    }
+    crate::devtools::cpu_time().map_or(0.0, |t| t.as_secs_f64())
 }
 
 /// The panel as the app makes it, its engine on the app's graphics card:
@@ -5122,11 +5386,11 @@ fn climate_biomes_show_in_3d() {
     if let Some(dir) = snapshot_dir() {
         h.render().unwrap().save(dir.join("climate-biomes-3d.png")).unwrap();
     }
-    let relief = h.state().panel.view3d.data().expect("the 3D relief");
+    let colors = &h.state().panel.view3d.sent_colors;
     // Greens of forests and yellows of deserts and beaches, not one colour.
-    let green = relief.colors.iter().filter(|c| c[1] as i32 > c[0] as i32 + 20 && c[1] as i32 > c[2] as i32 + 20).count();
-    let yellow = relief.colors.iter().filter(|c| c[0] > 180 && c[1] > 150 && (c[2] as i32) < c[1] as i32 - 40).count();
-    let n = relief.colors.len();
+    let green = colors.iter().filter(|c| c[1] as i32 > c[0] as i32 + 20 && c[1] as i32 > c[2] as i32 + 20).count();
+    let yellow = colors.iter().filter(|c| c[0] > 180 && c[1] > 150 && (c[2] as i32) < c[1] as i32 - 40).count();
+    let n = colors.len();
     assert!(green * 20 > n && yellow * 50 > n, "{green} green, {yellow} yellow of {n}");
 }
 
@@ -5387,7 +5651,7 @@ fn forest_floor_renders() {
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(760.0, 900.0)).with_accessibility_check(false).wgpu().build_ui(move |ui| {
         crate::theme::install(ui.ctx());
         egui::Frame::popup(ui.style()).show(ui, |ui| {
-            form.ui(ui, &crate::populate_ui::Villages::Ready);
+            form.ui(ui, &crate::populate_ui::Villages::Ready, true);
         });
     });
     h.run_steps(4);

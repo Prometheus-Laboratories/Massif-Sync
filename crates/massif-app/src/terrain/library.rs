@@ -202,6 +202,23 @@ fn card(ui: &mut Ui, pal: &Palette, name: &str, summary: &str, picture: Option<e
     clicked
 }
 
+/// The graph `json` writes, to start from: a new graph, whatever version
+/// wrote the example. A Map Output that says nothing of its Heights keeps
+/// the terrain's proportions, as any new one, where a graph saved before
+/// them, opened again, stays in World range as it was applied then.
+pub fn started(json: &str) -> Result<Graph, serde_json::Error> {
+    let mut g: Graph = serde_json::from_str(json)?;
+    let silent: Vec<String> = g.nodes.iter().filter(|(_, n)| n.kind == "output.map" && !n.params.contains_key("heights")).map(|(id, _)| id.clone()).collect();
+    g.upgrade();
+    g.version = g.version.max(massif_terrain::model::VERSION);
+    for id in silent {
+        if let Some(n) = g.nodes.get_mut(&id) {
+            n.params.remove("heights");
+        }
+    }
+    Ok(g)
+}
+
 /// The examples, by kind: each a card with its picture, its name and what
 /// it shows; a click starts from it. Then the graphs of the node-graph
 /// packages installed from the Workshop.
@@ -214,7 +231,7 @@ fn quick_start_list(p: &mut TerrainPanel, ui: &mut Ui, pal: &Palette) {
             category(ui, pal, super::text::name(e.category));
         }
         if card(ui, pal, super::text::name(e.name), super::text::name(e.summary), thumbnail(ui, e))
-            && let Ok(g) = Graph::from_json(e.json)
+            && let Ok(g) = started(e.json)
         {
             load_example(p, g);
         }
@@ -226,7 +243,7 @@ fn quick_start_list(p: &mut TerrainPanel, ui: &mut Ui, pal: &Palette) {
     for g in &installed {
         let summary = format!("{} · {}", g.package, g.summary);
         if card(ui, pal, &g.name, &summary, installed_thumbnail(ui, g))
-            && let Ok(graph) = Graph::from_json(&g.json)
+            && let Ok(graph) = started(&g.json)
         {
             load_example(p, graph);
         }
@@ -251,10 +268,11 @@ pub fn ui(p: &mut TerrainPanel, ui: &mut Ui) {
     widgets::search(&mut ui, &mut p.library_query, t!("Search nodes…"), body.width());
     ui.add_space(6.0);
     egui::ScrollArea::vertical().id_salt("terrain library").auto_shrink([false, false]).show(&mut ui, |ui| {
-        ui.set_width(body.width() - 2.0);
+        // The scroll bar in the card's padding.
+        ui.set_width(body.width());
         let query = p.library_query.trim().to_owned();
         if !query.is_empty() {
-            let hits = super::canvas::find_in(&p.graph, &query, None);
+            let (hits, close) = super::canvas::search_in(&p.graph, &query, None);
             let palettes = crate::workshop::palettes();
             let groups = custom_groups(&p.graph);
             for e in hits.iter().take(40) {
@@ -267,6 +285,14 @@ pub fn ui(p: &mut TerrainPanel, ui: &mut Ui) {
             }
             if hits.is_empty() {
                 ui.label(egui::RichText::new(t!("No node matches.")).size(12.0).color(pal.weak));
+            }
+            if !close.is_empty() {
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new(t!("Suggestions").to_uppercase()).size(10.5).color(pal.weak));
+                ui.add_space(2.0);
+                for e in &close {
+                    entry_with(p, ui, e, graph_rect, &pal, palettes.iter().find(|q| q.library_id() == e.id), None);
+                }
             }
             return;
         }

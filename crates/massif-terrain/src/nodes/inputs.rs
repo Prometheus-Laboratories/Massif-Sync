@@ -1,14 +1,28 @@
 //! Inputs: the map as it is, heightmaps, images (climate maps, painted
 //! masks, colour maps).
 
-use crate::kernel::{Ctx, Image, MapLayer};
+use crate::kernel::{Beyond, Ctx, Image, MapLayer, MapPlanes};
 use crate::params::Params;
 use crate::registry::{Choice, Family, Kernel, NodeSpec, ParamSpec, PortKind, PortSpec, Reads, Section, Unit};
 
 /// The node types of this family, in the library's order.
-pub static NODES: &[&NodeSpec] = &[&MAP, &HEIGHTMAP, &IMAGE, &BAKED];
+pub static NODES: &[&NodeSpec] = &[&MAP, &MAP_2, &HEIGHTMAP, &HEIGHTMAP_2, &IMAGE, &IMAGE_2, &BAKED];
 
 // ------------------------------------------------------------------ map --
+
+const MAP_OUTPUTS: &[PortSpec] = &[
+    PortSpec::new("height", "Height", PortKind::Height, "The ground's height."),
+    PortSpec::new("water", "Water", PortKind::Mask, "1 where water lies over the ground."),
+    PortSpec::new("level", "Level", PortKind::Height, "The water's surface where there is water, the ground's elsewhere."),
+    PortSpec::new("terrain", "Terrain", PortKind::Terrain, "The terrain of each column."),
+    PortSpec::new("biome", "Biome", PortKind::Biome, "The biome of each column."),
+    PortSpec::new("color", "Colour", PortKind::Color, "The terrains' colours."),
+    PortSpec::new("area", "Area", PortKind::Mask, "1 inside the graph area applied, fading to 0 across its border; 1 everywhere for the whole map."),
+    PortSpec::new("layer", "Layer", PortKind::Mask, "Where the layer the setting names is painted, 0 to 1."),
+    PortSpec::new("border", "Border", PortKind::Mask, "1 across the graph area's border, fading to 0 at its outline and where the area is whole; 0 for the whole map."),
+];
+
+const MAP_LAYER: ParamSpec = ParamSpec::text("layer", "Layer", "", "The layer the Layer output reads, by its name: a ground cover or an object layer of the map.");
 
 pub static MAP: NodeSpec = NodeSpec {
     id: "input.map",
@@ -18,81 +32,73 @@ pub static MAP: NodeSpec = NodeSpec {
     help: "Start from the map you painted or imported: run erosion over it, put rivers in its valleys, colour it from its relief, keep its terrains where a mask says. Water is 1 where water lies over the ground, Level the water's surface. The levels the graph writes itself are left out. Applied to a graph area, it reads the map under the area as it was before the area's first Apply, and Area is the area's own mask: 1 inside, fading to 0 across its border. Layer is the layer named in its setting (a ground cover or an object layer) as a mask. Border is 1 across the area's border, 0 at its outline and where the area is whole: where to carve or roughen the land the area meets.",
     keywords: &["map", "world", "existing", "current", "ground", "input", "worldpainter"],
     inputs: &[],
-    outputs: &[
-        PortSpec::new("height", "Height", PortKind::Height, "The ground's height."),
-        PortSpec::new("water", "Water", PortKind::Mask, "1 where water lies over the ground."),
-        PortSpec::new("level", "Level", PortKind::Height, "The water's surface where there is water, the ground's elsewhere."),
-        PortSpec::new("terrain", "Terrain", PortKind::Terrain, "The terrain of each column."),
-        PortSpec::new("biome", "Biome", PortKind::Biome, "The biome of each column."),
-        PortSpec::new("color", "Colour", PortKind::Color, "The terrains' colours."),
-        PortSpec::new("area", "Area", PortKind::Mask, "1 inside the graph area applied, fading to 0 across its border; 1 everywhere for the whole map."),
-        PortSpec::new("layer", "Layer", PortKind::Mask, "Where the layer the setting names is painted, 0 to 1."),
-        PortSpec::new("border", "Border", PortKind::Mask, "1 across the graph area's border, fading to 0 at its outline and where the area is whole; 0 for the whole map."),
-    ],
-    params: &[ParamSpec::text("layer", "Layer", "", "The layer the Layer output reads, by its name: a ground cover or an object layer of the map.")],
-    kernel: Kernel::Point { cpu: map_cpu, gpu: None },
+    outputs: MAP_OUTPUTS,
+    params: &[MAP_LAYER],
+    kernel: Kernel::Point { cpu: |ctx, _, out| read_map(ctx, Beyond::Flat, out), gpu: None },
     reads: Reads::Map,
     ..NodeSpec::BASE
 };
 
-fn map_cpu(ctx: &Ctx, _: &[Option<&[f32]>], out: &mut [Vec<f32>]) {
+const BEYOND: &[Choice] = &[
+    Choice { value: "edge", label: "Goes on", help: "The land and the water of the map's edge go on: no step where the map ends." },
+    Choice { value: "flat", label: "Flat", help: "Flat, dry ground at the sea level, as the first Map node gave it." },
+];
+
+/// Version 2: past the map's edges its land and water go on, where version
+/// 1 gave a flat plain at the sea level, a step all along the edge.
+pub static MAP_2: NodeSpec = NodeSpec {
+    id: "input.map",
+    version: 2,
+    label: "Map",
+    family: Family::Input,
+    summary: "The map as it is: its ground, its water, its terrains, biomes and painted layers, read again whenever the map changes.",
+    help: "Start from the map you painted or imported: run erosion over it, put rivers in its valleys, colour it from its relief, keep its terrains where a mask says. Water is 1 where water lies over the ground, Level the water's surface. The levels the graph writes itself are left out. Applied to a graph area, it reads the map under the area as it was before the area's first Apply, and Area is the area's own mask: 1 inside, fading to 0 across its border. Layer is the layer named in its setting (a ground cover or an object layer) as a mask. Border is 1 across the area's border, 0 at its outline and where the area is whole: where to carve or roughen the land the area meets. A terrain is a square: past the edges of a map longer than wide, and where the map has no land, Beyond the map says what is read. A column of the map is read for each sample, one a block at most: a preview finer than that shows the map's blocks larger, not more of them.",
+    keywords: &["map", "world", "existing", "current", "ground", "input", "worldpainter"],
+    inputs: &[],
+    outputs: MAP_OUTPUTS,
+    params: &[MAP_LAYER, ParamSpec::choice("beyond", "Beyond the map", BEYOND, "edge", "What is read past the map's edges and where it has no land.")],
+    kernel: Kernel::Point { cpu: |ctx, _, out| read_map(ctx, if ctx.params.choice("beyond") == "flat" { Beyond::Flat } else { Beyond::Edge }, out), gpu: None },
+    reads: Reads::Map,
+    ..NodeSpec::BASE
+};
+
+fn read_map(ctx: &Ctx, beyond: Beyond, out: &mut [Vec<f32>]) {
     let (space, lod, rect) = (ctx.space, ctx.lod, ctx.rect);
     let n = rect.area();
-    if !ctx.env.read_map(MapLayer::Height, space, lod, rect, &mut out[0]) {
+    let [height, water, level, terrain, biome, color, area, layer, border] = out else { unreachable!("the Map node has nine outputs") };
+    let name = ctx.params.text("layer").trim();
+    let painted = if name.is_empty() { None } else { ctx.env.painted_id(name) };
+    let named = painted.map(|id| (id, &mut layer[..]));
+    let planes = MapPlanes { height: &mut height[..], water: &mut level[..], terrain: &mut terrain[..], biome: &mut biome[..], painted: named };
+    if !ctx.env.read_map_planes(space, lod, rect, beyond, planes) {
         // No map: a flat ground at the sea level.
-        out[0].fill(space.sea_level);
-        out[1].fill(0.0);
-        out[2].fill(space.sea_level);
-        out[3].fill(0.0);
-        out[4].fill(0.0);
-        out[5].fill(0.5);
-        out[6].fill(1.0);
-        out[7].fill(0.0);
-        out[8].fill(0.0);
+        for (plane, v) in [(height, space.sea_level), (water, 0.0), (level, space.sea_level), (terrain, 0.0), (biome, 0.0), (color, 0.5), (area, 1.0), (layer, 0.0), (border, 0.0)] {
+            plane.fill(v);
+        }
         return;
     }
     // The map's heights are the world's: in the graph's own (see
     // Space::ground).
-    let graph = |v: &mut [f32]| {
-        if space.ground != (0.0, 1.0) {
-            v.iter_mut().for_each(|h| *h = space.graph_y(*h));
-        }
-    };
-    graph(&mut out[0]);
-    if ctx.env.read_map(MapLayer::Water, space, lod, rect, &mut out[2]) {
-        graph(&mut out[2]);
-    } else {
-        let (ground, rest) = out.split_at_mut(1);
-        rest[1].copy_from_slice(&ground[0]);
+    if space.ground != (0.0, 1.0) {
+        height.iter_mut().chain(level.iter_mut()).for_each(|h| *h = space.graph_y(*h));
     }
-    if let [ground, water, level, ..] = out {
-        for ((w, l), g) in water.iter_mut().zip(level.iter()).zip(ground.iter()) {
-            *w = if *l > *g + 0.5 { 1.0 } else { 0.0 };
-        }
-    }
-    if !ctx.env.read_map(MapLayer::Terrain, space, lod, rect, &mut out[3]) {
-        out[3].fill(0.0);
-    }
-    if !ctx.env.read_map(MapLayer::Biome, space, lod, rect, &mut out[4]) {
-        out[4].fill(0.0);
+    for ((w, l), g) in water.iter_mut().zip(level.iter()).zip(height.iter()) {
+        *w = if *l > *g + 0.5 { 1.0 } else { 0.0 };
     }
     for k in 0..n {
-        let c = ctx.env.terrain_color(out[3][k] as u16).unwrap_or([0.4, 0.4, 0.4]);
+        let c = ctx.env.terrain_color(terrain[k] as u16).unwrap_or([0.4, 0.4, 0.4]);
         for q in 0..3 {
-            out[5][q * n + k] = c[q];
+            color[q * n + k] = c[q];
         }
     }
-    if !ctx.env.read_map(MapLayer::Area, space, lod, rect, &mut out[6]) {
-        out[6].fill(1.0);
+    if !ctx.env.read_map(MapLayer::Area, space, lod, rect, area) {
+        area.fill(1.0);
     }
-    let (area, rest) = out.split_at_mut(7);
-    for (b, &w) in rest[1].iter_mut().zip(&area[6]) {
+    for (b, &w) in border.iter_mut().zip(area.iter()) {
         *b = massif_core::areas::border_band(w);
     }
-    let name = ctx.params.text("layer").trim();
-    let read = !name.is_empty() && ctx.env.painted_id(name).is_some_and(|id| ctx.env.read_map(MapLayer::Painted(id), space, lod, rect, &mut out[7]));
-    if !read {
-        out[7].fill(0.0);
+    if painted.is_none() {
+        layer.fill(0.0);
     }
 }
 
@@ -222,12 +228,56 @@ pub static HEIGHTMAP: NodeSpec = NodeSpec {
     inputs: &[],
     outputs: &[PortSpec::new("height", "Height", PortKind::Height, "The relief the image gives."), PortSpec::new("mask", "Mask", PortKind::Mask, "1 where the image lies, fading at its edges.")],
     params: &HEIGHTMAP_PARAMS,
-    kernel: Kernel::Point { cpu: heightmap_cpu, gpu: None },
+    kernel: Kernel::Point { cpu: |ctx, _, out| heightmap_cpu(ctx, |_, _| [0.0, 1.0], out), gpu: None },
     reads: Reads::Files,
     ..NodeSpec::BASE
 };
 
-fn heightmap_cpu(ctx: &Ctx, _: &[Option<&[f32]>], out: &mut [Vec<f32>]) {
+const HEIGHTMAP_2_PARAMS: [ParamSpec; 13] = {
+    let [_, low, high, x, z, width, depth, rotation, fit, edge, tile, invert] = HEIGHTMAP_PARAMS;
+    [
+        ParamSpec::file("file", "File", &["png", "tif", "tiff", "jpg", "jpeg", "bmp", "raw", "r16", "exr"], "The heightmap: an image (16-bit greys keep their precision), an OpenEXR of floats or a square RAW of 16-bit samples."),
+        low,
+        high,
+        ParamSpec::flag("stretch", "Stretch", false, "Take the file's lowest value as black and its highest as white, whatever they are. A file of heights is always read so."),
+        x,
+        z,
+        width,
+        depth,
+        rotation,
+        fit,
+        edge,
+        tile,
+        invert,
+    ]
+};
+
+/// Version 2: an OpenEXR of fractions is read as a PNG is, 0 black and 1
+/// white, where version 1 stretched it from its lowest value to its highest.
+pub static HEIGHTMAP_2: NodeSpec = NodeSpec {
+    version: 2,
+    help: "Choose the file (PNG, TIFF, JPEG, BMP, OpenEXR or a square RAW of 16-bit samples; 16-bit greys and EXR floats keep their precision), then where it lies: X, Z, Width and Depth as shares of the terrain, Rotation, and how its shape fits. An OpenEXR of values from 0 to 1 is read as a PNG is: 0 is black, 1 is white, and values a little outside go below Low or above High. One of heights (values under −0.5 or over 1.5) has its lowest value at Low and its highest at High: set them to those two values, shown beside the file, for its own heights. Stretch reads any file from its lowest value to its highest. Outside the image, the relief is Low (or the image repeats when Tile is on); the Mask output says where the image lies, fading over Edge fade, to blend several heightmaps or a heightmap into a generated relief.",
+    params: &HEIGHTMAP_2_PARAMS,
+    kernel: Kernel::Point { cpu: |ctx, _, out| heightmap_cpu(ctx, |p, img| shades(img, p.flag("stretch")), out), gpu: None },
+    ..HEIGHTMAP
+};
+
+/// What 0 and 1 of an image's samples are between black (0) and white (1):
+/// its own values, or from its lowest to its highest (`stretch`, and always
+/// for a file of heights). An OpenEXR's samples come fitted that way.
+fn shades(img: &Image, stretch: bool) -> [f32; 2] {
+    match (stretch || img.measures(), img.fitted) {
+        (true, Some(_)) | (false, None) => [0.0, 1.0],
+        (false, Some(range)) => range,
+        (true, None) => {
+            let [lo, hi] = img.extent();
+            let span = if hi > lo { hi - lo } else { f32::INFINITY };
+            [-lo / span, (1.0 - lo) / span]
+        }
+    }
+}
+
+fn heightmap_cpu(ctx: &Ctx, shades: fn(&Params, &Image) -> [f32; 2], out: &mut [Vec<f32>]) {
     let p = ctx.params;
     let (low, high) = (p.f("low"), p.f("high"));
     let Some(img) = ctx.env.image(p.text("file")) else {
@@ -235,6 +285,7 @@ fn heightmap_cpu(ctx: &Ctx, _: &[Option<&[f32]>], out: &mut [Vec<f32>]) {
         out[1].fill(0.0);
         return;
     };
+    let [from, to] = shades(p, &img);
     let laid = Laid::new(p, ctx.space.size as f64, &img);
     let (tile, invert, edge) = (p.flag("tile"), p.flag("invert"), p.num("edge"));
     let w = ctx.rect.w as usize;
@@ -243,7 +294,7 @@ fn heightmap_cpu(ctx: &Ctx, _: &[Option<&[f32]>], out: &mut [Vec<f32>]) {
         let (x, z) = ctx.world(ctx.rect.x + (k % w) as i32, ctx.rect.z + (k / w) as i32);
         let (u, v, inside) = laid.at(x, z);
         let mask = if tile { 1.0 } else if edge > 0.0 { (inside / edge).clamp(0.0, 1.0) as f32 } else if inside >= 0.0 { 1.0 } else { 0.0 };
-        let value = if tile || inside >= 0.0 { luminance(&img, u, v, tile) } else { 0.0 };
+        let value = if tile || inside >= 0.0 { from + (to - from) * luminance(&img, u, v, tile) } else { 0.0 };
         let value = if invert { 1.0 - value } else { value };
         *h = if tile || inside >= 0.0 { low + (high - low) * value } else { low };
         *m = mask;
@@ -287,12 +338,21 @@ pub static IMAGE: NodeSpec = NodeSpec {
     inputs: &[],
     outputs: &[PortSpec::new("mask", "Mask", PortKind::Mask, "The channel read, from 0 to 1."), PortSpec::new("color", "Colour", PortKind::Color, "The image's colours.")],
     params: &IMAGE_PARAMS,
-    kernel: Kernel::Point { cpu: image_cpu, gpu: None },
+    kernel: Kernel::Point { cpu: |ctx, _, out| image_cpu(ctx, false, out), gpu: None },
     reads: Reads::Files,
     ..NodeSpec::BASE
 };
 
-fn image_cpu(ctx: &Ctx, _: &[Option<&[f32]>], out: &mut [Vec<f32>]) {
+/// Version 2: an OpenEXR's values are the file's own, as Low and High name
+/// them, where version 1 stretched them from its lowest to its highest.
+pub static IMAGE_2: NodeSpec = NodeSpec {
+    version: 2,
+    help: "Choose the file and where it lies, as for a heightmap. Channel picks which of its values becomes the mask, Low and High the values read as 0 and 1, in the file's own units for an OpenEXR (a temperature map stored from −30 to 45 °C reads with Low −30 and High 45 into a temperature mask). The Colour output gives its colours, for the Map Output's Albedo.",
+    kernel: Kernel::Point { cpu: |ctx, _, out| image_cpu(ctx, true, out), gpu: None },
+    ..IMAGE
+};
+
+fn image_cpu(ctx: &Ctx, own: bool, out: &mut [Vec<f32>]) {
     let p = ctx.params;
     let n = ctx.rect.area();
     let outside = p.f("outside");
@@ -331,8 +391,12 @@ fn image_cpu(ctx: &Ctx, _: &[Option<&[f32]>], out: &mut [Vec<f32>]) {
             ("blue", _) => rgb[2],
             _ => if img.channels >= 4 { sample(&img, 3, u, v, tile) } else { 1.0 },
         };
+        let value = if own { img.own(value) } else { value };
         let m = ((value - lo) / span).clamp(0.0, 1.0);
         out[0][k] = if invert { 1.0 - m } else { m };
+        // Fractions are their own colours, other values go from black at
+        // the lowest to white at the highest.
+        let rgb = if own && !img.measures() { rgb.map(|v| img.own(v)) } else { rgb };
         // Image files hold sRGB.
         let lin = crate::params::linear(rgb);
         for q in 0..3 {

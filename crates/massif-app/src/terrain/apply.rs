@@ -112,6 +112,11 @@ pub struct Applying {
     /// The engine's cache budget before Apply raised it, given back when
     /// Apply ends.
     budget: usize,
+    /// The same of what its tiles alone might hold.
+    tile_budget: Option<usize>,
+    /// The map before, when buildings placed by hand stand on it: they are
+    /// set on the new land at the end.
+    before: Option<massif_core::World>,
 }
 
 /// Where an Apply writes, when not over the whole map (see
@@ -356,6 +361,8 @@ impl Applying {
         // Two windows waiting at most: memory stays at a few windows.
         let (tx, rx) = sync_channel::<Msg>(2);
         let kept = Some(massif_terrain::underground::HandEdits::capture_in(&compiled, doc.dimension(), clip.as_ref().map(|c| &c.1)));
+        // The map before, for the buildings placed by hand on it.
+        let before = (!over && doc.dimension().structures.iter().any(|s| s.source.is_user())).then(|| doc.world.copy_unfrozen());
         doc.history.begin(if area.is_some() { t!("Apply the graph area") } else { t!("Apply the terrain graph") }, doc.dim);
         // An area keeps the ground under it as it was before its first
         // Apply: the result blends into that again.
@@ -385,7 +392,10 @@ impl Applying {
         // simulations' refinement windows around it, made again when the
         // cache let them go (a window of 2,304² of Caldera's erosion takes
         // 15 to 20 s): the cache holds as many as the computer can.
-        let budget = engine.set_cache_budget(apply_budget(engine.cache_budget()));
+        let budget = engine.cache_budget();
+        let most = apply_budget(budget, crate::report::ram_bytes(), crate::memory::room());
+        engine.set_cache_budget(most);
+        let tile_budget = engine.set_tile_budget(Some(apply_tiles(most)));
         let making = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let gauge = Arc::new(Gauge::default());
         let refined = {
@@ -405,7 +415,7 @@ impl Applying {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Applying { rx, cancel, made, gauge, making, refined, shown: Default::default(), timings: Timings::default(), under_from: None, windows, written: 0, phase: Phase::Terrain, started: Instant::now(), engine, compiled, folder, revision, geometry: None, trees: None, notes: Vec::new(), heights, levels: None, over: over && heights, overlay: None, under: None, prepared: None, kept, clip, budget })
+        Ok(Applying { rx, cancel, made, gauge, making, refined, shown: Default::default(), timings: Timings::default(), under_from: None, windows, written: 0, phase: Phase::Terrain, started: Instant::now(), engine, compiled, folder, revision, geometry: None, trees: None, notes: Vec::new(), heights, levels: None, over: over && heights, overlay: None, under: None, prepared: None, kept, clip, budget, tile_budget, before })
     }
 
     /// Stops it: what was written is taken back.
@@ -546,9 +556,15 @@ impl Applying {
             Phase::Villages => {
                 let t = Instant::now();
                 let villages = self.write_villages(doc, lib);
+                // The buildings placed by hand, set on the new land.
+                if let Some(before) = self.before.take() {
+                    let kept = massif_structures::hand::keep_through(&before, &doc.world, doc.dim);
+                    let (buildings, villages) = kept.apply(&mut doc.history.edit(&mut doc.world, 0));
+                    log::info!("terrain apply: {buildings} buildings set on the new land, {villages} villages kept on theirs");
+                }
                 self.timings.villages = t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                let trees = self.write_forest(doc);
+                let trees = self.write_forest(doc, crate::grow_trees::conquest_loaded(blocks.catalogue.as_deref()));
                 self.timings.forest = t.elapsed().as_secs_f64();
                 let t = Instant::now();
                 doc.commit();
@@ -720,7 +736,7 @@ impl Applying {
             .collect();
         let (themes, unread) = massif_structures::village::graph::themes_of(&packs);
         self.notes.extend(unread);
-        let first = massif_core::structures::next_id(&doc.dimension().structures);
+        let first = doc.dimension().next_structure_id();
         let seed = doc.world.meta.seed as u64;
         let laid = {
             let ground = massif_structures::ground::MapGround::new(&doc.world, doc.dim);
@@ -746,8 +762,14 @@ impl Applying {
     /// Output grown with the tree generator (its variants become objects
     /// of an object layer of its own, made again each time), then stood at
     /// their trunks, replacing the trees the graph stood before over the
-    /// part of the map written. Gives how many.
-    fn write_forest(&mut self, doc: &mut Document) -> usize {
+    /// part of the map written; with `conquest`, in the mod's blocks. Gives
+    /// how many.
+    fn write_forest(&mut self, doc: &mut Document, conquest: bool) -> usize {
+        if conquest && self.trees.is_some() {
+            let mut reg = doc.world.registry.clone();
+            crate::populate_ui::conquest_species(&mut reg);
+            doc.history.set_settings(&mut doc.world, None, Some(reg));
+        }
         let points = self.trees.take().map(|p| on_its_ground(&self.compiled, p, &doc.world, doc.dim));
         let made = points.as_ref().map(|p| forest_trees(&self.compiled, p, &doc.world.registry, doc.world.meta.seed as u64));
         let mut forest = (*doc.dimension().forest).clone();
@@ -905,7 +927,7 @@ pub fn forest_trees(c: &Compiled, points: &Points, reg: &massif_core::registry::
         let found = reg.object_layers.iter().position(|l| l.name == label && !l.removed);
         // Its objects: those it had, given the new trees, then more.
         let mut had: Vec<u32> = found.map(|k| reg.object_layers[k].objects.iter().map(|o| o.0).collect()).unwrap_or_default();
-        had.retain(|&o| reg.objects.get(o as usize).is_some_and(|d| d.origin.is_some() || d.source == massif_core::treegen::SOURCE));
+        had.retain(|&o| reg.objects.get(o as usize).is_some_and(|d| d.origin.is_some() || massif_core::treegen::is_grown(&d.source)));
         let mut objects = Vec::with_capacity(defs.len());
         for (k, def) in defs.into_iter().enumerate() {
             match had.get(k) {
@@ -953,15 +975,48 @@ pub fn forest_trees(c: &Compiled, points: &Points, reg: &massif_core::registry::
 
 impl Drop for Applying {
     fn drop(&mut self) {
+        self.engine.set_tile_budget(self.tile_budget);
         self.engine.set_cache_budget(self.budget);
     }
 }
 
 /// The engine's cache budget while Apply runs, in bytes: half the
-/// computer's memory, never less than it had.
-fn apply_budget(had: usize) -> usize {
-    let ram = crate::report::ram_bytes().unwrap_or(0) as usize;
-    had.max(ram / 2)
+/// computer's memory (`ram`), never less than it had; and half of what the
+/// other programs leave now (`room`) when that is less.
+fn apply_budget(had: usize, ram: Option<u64>, room: Option<u64>) -> usize {
+    let most = had.max(ram.unwrap_or(0) as usize / 2);
+    room.map_or(most, |r| most.min((r as usize / 2).max(crate::memory::LEAST_FOR_APPLY)))
+}
+
+/// What the tiles of its nodes may hold of it (`most`): a quarter, but
+/// 2 GB at least (with 1 GB, a sixth more work). A window
+/// of the map reads its own tiles, and the next ones those along its edges;
+/// kept to the end, they filled the whole budget for nothing (a terrain of
+/// 9,088 blocks peaked at 7.9 GB, and at 2.8 GB with 2 GB of tiles, for the
+/// same work).
+fn apply_tiles(most: usize) -> usize {
+    (most / 4).max(2 << 30).min(most)
+}
+
+/// Its tiles take a part of it only, the simulations' windows the rest.
+#[test]
+fn apply_s_tiles_leave_the_simulations_their_room() {
+    assert_eq!(apply_tiles(8 << 30), 2 << 30, "a Mac of 16 GB");
+    assert_eq!(apply_tiles(16 << 30), 4 << 30);
+    assert_eq!(apply_tiles(4 << 30), 2 << 30, "one of 8 GB");
+    assert_eq!(apply_tiles(512 << 20), 512 << 20);
+}
+
+/// Apply's cache follows what the computer has left, not only what it has.
+#[test]
+fn apply_s_cache_leaves_the_others_their_memory() {
+    const GB: u64 = 1 << 30;
+    let of = |ram, room| apply_budget(2 << 30, Some(ram * GB), room) as u64;
+    assert_eq!(of(16, None), 8 * GB, "a Mac");
+    assert_eq!(of(16, Some(15 * GB)), 15 * GB / 2);
+    assert_eq!(of(16, Some(5 * GB)), 5 * GB / 2);
+    assert_eq!(of(8, Some(2 * GB)), GB, "less than it had before");
+    assert_eq!(of(8, Some(0)), crate::memory::LEAST_FOR_APPLY as u64);
 }
 
 /// A window Apply makes: its samples (a square, at `lod`) and the map's
@@ -1155,6 +1210,12 @@ impl TerrainPanel {
     /// What Apply has to do this frame, from the app: started when asked,
     /// written as it comes, said once done. Whether the map changed.
     pub fn tick_apply(&mut self, ctx: &egui::Context, doc: &mut Document, blocks: &crate::blocks::BlockLibrary, lib: Option<&massif_structures::Library>) -> Option<Result<Done, String>> {
+        let conquest = crate::grow_trees::conquest_loaded(blocks.catalogue.as_deref());
+        if self.conquest != conquest {
+            // (Its graph's trees are others, their crowns too.)
+            self.conquest = conquest;
+            self.env_key = None;
+        }
         if self.apply_asked && self.applying.is_none() {
             self.apply_asked = false;
             let graph = self.document();

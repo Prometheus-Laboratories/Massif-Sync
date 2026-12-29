@@ -11,7 +11,7 @@ use massif_core::generate::{GenParams, Landform, generate};
 use massif_core::path::{self, CurveKind, PathPoint, PathSpec};
 
 /// Hills of grass and flowers.
-fn land() -> massif_core::World {
+pub(super) fn land() -> massif_core::World {
     let mut world = generate(&GenParams { tiles_x: 4, tiles_z: 4, landform: Landform::Hills, ..GenParams::default() });
     let cover = |name: &str| world.registry.covers.iter().position(|c| c.name == name).map_or(0, |k| k as u16 + 1);
     let kinds = [cover("Grass"), 0, 0, cover("Flowers"), 0, 0];
@@ -27,11 +27,11 @@ fn land() -> massif_core::World {
 }
 
 /// The route each style is laid along: an S of some 90 blocks.
-const ROUTE: [(f32, f32); 4] = [(0.0, 4.0), (24.0, 26.0), (48.0, 4.0), (78.0, 20.0)];
+pub(super) const ROUTE: [(f32, f32); 4] = [(0.0, 4.0), (24.0, 26.0), (48.0, 4.0), (78.0, 20.0)];
 
 /// Where to lay `route` on `world`: over dry grass, up and down a few
 /// blocks.
-fn site(world: &massif_core::World, route: &[(f32, f32)]) -> (f32, f32) {
+pub(super) fn site(world: &massif_core::World, route: &[(f32, f32)]) -> (f32, f32) {
     let grass = world.registry.terrain_by_name("Grass").map(|t| t.0);
     let at = |x: f32, z: f32| {
         let v = world.dims[0].ground().view(TilePos::containing(x as i32, z as i32))?;
@@ -150,7 +150,7 @@ fn every_style_of_path_up_close() {
 }
 
 /// Step until the path shown is the one laid out, and the views drew it.
-fn settle(h: &mut Harness<'_, MassifApp>) {
+pub(super) fn settle(h: &mut Harness<'_, MassifApp>) {
     let started = std::time::Instant::now();
     loop {
         h.step();
@@ -165,23 +165,23 @@ fn settle(h: &mut Harness<'_, MassifApp>) {
     h.run_steps(4);
 }
 
-fn key(h: &mut Harness<'_, MassifApp>, key: egui::Key) {
+pub(super) fn key(h: &mut Harness<'_, MassifApp>, key: egui::Key) {
     h.event(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
     h.step();
 }
 
-fn turn_wheel(h: &mut Harness<'_, MassifApp>, dy: f32) {
+pub(super) fn turn_wheel(h: &mut Harness<'_, MassifApp>, dy: f32) {
     h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE });
     h.run_steps(20);
 }
 
 /// The blocks of the structures of a map.
-fn laid(world: &massif_core::World) -> Vec<String> {
+pub(super) fn laid(world: &massif_core::World) -> Vec<String> {
     world.dims[0].structures.iter().map(|s| format!("{s:?}")).collect()
 }
 
 /// The 3D view of the large area.
-fn large(app: &MassifApp, kind: crate::layout::EditorKind, area: AreaId) -> &View3d {
+pub(super) fn large(app: &MassifApp, kind: crate::layout::EditorKind, area: AreaId) -> &View3d {
     match app.slots3d.get(&area).copied().unwrap_or(0) {
         _ if kind == crate::layout::EditorKind::Sculpt3d => &app.sculpt3d,
         0 => &app.view3d,
@@ -237,6 +237,10 @@ fn a_path_is_drawn_and_pulled_on_the_map_and_in_3d() {
                 (map.center, map.zoom) = ([at.0, at.1], 11.0);
             }
         }
+        // The game's blocks as read before anything is shown: another test
+        // may read another version of the game at any time from here on, and
+        // this one's be noted again: they are counted, not compared.
+        let noted = crate::true_color::noted();
         settle(&mut h);
         let screen = |h: &Harness<'_, MassifApp>, p: (f32, f32)| {
             let app = h.state();
@@ -327,15 +331,13 @@ fn a_path_is_drawn_and_pulled_on_the_map_and_in_3d() {
         save(&mut h, "4-town");
         eprintln!("{kind:?}: laid away from the frames in {:.1?}", h.state().tools.path_preview.took);
         // Built: the very blocks shown.
-        let read = || crate::true_color::catalogue().map(|c| std::sync::Arc::as_ptr(&c) as usize);
-        let blocks = read();
         let shown = laid(h.state().tools.path_preview.world(&h.state().doc).expect("shown"));
         assert!(!shown.is_empty());
         key(&mut h, egui::Key::Enter);
         settle(&mut h);
         assert!(h.state().tools.road_draft.is_none() && !h.state().tools.path_preview.shows());
-        // (Another test may have read another version of the game meanwhile.)
-        assert!(shown == laid(&h.state().doc.world) || read() != blocks, "{kind:?}: built as shown");
+        // (Unless another test has read another version of the game since.)
+        assert!(shown == laid(&h.state().doc.world) || crate::true_color::noted() != noted, "{kind:?}: built as shown");
         assert_eq!(h.state().doc.history.undo_label(), Some("Path"));
         save(&mut h, "5-built");
         h.state_mut().doc.undo();

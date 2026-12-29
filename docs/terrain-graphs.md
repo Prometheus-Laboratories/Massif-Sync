@@ -291,6 +291,31 @@ wide as **Size** says (at 1 it spans the terrain) and its summit as high as
 **Height** says over **Ground level**, the plain it stands on. Graphs set to
 a collapsed caldera keep the version they have.
 
+#### Landforms made by their drainage
+
+New **Mountain** (version 3), **Peaks** (3) and **Glacial valley** (2) nodes
+start from the water: which way it runs comes first and the heights follow
+from it, so that ridges branch, valleys join on their way down and nothing
+is left without a way out, with no Erosion node after them. Rainfall and rock vary from place to
+place, so that some valleys grow broad at the cost of others, and fans of
+debris die out unevenly at a mountain's foot. **Roughness** lays rock and
+scree over the slopes, down to the block.
+
+- **Mountain**: the Alpine style is hollowed by ice, cirques at the heads of
+  its valleys; Strata alone is not worn by water: it keeps the
+  ledges of version 2.
+- **Peaks**: the summits placed are one mountain, their ridges joined at
+  saddles.
+- **Glacial valley**: with no Height it runs through mountains of its own,
+  under **Shoulders**, with side valleys left hanging, **Moraines** and an
+  **Uneven floor**; through a Height it only takes away.
+
+They are other landscapes than the versions before, so a graph opened keeps
+the nodes it was made with and makes the same terrain; right-click a node ▸
+**Update to the latest version** to take the new one. They are made whole,
+at 1,024 samples a side at most, and kept: changing Height does not make
+them again.
+
 ### SatMap
 
 **SatMap** (in the Colour family) colours the ground as satellite pictures
@@ -739,7 +764,8 @@ Mountain 1 keeps its foot of 1,500 blocks, and Peaks 1 its one summit), a
 setting the new version offers of what the old one fixed starts at the old
 value (an Eroded Massif 2 updated keeps its size of 1,800), and a node whose new
 version no longer has a setting it sets or an input it is given (renamed,
-or gone) keeps its version, which still works. The canvas then says how many
+or gone) keeps its version, which still works, as does one whose new
+version makes another landscape (Mountain 3), taken only when you ask. The canvas then says how many
 nodes were updated, as the relief (and the blocks, and the export) may
 differ. A copy of a Workshop composite follows its package the same way:
 when the package brings a new version of it (Caldera 1.1.0's Size, where 1
@@ -834,9 +860,9 @@ see [Massif for AI agents](ai-tools.md).
   node spaced by its real size so that none overlaps another, the order in
   each layer the one where the fewest wires cross, each node drawn toward
   what it is wired to and put in the layer where its wires are shortest.
-  A wire that crosses several layers runs through reroute points in the
-  gaps between them rather than over the nodes (the points it had before
-  are dropped). A frame is laid out as a block: its nodes inside
+  A wire that crosses several layers keeps off the nodes between with as
+  few reroute points as it takes, two in most graphs, none where nothing
+  is in its way (the points it had before are dropped). A frame is laid out as a block: its nodes inside
   it, the frame fitted round them, placed whole among the rest; a folded
   frame moves as one piece. Nodes wired to nothing wait in rows under the
   rest. With nodes selected only they move; it is one step to undo. A
@@ -865,6 +891,10 @@ mask) when the graph is zoomed in. A node whose **Water** output is
 connected (a Caldera's crater lake, a river's water) draws that water over
 its relief in its thumbnail, and the Map Output's thumbnail draws the water
 its Water input carries, as the viewer and Apply do.
+
+The search forgives typing faults: "erro" or "erosoin" finds Erosion, "mix
+colors" Mix colours. Under three results it adds **Suggestions**, the nodes
+closest to what it found; the Node Library's search does the same.
 
 ![The add-node search of the Generator Graph after typing therm](images/generator-add-node.png)
 
@@ -1098,7 +1128,9 @@ another side stops it too.
   centre to the middle of the basin around it (a crater, a valley's floor)
   and grows the radius to its nearest rim, from the Map Output's heights.
 - At the picture's top right, the settings changed most often are at
-  hand: **Relief** (how much it is exaggerated), **Mask** (the opacity of a
+  hand: **Relief** (how much steeper it is drawn than it is: 1× is true;
+  in 3D a low relief is drawn steeper by itself, and the field says by how
+  much), **Mask** (the opacity of a
   mask over its relief), the **Resolution**, and in 2D the contour lines.
 - Where the viewer looks from, in 2D and in 3D, is kept in the map: it opens
   where it was when the map was saved.
@@ -1153,11 +1185,29 @@ another side stops it too.
   stretches them taller on a larger map; **World range** lays the terrain's height
   range from **Ground from Y** to **Ground to Y** whatever the map's size.
   Graphs made before 1.5.2 keep World range from 0 to 320, a unit a block,
-  and apply as they did. The world's things stay in blocks: the sea level,
+  and apply as they did; an example started from the Node Library is a new
+  graph, in Keep proportions, and so is the home screen's **Alpine range**:
+  on a map smaller than its terrain its range is made up to twice as tall
+  in the graph itself (its **Height**), so that it still reads as mountains
+  while its slopes on the map are those the viewer shows; what replaces the
+  range in the graph keeps its own slopes. A graph saved with Massif 1.5 is
+  laid as it was, until its **Heights** are chosen again: from then on, laid
+  smaller in Keep proportions, its shallow rivers keep their water and its
+  Forests read the map's true slopes, and Massif 1.5 no longer builds it
+  (it says that the graph was made with a newer Massif). World range over a
+  map smaller than the terrain makes slopes steeper than the terrain's, 5.3
+  times for 4,096 blocks over 768, and the 3D viewer draws the relief that
+  steep, as Apply lays it. In Keep proportions the viewer draws the terrain
+  itself, the same whatever the map. Whenever the map changes the slopes or
+  shrinks the relief, a note under Apply says how it will stand (**On this
+  map · Y 70 to 258, slopes 5.3× steeper**), with a click to the other
+  setting, whose tooltip says what it gives; **Heights** in the **Apply**
+  menu shows both. The world's things stay in blocks: the sea level,
   the Map Output's range, volumes, caves, forests and villages. The map's **Apply** menu (the arrow
   beside it) says how much, and its **Terrain** row lays it **At its
   scale** instead: a block of the terrain a block of the map, its square
-  around the map's middle. Forests keep their spacing and villages their
+  around the map's middle; where that square is wider than the map, Apply
+  makes new land there, on a map longer than wide too. Forests keep their spacing and villages their
   size in the map's blocks either way. To place a graph in a part of the
   map, give it a graph area: the terrain is stretched over the area the
   same way. A level whose
@@ -1288,6 +1338,14 @@ of an existing island. The arrow beside **Apply to map** opens the
   output is the layer its setting names (a ground cover or an object
   layer) as a mask, and its **Border** output 1 across the area's border,
   0 at the outline and where the area is whole.
+- In any graph, the **Map** node reads one column of the map for each
+  sample, one a block at most. A coarse picture of a large map is made of a
+  column in so many, and the figures at its bottom left say so (**1 block in
+  64 of the map**); one finer than a block draws the map's blocks larger.
+  A terrain is a square: past the edges of a map longer than wide, and where
+  the map has no land, **Beyond the map** says what is read. **Goes on**
+  carries the land and the water of the map's edge on; **Flat** gives a dry
+  plain at the sea level, as graphs made before this setting keep doing.
 - **Protect** makes a protected area of the selection's shape: every Apply,
   the whole map's and the areas', leaves it as it is, fading into it across
   its border. The protected areas are listed in the Map menu, to delete.

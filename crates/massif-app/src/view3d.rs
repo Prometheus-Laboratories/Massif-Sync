@@ -18,6 +18,7 @@
 //! Tiles are rebuilt only where the world changed, nearest the camera first,
 //! a few at a time in parallel, within a time budget per frame.
 
+use crate::view3d_cells::{CELL, CELLS, ModelCells};
 use crate::doc::Document;
 use crate::map_render::{AutoBiome, ColumnSampler, MapMode, Sample, height_color, slope_color};
 use crate::theme::{self, Icon, Palette};
@@ -63,10 +64,6 @@ const NEAR_HEIGHT: f64 = 1500.0;
 /// edit changed (the others are built away from the frames).
 const NEAR_BUDGET: Duration = Duration::from_millis(8);
 
-/// The closest the orbiting camera comes to the point it turns about, in
-/// blocks: wheeled toward the land, a few blocks over it, whatever the
-/// size of the map.
-const MIN_DISTANCE: f32 = 3.0;
 /// Vertical field of view of the camera.
 const FOV_Y: f32 = 50.0 * std::f32::consts::PI / 180.0;
 /// Walking, Minecraft's (wider: the land is all around).
@@ -237,7 +234,9 @@ pub struct Face {
 
 /// What the top of a column shows and the side of the soil under it: their
 /// colours, the top's own colour before what grows on it (`bare`), and the
-/// blocks they are, for the game's textures.
+/// blocks they are, for the game's textures; `deep_mat` is what the span's
+/// wall is made of under its soil: the rock (`ROCK`), or the one block a
+/// span of kept blocks is all the way down (a trunk), coloured `deep`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Skin {
     pub top: [u8; 3],
@@ -245,6 +244,8 @@ pub struct Skin {
     pub bare: [u8; 3],
     pub top_mat: u16,
     pub soil_mat: u16,
+    pub deep: [u8; 3],
+    pub deep_mat: u16,
 }
 
 impl Skin {
@@ -256,6 +257,8 @@ impl Skin {
             bare: top,
             top_mat: 0,
             soil_mat: 0,
+            deep: soil,
+            deep_mat: ROCK,
         }
     }
 }
@@ -264,6 +267,7 @@ impl Skin {
 #[derive(Debug, Default, Clone)]
 pub struct ChunkFaces {
     pub solid: Vec<Face>,
+    /// The tops, from the lowest up, then the sides (see [`ChunkFaces::lay`]).
     pub water: Vec<Face>,
     /// The floors and ceilings of the caves under the ground, drawn through
     /// it while the X-ray is on.
@@ -272,6 +276,39 @@ pub struct ChunkFaces {
     /// drawn as two crossed (see [`CROSS`]), thinned with distance (see
     /// [`PLANT_FULL`]).
     pub plants: Vec<Face>,
+    /// The blocks that have a model of their own (a mod's leaves, branches,
+    /// slabs; see [`crate::view3d_models`]) as whole cubes, seen from afar,
+    /// and as an instance each of their model, near the eyes: a chunk shows
+    /// the ones or the others.
+    pub cubes: Vec<Face>,
+    pub models: Vec<Face>,
+    /// The plants whose model is among `models`, drawn crossed from afar.
+    pub modelled_plants: Vec<Face>,
+    /// Where those of `cubes`, `models` and `modelled_plants` lie, once in
+    /// the order they do on the graphics card (see [`ChunkFaces::lay`]).
+    cells: Option<Box<ModelCells>>,
+}
+
+impl ChunkFaces {
+    /// Put the water and the blocks with a model of their own in the order
+    /// they are drawn by: done where the chunk is built, away from the frames.
+    fn lay(&mut self) {
+        self.water.sort_by_key(|f| if f.dir == UP { (false, f.y) } else { (true, 0) });
+        if !self.models.is_empty() {
+            ModelCells::sort_cubes(&mut self.cubes);
+            ModelCells::sort_models(&mut self.models);
+            ModelCells::sort_plants(&mut self.modelled_plants);
+            self.cells = Some(Box::new(ModelCells::of(&self.cubes, &self.models, &self.modelled_plants)));
+            for f in self.cubes.iter_mut().filter(|f| f.color[3] == CUBE_LIGHT) {
+                f.dir |= UNSHADED;
+            }
+        }
+    }
+
+    /// How many it holds, but for what the graphics card thins out.
+    fn count(&self) -> usize {
+        self.solid.len() + self.water.len() + self.models.len()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -326,8 +363,11 @@ struct Standing<'a> {
     reg: &'a Registry,
     seed: i64,
     lava: bool,
-    /// The objects of the layers drawn (the structures always are).
+    /// The objects of the layers drawn.
     objects: bool,
+    /// The structures too: everywhere but in the views that read the shape
+    /// of the ground, where they come and go with the objects, as on the map.
+    structures: bool,
     /// The game's colours, in True Colour: the structures' blocks in them.
     truth: Option<&'a crate::true_color::TrueColors>,
 }
@@ -350,6 +390,27 @@ const SHAPED: u8 = 2;
 /// draws flowers, saplings and grass.
 const CROSSED: u32 = u32::MAX - SHAPED as u32;
 
+/// What a block over a column is, when it has a model of its own: this, and
+/// where it is among the area's models (see [`Stood::looks`]); with
+/// [`MODEL_LAID`], a structure's, in place of the ground's top block; with
+/// [`MODEL_PLANT`], a structure's plant, crossed from afar as the covers' are.
+const MODEL: u32 = 0x4000_0000;
+const MODEL_LAID: u32 = 0x2000_0000;
+const MODEL_PLANT: u32 = 0x1000_0000;
+
+/// A block with a model of its own, over the land.
+#[derive(Clone, Copy)]
+struct Modelled {
+    x: i32,
+    y: i32,
+    z: i32,
+    color: [u8; 3],
+    mat: u16,
+    model: crate::view3d_models::Model,
+    /// A structure's plant (see [`MODEL_PLANT`]).
+    plant: bool,
+}
+
 /// A structure's block that is not a whole cube (stairs, a slab, a fence,
 /// a door…): at `(x, y, z)`, its boxes (see [`crate::block_shapes`]),
 /// colour and material.
@@ -371,53 +432,92 @@ struct Stood {
     fine: Vec<Fine>,
     shapes: Vec<Vec<crate::block_shapes::Box16>>,
     /// Where the structures set a block, their air included: no plant of
-    /// a cover stays there, as in the export.
-    taken: std::collections::HashSet<(i32, i32, i32)>,
+    /// a cover stays there, as in the export; and what it is to one on it,
+    /// on ground left wild or not.
+    taken: HashMap<(i32, i32, i32), (massif_core::structures::Ground, bool)>,
+    /// Their highest roof over a column.
+    roofs: HashMap<(i32, i32), i32>,
+    /// The models of the blocks that have one of their own, by [`MODEL`]
+    /// number, and those blocks.
+    looks: Vec<crate::view3d_models::Model>,
+    numbers: HashMap<crate::view3d_models::Model, u32>,
+    models: Vec<Modelled>,
 }
 
 /// A block over a column: its height, colour, material, and what it is
-/// ([`OBJECT`], [`STRUCTURE`], or [`SHAPED`] + its shape's number).
+/// ([`OBJECT`], [`STRUCTURE`], [`SHAPED`] + its shape's number, or
+/// [`MODEL`] + its model's).
 type StoodBlock = (i32, [u8; 3], u16, u32);
 
 /// How a structure's block is drawn: colour, material, shape.
-type StructureLook = ([u8; 3], u16, Option<u32>);
+type StructureLook = ([u8; 3], u16, u32);
 
 /// How a structure's palette entry `k` is drawn: its colour and material,
-/// and its shape (`None`: a whole cube), numbered in `shapes`.
-fn structure_look(st: &massif_core::structures::Structure, k: u16, s: &Standing, base: u32, biome: u16, shapes: &mut Vec<Vec<crate::block_shapes::Box16>>, cat: Option<&massif_assets::Catalogue>) -> StructureLook {
+/// and what it is (see [`StoodBlock`]), its shape or model numbered in
+/// `out`.
+#[allow(clippy::too_many_arguments)]
+fn structure_look(st: &massif_core::structures::Structure, k: u16, s: &Standing, base: u32, biome: u16, out: &mut Stood, cat: Option<&massif_assets::Catalogue>, models: Option<&crate::view3d_models::Models>) -> StructureLook {
     let state = st.palette.get(k as usize).map_or("minecraft:stone", String::as_str);
     let mat = material(base + crate::textures::structure_state(state));
     // The colour of the block in the game, as the atlas has it (its
     // textures take no tint then); a guess without the game's blocks.
     let own = cat.map_or_else(|| st.color(k), |c| crate::textures::structure_color(c, state));
-    let color = match s.truth {
+    // (A crop's own at its age: no biome tints it.)
+    let color = match s.truth.filter(|_| cat.is_none_or(|c| crate::textures::crop_color(c, state).is_none())) {
         Some(t) => t.any_state(state, own, biome, 64).map(|v| v.round().clamp(0.0, 255.0) as u8),
         None => own,
     };
-    if crate::block_shapes::crossed(state, cat) {
-        return (color, mat, Some(CROSSED));
+    // A mod's block, or one of the game's that a mod remodels; the game's
+    // own shapes are drawn as boxes, but for its plants (a crop's four
+    // planes, the grass and flowers as a mod draws them).
+    let shape = crate::block_shapes::shape_of(state);
+    let plant = crate::block_shapes::crossed(state, cat);
+    let boxes = matches!(shape, crate::block_shapes::Shape::Boxes(_)) && state.starts_with("minecraft:");
+    if (plant || !boxes) && let Some(m) = models.and_then(|m| m.of(state)) {
+        let how = if plant { MODEL_PLANT } else { MODEL_LAID };
+        return (color, mat, how | out.look(m));
     }
-    let shape = match crate::block_shapes::shape_of(state) {
-        crate::block_shapes::Shape::Full => None,
-        crate::block_shapes::Shape::Boxes(b) => match shapes.iter().position(|x| *x == b) {
-            Some(i) => Some(i as u32),
+    if plant {
+        return (color, mat, SHAPED as u32 + CROSSED);
+    }
+    let kind = match shape {
+        crate::block_shapes::Shape::Full => STRUCTURE as u32,
+        crate::block_shapes::Shape::Boxes(b) => match out.shapes.iter().position(|x| *x == b) {
+            Some(i) => SHAPED as u32 + i as u32,
             None => {
-                shapes.push(b);
-                Some(shapes.len() as u32 - 1)
+                out.shapes.push(b);
+                SHAPED as u32 + out.shapes.len() as u32 - 1
             }
         },
     };
-    (color, mat, shape)
+    (color, mat, kind)
+}
+
+impl Stood {
+    /// What a block with model `m` is (see [`MODEL`]).
+    fn look(&mut self, m: crate::view3d_models::Model) -> u32 {
+        let next = self.looks.len() as u32;
+        let k = *self.numbers.entry(m).or_insert(next);
+        if k == next {
+            self.looks.push(m);
+        }
+        MODEL | k
+    }
 }
 
 /// The blocks of the objects standing over the `w` × `d` rectangle at
 /// `(x0, z0)`.
 fn object_runs(dim: &Dimension, s: Standing, x0: i32, z0: i32, w: usize, d: usize) -> Stood {
+    runs_with(dim, s, crate::view3d_models::current().as_deref(), x0, z0, w, d)
+}
+
+/// The same with the models of the blocks that have one of their own.
+fn runs_with(dim: &Dimension, s: Standing, models: Option<&crate::view3d_models::Models>, x0: i32, z0: i32, w: usize, d: usize) -> Stood {
     use massif_core::objects::{max_reach, tile_placements};
     let mut out = Stood { runs: vec![Vec::new(); w * d], ..Stood::default() };
     let reg = s.reg;
     let objects = s.objects && reg.object_layers.iter().any(|l| !l.removed && !l.hidden && !l.objects.is_empty());
-    if !objects && dim.structures.is_empty() {
+    if !objects && (dim.structures.is_empty() || !s.structures) {
         return out;
     }
     let bases = object_bases(reg);
@@ -443,17 +543,29 @@ fn object_runs(dim: &Dimension, s: Standing, x0: i32, z0: i32, w: usize, d: usiz
     let cat = crate::true_color::catalogue();
     // The objects' plants (a patch of flowers, a sapling): crossed faces,
     // as the game draws them, by object.
-    let mut crosses: HashMap<u32, Vec<bool>> = HashMap::new();
+    // And those with a model of their own (a mod's leaves, branches…),
+    // turned and mirrored with it: the pieces of a limb lie towards one
+    // side, and those of a tree that stood turned did not meet.
+    let mut kinds: HashMap<(u32, u8, bool), Vec<u32>> = HashMap::new();
     for p in &placed {
         let def = &reg.objects[p.object as usize];
         let base = bases.get(p.object as usize).copied().unwrap_or(0);
         let [bw, bh, bl] = def.size.map(|v| v as i32);
         // A grown tree's roots and root ground, under its foot, go into the
-        // ground only, as in the export: none where a slope falls away.
-        let foot = if def.source == massif_core::treegen::SOURCE { def.anchor[1] as i32 } else { 0 };
+        // ground only, as in the export: none where a slope falls away. The
+        // posts of one that stands on them show there alone.
+        let foot = if massif_core::treegen::is_grown(&def.source) { def.anchor[1] as i32 } else { 0 };
+        let posts = def.source == massif_core::treegen::STANDING;
         // Its fallen leaves and petals, which the view would draw as whole
         // blocks, are left to the game.
-        let crossed = crosses.entry(p.object).or_insert_with(|| def.palette.iter().map(|s| crate::block_shapes::crossed(s, cat.as_deref())).collect());
+        let kinds = kinds.entry((p.object, p.turn & 3, p.mirror)).or_insert_with(|| {
+            let kind = |s: &String| match models.and_then(|m| m.placed(s, p)) {
+                Some(m) => out.look(m),
+                None if crate::block_shapes::crossed(s, cat.as_deref()) => SHAPED as u32 + CROSSED,
+                None => OBJECT as u32,
+            };
+            def.palette.iter().map(kind).collect()
+        });
         let fallen: Vec<bool> = if foot > 0 { def.palette.iter().map(|s| s.starts_with("minecraft:leaf_litter") || s.starts_with("minecraft:pink_petals")).collect() } else { Vec::new() };
         for bz in 0..bl {
             for bx in 0..bw {
@@ -466,8 +578,8 @@ fn object_runs(dim: &Dimension, s: Standing, x0: i32, z0: i32, w: usize, d: usiz
                 let column = &mut blocks[j as usize * w + i as usize];
                 for by in 0..bh {
                     let k = def.at(bx as usize, by as usize, bz as usize);
-                    if k != 0 && (by >= foot || top.is_some_and(|t| y + by < t)) && !fallen.get(k as usize).copied().unwrap_or(false) {
-                        let kind = if crossed.get(k as usize).copied().unwrap_or(false) { SHAPED as u32 + CROSSED } else { OBJECT as u32 };
+                    if k != 0 && (by >= foot || top.is_some_and(|t| (y + by < t) != posts)) && !fallen.get(k as usize).copied().unwrap_or(false) {
+                        let kind = kinds.get(k as usize).copied().unwrap_or(OBJECT as u32);
                         column.push((y + by, def.color(k), material(base + k as u32), kind));
                     }
                 }
@@ -477,13 +589,19 @@ fn object_runs(dim: &Dimension, s: Standing, x0: i32, z0: i32, w: usize, d: usiz
     // The structures placed, over the objects as in the export: their
     // blocks (their air, which carves their halls, is not drawn).
     let structure_base = crate::textures::structure_base(reg);
+    // Their paths and farmland, and what turns those to dirt, over them.
+    let (mut trodden, mut heavy) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let plains = reg.biome_by_id("minecraft:plains").map_or(1, |b| b.0);
-    for st in &dim.structures {
+    for st in dim.structures.iter().filter(|_| s.structures) {
         if st.columns().intersect(&area).is_empty() {
             continue;
         }
         let biome = st.biome.as_deref().and_then(|b| reg.biome_by_id(b)).map_or(plains, |b| b.0);
         let mut looks: Vec<Option<StructureLook>> = vec![None; st.palette.len()];
+        let (wild, sown) = (st.wild_in(area), st.sown());
+        let grounds = st.grounds();
+        let treads: Vec<bool> = st.palette.iter().map(|s| s == "minecraft:dirt_path" || s.starts_with("minecraft:farmland")).collect();
+        let smothers: Vec<bool> = st.palette.iter().map(|s| massif_core::connect::smothers(s)).collect();
         for sec in &st.sections {
             let (sx, sz) = (sec.pos[0] * 16, sec.pos[2] * 16);
             if sx + 16 <= x0 || sx >= x0 + w as i32 || sz + 16 <= z0 || sz >= z0 + d as i32 {
@@ -495,15 +613,42 @@ fn object_runs(dim: &Dimension, s: Standing, x0: i32, z0: i32, w: usize, d: usiz
                 if i < 0 || j < 0 || i >= w as i32 || j >= d as i32 {
                     continue;
                 }
-                out.taken.insert((x, y, z));
+                let c = j as usize * w + i as usize;
+                let ground = grounds.get(k as usize).copied().unwrap_or_default();
+                out.taken.insert((x, y, z), (ground, wild.get(c) == Some(&true)));
+                if ground.roof {
+                    let roof = out.roofs.entry((x, z)).or_insert(y);
+                    *roof = y.max(*roof);
+                }
+                for (which, set) in [(&treads, &mut trodden), (&smothers, &mut heavy)] {
+                    if which.get(k as usize) == Some(&true) {
+                        set.insert((x, y, z));
+                    } else {
+                        set.remove(&(x, y, z));
+                    }
+                }
                 if st.is_air(k) {
                     continue;
                 }
+                // On the ground it leaves wild, a tree standing there keeps
+                // its place among what it sows, as in the export.
+                if wild.get(c) == Some(&true) && sown.get(k as usize) == Some(&true) && blocks[c].iter().any(|b| b.0 == y) {
+                    continue;
+                }
                 let Some(look) = looks.get_mut(k as usize) else { continue };
-                let (color, mat, shape) = *look.get_or_insert_with(|| structure_look(st, k, &s, structure_base, biome, &mut out.shapes, cat.as_deref()));
-                let kind = shape.map_or(STRUCTURE as u32, |n| SHAPED as u32 + n);
-                blocks[j as usize * w + i as usize].push((y, color, mat, kind));
+                let (color, mat, kind) = *look.get_or_insert_with(|| structure_look(st, k, &s, structure_base, biome, &mut out, cat.as_deref(), models));
+                blocks[c].push((y, color, mat, kind));
             }
+        }
+    }
+    // The paths under a solid block are the dirt the game makes of them.
+    if trodden.iter().any(|&(x, y, z)| heavy.contains(&(x, y + 1, z))) {
+        let dirt = "minecraft:dirt";
+        let own = cat.as_deref().map_or([134, 96, 67], |c| crate::textures::structure_color(c, dirt));
+        let color = s.truth.map_or(own, |t| t.any_state(dirt, own, plains, 64).map(|v| v.round().clamp(0.0, 255.0) as u8));
+        let mat = material(structure_base + crate::textures::structure_state(dirt));
+        for &(x, y, z) in trodden.iter().filter(|&&(x, y, z)| heavy.contains(&(x, y + 1, z))) {
+            blocks[(z - z0) as usize * w + (x - x0) as usize].push((y, color, mat, STRUCTURE as u32));
         }
     }
     for (c, column) in blocks.iter_mut().enumerate() {
@@ -511,9 +656,27 @@ fn object_runs(dim: &Dimension, s: Standing, x0: i32, z0: i32, w: usize, d: usiz
         column.reverse();
         column.sort_by_key(|b| b.0);
         column.dedup_by_key(|b| b.0);
+        // The block under a plant drawn on its own takes some of its colour,
+        // as the ground does under the covers' (see `Colors::bare_top`):
+        // what is seen from afar, where so thin a thing is lost.
+        let plant = |kind: u32| kind == SHAPED as u32 + CROSSED || kind >> 30 == 1 && kind & MODEL_PLANT != 0;
+        for k in 1..column.len() {
+            let (y, color, _, kind) = column[k];
+            let under = &mut column[k - 1];
+            if plant(kind) && under.0 + 1 == y && !plant(under.3) {
+                under.1 = std::array::from_fn(|c| (under.1[c] as f32 + (color[c] as f32 - under.1[c] as f32) * 0.42) as u8);
+            }
+        }
         for &(y, color, mat, kind) in column.iter() {
-            if kind >= SHAPED as u32 {
-                let (x, z) = (x0 + (c % w) as i32, z0 + (c / w) as i32);
+            let (x, z) = (x0 + (c % w) as i32, z0 + (c / w) as i32);
+            if kind >> 30 == 1 {
+                let model = out.looks[(kind & (MODEL_PLANT - 1)) as usize];
+                out.models.push(Modelled { x, y, z, color, mat, model, plant: kind & MODEL_PLANT != 0 });
+                // An object's, or a plant, hides nothing of the column.
+                if kind & MODEL_LAID == 0 {
+                    continue;
+                }
+            } else if kind >= SHAPED as u32 {
                 out.fine.push(Fine { x, y, z, shape: kind - SHAPED as u32, color, mat });
                 // A plant stands in the air: no run of the column.
                 if kind - SHAPED as u32 == CROSSED {
@@ -559,7 +722,7 @@ fn smooth_pieces(dim: &Dimension, reg: &Registry, seed: i64, settings: &massif_c
     for c in plan {
         let (i, j) = (c.cell as usize % n, c.cell as usize / n);
         let (x, z) = (cx + i as i32, cz + j as i32);
-        let Some(block) = c.block.or_else(|| surface_block(reg, c.terrain, x, c.y1 - 1, z, seed as u64)) else { continue };
+        let Some(block) = c.block.or_else(|| surface_block(reg, c.terrain, (x, c.y1 - 1, z), (c.y1 - 1) as f32 + c.eighths as f32 / 8.0, seed as u64)) else { continue };
         let f = families.entry(block.0).or_insert_with(|| family(reg.block(block).name(), &known));
         let mut may = massif_core::shapes::usable(
             match c.block {
@@ -592,6 +755,10 @@ fn smooth_pieces(dim: &Dimension, reg: &Registry, seed: i64, settings: &massif_c
         let Some(k) = (a..b).rev().find(|&k| grid.spans[k].color.is_none() && grid.spans[k].y1 == c.y1) else { continue };
         let stands = |s: &CellSpan| piece.replaces && s.y0 == c.y1 && s.color.is_some() && reaching.contains(&s.mat);
         if grid.spans[k + 1..b].iter().any(|s| s.y0 <= piece.y.max(c.y1) && !stands(s)) {
+            continue;
+        }
+        // So does a block with a model of its own (see [`Modelled`]).
+        if (c.y1..=piece.y.max(c.y1)).any(|y| grid.modelled.get(&(x, y, z)).is_some_and(|m| !(piece.replaces && y == c.y1 && reaching.contains(m)))) {
             continue;
         }
         if piece.replaces {
@@ -655,11 +822,20 @@ struct Grid {
     top: Vec<Sample>,
     /// The cover painted on the top of each column; 0: none.
     cover: Vec<u16>,
+    /// The highest span of the land alone, whatever a structure put in its
+    /// place: its bottom, its top, its terrain.
+    land: Vec<(i32, i32, u16)>,
     /// The structures' blocks of other shapes than cubes, and their shapes.
     fine: Vec<Fine>,
     shapes: Vec<Vec<crate::block_shapes::Box16>>,
-    /// Where the structures set a block, their air included.
-    taken: std::collections::HashSet<(i32, i32, i32)>,
+    /// Where the structures set a block, their air included, and their
+    /// highest roof over a column (see [`Stood`]).
+    taken: HashMap<(i32, i32, i32), (massif_core::structures::Ground, bool)>,
+    roofs: HashMap<(i32, i32), i32>,
+    /// The blocks with a model of their own, and where they are, with their
+    /// material (but for the structures' plants, which hide nothing).
+    models: Vec<Modelled>,
+    modelled: HashMap<(i32, i32, i32), u16>,
 }
 
 impl Grid {
@@ -722,6 +898,7 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
                 pool_ends: Vec::with_capacity(w),
                 top: Vec::with_capacity(w),
                 cover: Vec::with_capacity(w),
+                land: Vec::with_capacity(w),
             };
             let mut sp: Vec<Span> = Vec::new();
             let mut fl: Vec<(i32, i32)> = Vec::new();
@@ -733,6 +910,7 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
                 let mut fluid = i32::MIN;
                 let mut top = Sample::EMPTY;
                 let mut cover = 0;
+                let mut land = (0, i32::MIN, 0);
                 if !kept(x, z) {
                     row.ends.push(row.spans.len() as u32);
                     row.water.push(wet);
@@ -740,6 +918,7 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
                     row.pool_ends.push(row.pools.len() as u32);
                     row.top.push(top);
                     row.cover.push(cover);
+                    row.land.push(land);
                     continue;
                 }
                 if let Some(stack) = stacks.get(&TilePos::containing(x, z)) {
@@ -774,7 +953,9 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
                         sp.push(Span { y0: dim.min_y, y1: dim.min_y + 1, terrain: TerrainId(ground.terrain.get(cell)), top: ground.top.get(cell) });
                     }
                     for s in &sp {
-                        let contiguous = row.spans.len() > start && row.spans.last().is_some_and(|l: &CellSpan| l.y1 == s.y0);
+                        // A span is of one terrain: blocks kept as they were
+                        // (a trunk on the ground) stay spans of their own.
+                        let contiguous = row.spans.len() > start && row.spans.last().is_some_and(|l: &CellSpan| l.y1 == s.y0 && l.terrain == s.terrain.0);
                         if contiguous {
                             let last = row.spans.last_mut().expect("checked above");
                             last.y1 = s.y1;
@@ -800,6 +981,7 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
                     }
                     if let Some(t) = sp.last() {
                         cover = stack.surface_cover(cell, t);
+                        land = (t.y0, t.y1, t.terrain.0);
                     }
                 }
                 // The objects over the column, where it is air.
@@ -845,11 +1027,12 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
                 row.pool_ends.push(row.pools.len() as u32);
                 row.top.push(top);
                 row.cover.push(cover);
+                row.land.push(land);
             }
             row
         })
         .collect();
-    let (fine, shapes, taken) = stood.map_or_else(Default::default, |s| (s.fine, s.shapes, s.taken));
+    let (fine, shapes, taken, roofs, models) = stood.map_or_else(Default::default, |s| (s.fine, s.shapes, s.taken, s.roofs, s.models));
     let mut grid = Grid {
         x0,
         z0,
@@ -858,6 +1041,9 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
         fine,
         shapes,
         taken,
+        roofs,
+        modelled: models.iter().filter(|m| !m.plant).map(|m| ((m.x, m.y, m.z), m.mat)).collect(),
+        models,
         offsets: Vec::with_capacity(w * d + 1),
         spans: Vec::with_capacity(rows.iter().map(|r| r.spans.len()).sum()),
         water: Vec::with_capacity(w * d),
@@ -866,6 +1052,7 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
         pool_ends: Vec::with_capacity(w * d + 1),
         top: Vec::with_capacity(w * d),
         cover: Vec::with_capacity(w * d),
+        land: Vec::with_capacity(w * d),
     };
     grid.offsets.push(0);
     grid.pool_ends.push(0);
@@ -880,6 +1067,7 @@ fn compose_some(dim: &Dimension, x0: i32, z0: i32, w: usize, d: usize, mode: Map
         grid.pool_ends.extend(row.pool_ends.iter().map(|e| base + e));
         grid.top.extend(row.top);
         grid.cover.extend(row.cover);
+        grid.land.extend(row.land);
     }
     grid
 }
@@ -895,6 +1083,7 @@ struct GridRow {
     pool_ends: Vec<u32>,
     top: Vec<Sample>,
     cover: Vec<u16>,
+    land: Vec<(i32, i32, u16)>,
 }
 
 /// What chunks are drawn with.
@@ -1011,6 +1200,8 @@ struct Colors<'a> {
     deepslate: [u8; 3],
     /// Picks the exported blocks, so mixed terrains look speckled as they will in the game.
     mat: Materializer<'a>,
+    /// The bottom of the world.
+    min_y: i32,
     seed: u64,
     /// The world's fluid is lava: nothing grows in it.
     lava: bool,
@@ -1018,6 +1209,8 @@ struct Colors<'a> {
     notes: Vec<Option<([u8; 3], f32)>>,
     /// The game's colours, in True Colour (see `true_color`).
     truth: Option<std::sync::Arc<crate::true_color::TrueColors>>,
+    /// The models of the blocks with one of their own.
+    models: Option<std::sync::Arc<crate::view3d_models::Models>>,
 }
 
 impl Colors<'_> {
@@ -1106,12 +1299,18 @@ impl Colors<'_> {
                     top = std::array::from_fn(|c| (top[c] as f32 + (plant[c] as f32 - top[c] as f32) * k) as u8);
                 }
                 let under = if y1 - 2 >= y0 { self.mat.block(&span, x, y1 - 2, z, false) } else { block };
+                // Under the soil, the rock, unless the span is one block all the way down.
+                let wk = self.reg.well_known;
+                // (Never one standing on the floor of the world: that ends in bedrock.)
+                let deep = (y0 > self.min_y && y1 - 4 >= y0).then(|| self.mat.block(&span, x, y1 - 4, z, false)).filter(|&d| d != wk.stone && d != wk.deepslate && d == self.mat.block(&span, x, y0, z, false));
                 Skin {
                     top,
                     soil: self.block(under),
                     bare,
                     top_mat: block.0,
                     soil_mat: under.0,
+                    deep: deep.map_or(self.block(under), |d| self.block(d)),
+                    deep_mat: deep.map_or(ROCK, |d| d.0),
                 }
             }
             MapMode::Height => flat(height_color(y1 as f32, self.sea)),
@@ -1140,7 +1339,7 @@ impl Colors<'_> {
             return None;
         }
         let state = def.plants.get(g.plant)?.0.as_str();
-        if !crate::block_shapes::is_cross(state) {
+        if !crate::block_shapes::is_cross(state) && self.models.as_ref().is_none_or(|m| m.of(state).is_none()) {
             return None;
         }
         if def.soil_only {
@@ -1188,8 +1387,27 @@ impl Colors<'_> {
     }
 }
 
+/// Toward the views' sun.
+pub fn sun() -> Vec3 {
+    Vec3::new(-0.42, 0.82, -0.38).normalize()
+}
+
+/// The light left to a mod's leaves drawn as whole cubes from afar: the mean
+/// of what the blocks around leave their models near the eyes, and of what
+/// shows between their leaves.
+const CUBE_LIGHT: u8 = 190;
+/// Over the direction of such a cube's face: lit alike whichever way it looks.
+const UNSHADED: u8 = 128;
+
 fn rgba(c: [u8; 3], a: u8) -> [u8; 4] {
     [c[0], c[1], c[2], a]
+}
+
+/// The instance of a block of model `m` (see `view3d_models::MODEL_WGSL`):
+/// its number of faces in `len`, its first face in `mat` and `h`, its tint
+/// and its light in `color`.
+fn model_face(x: u8, z: u8, y: i16, first: u32, m: crate::view3d_models::Model, light: u8) -> Face {
+    Face { x, z, dir: 0, len: m.count, y, h: (first >> 16) as i16, color: rgba(m.tint, light), mat: first as u16, pad: 0 }
 }
 
 /// Parts of `[a, b)` not covered by `cover` (sorted, disjoint).
@@ -1319,8 +1537,23 @@ pub struct TileBuild {
 /// world). A cave, an arch, the room under an overhang; between several
 /// caves of a column, its rock counts as air.
 fn air_bits(spans: &[CellSpan], min_y: i32) -> u32 {
-    let (Some(first), Some(last)) = (spans.first(), spans.last()) else { return 0 };
-    let lo = if first.y0 <= min_y { first.y1 } else { min_y };
+    let (Some(mut first), Some(mut last)) = (spans.first(), spans.last()) else { return 0 };
+    // Runs of ground of several terrains, one on the other, are one.
+    let touch = |a: &CellSpan, b: &CellSpan| a.y1 == b.y0 && a.color.is_none() && b.color.is_none();
+    for s in &spans[1..] {
+        if !touch(first, s) {
+            break;
+        }
+        first = s;
+    }
+    let grounded = spans[0].y0 <= min_y;
+    for s in spans.iter().rev().skip(1) {
+        if !touch(s, last) {
+            break;
+        }
+        last = s;
+    }
+    let lo = if grounded { first.y1 } else { min_y };
     let hi = last.y0.max(lo);
     ((lo - min_y).clamp(0, 1023) as u32) << HEIGHT_BITS | ((hi - min_y).clamp(1, 1023) as u32) << 22
 }
@@ -1360,7 +1593,7 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
     let ring = (if style.mode == MapMode::Slope { SLOPE_REACH } else { 1 }).max(if style.water { 2 } else { 1 });
     // With the density shown, the objects step aside for the land's tint.
     let truth = (style.mode == MapMode::TrueColour).then(|| crate::true_color::current(reg));
-    let standing = Standing { reg, seed, lava: style.lava, objects: style.objects && !style.density, truth: truth.as_deref() };
+    let standing = Standing { reg, seed, lava: style.lava, objects: style.objects && !style.density, structures: style.objects || !style.mode.is_analysis(), truth: truth.as_deref() };
     let density = if style.density { object_density(dim, reg, seed, style.lava, cx, cz, n) } else { Vec::new() };
     // A column every `every` blocks: those only, without the objects (their
     // columns are meshed, which a coarse build leaves out), but for the
@@ -1381,10 +1614,12 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
         stone: reg.block(wk.stone).color,
         deepslate: reg.block(wk.deepslate).color,
         mat: Materializer::new(reg, seed, dim.min_y),
+        min_y: dim.min_y,
         seed: seed as u64,
         lava: style.lava,
         notes: note_colors(reg, style.notes),
         truth: truth.clone(),
+        models: crate::view3d_models::current(),
     };
     let (min_y, max_y) = (dim.min_y, dim.max_y);
     let clamp16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -1535,10 +1770,13 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
             let spans = grid.spans(x, z);
             for (k, s) in spans.iter().enumerate() {
                 let skin = tops[j * n + i][k];
-                if k + 1 < spans.len() && s.y1 < max_y {
+                // None between two runs of ground that touch (blocks kept as
+                // they were on the land): they would be hidden.
+                let touch = |a: &CellSpan, b: &CellSpan| a.y1 == b.y0 && a.color.is_none() && b.color.is_none();
+                if k + 1 < spans.len() && s.y1 < max_y && !touch(s, &spans[k + 1]) {
                     out.solid.push(face(i as u8, j as u8, UP, 1, clamp16(s.y1), 1, rgba(skin.top, 255), skin.top_mat));
                 }
-                if s.y0 > min_y {
+                if s.y0 > min_y && (k == 0 || !touch(&spans[k - 1], s)) {
                     let (under, mat) = match s.color {
                         Some(c) => (c.map(|v| (v as f32 * 0.6) as u8), s.mat),
                         None if colors.whole_walls() => (theme_dark(skin.soil), 0),
@@ -1602,7 +1840,7 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
             for &(a, b) in &gaps {
                 let soil = rgba(skin.soil, 255);
                 for (lo, hi, c, mat) in [
-                    (a, b.min(soil_floor), rgba(colors.substrate(a), 255), ROCK),
+                    (a, b.min(soil_floor), rgba(if skin.deep_mat == ROCK { colors.substrate(a) } else { skin.deep }, 255), skin.deep_mat),
                     (a.max(soil_floor), b.min(top_floor), soil, skin.soil_mat),
                     (a.max(top_floor), b, soil, skin.top_mat),
                 ] {
@@ -1649,14 +1887,20 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
     let solid_at = |x: i32, z: i32, y: i32| grid.spans(x, z).iter().any(|s| s.y0 <= y && y < s.y1);
     for &(i, j, y, eighths, color, mat) in &smoothed {
         let (x, z) = (cx + i as i32, cz + j as i32);
-        let c = rgba(color, 255);
-        out.solid.push(face(i as u8, j as u8, part(UP, eighths), 1, clamp16(y), 1, c, mat));
+        // Where the ground it lies on shows what the view colours it by (its
+        // slope, its height, a density, an annotation) rather than its block,
+        // the piece shows the same.
+        let ground = grid.spans(x, z).iter().position(|s| s.y1 == y && s.color.is_none()).map(|k| tops[j * n + i][k]);
+        let (top, top_mat) = ground.filter(|g| g.top_mat == 0).map_or((color, mat), |g| (g.top, 0));
+        let (side, side_mat) = ground.filter(|g| g.soil_mat == 0).map_or((color, mat), |g| (g.soil, 0));
+        let c = rgba(side, 255);
+        out.solid.push(face(i as u8, j as u8, part(UP, eighths), 1, clamp16(y), 1, rgba(top, 255), top_mat));
         for (dir, (dx, dz)) in [(EAST, (1, 0)), (WEST, (-1, 0)), (SOUTH, (0, 1)), (NORTH, (0, -1))] {
             if solid_at(x + dx, z + dz, y) {
                 continue;
             }
             let (fx, fz) = (i as i32 + dx.max(0), j as i32 + dz.max(0));
-            out.solid.push(face(fx as u8, fz as u8, part(dir, eighths), 1, clamp16(y), 1, c, mat));
+            out.solid.push(face(fx as u8, fz as u8, part(dir, eighths), 1, clamp16(y), 1, c, side_mat));
         }
     }
 
@@ -1701,12 +1945,75 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
         }
     }
 
+    // The blocks with a model of their own: near the eyes an instance of it,
+    // left out where blocks stand all around; as a whole cube from afar.
+    let mut cubes: Vec<Face> = Vec::new();
+    for m in &grid.models {
+        let (i, j) = (m.x - cx, m.z - cz);
+        if i < 0 || j < 0 || i >= n as i32 || j >= n as i32 || solid_at(m.x, m.z, m.y) {
+            continue;
+        }
+        // A structure's plant, as the covers': crossed from afar.
+        if m.plant {
+            out.models.push(model_face(i as u8, j as u8, clamp16(m.y), m.model.first_at(m.x, m.y, m.z), m.model, 255));
+            out.modelled_plants.push(face(i as u8, j as u8, CROSS, 1, clamp16(m.y), 1, rgba(m.color, 255), m.mat));
+            continue;
+        }
+        let around = [(UP, (0, 1, 0)), (DOWN, (0, -1, 0)), (EAST, (1, 0, 0)), (WEST, (-1, 0, 0)), (SOUTH, (0, 0, 1)), (NORTH, (0, 0, -1))];
+        let mut hidden = 0;
+        for (dir, (dx, dy, dz)) in around {
+            if grid.modelled.contains_key(&(m.x + dx, m.y + dy, m.z + dz)) || solid_at(m.x + dx, m.z + dz, m.y + dy) {
+                hidden += 1;
+                continue;
+            }
+            let (c, mat) = match m.model.far {
+                Some(c) => (rgba(c, CUBE_LIGHT), 0),
+                None if dir == DOWN => (rgba(m.color.map(|v| (v as f32 * 0.6) as u8), 255), m.mat),
+                None => (rgba(m.color, 255), m.mat),
+            };
+            cubes.push(face((i + dx.max(0)) as u8, (j + dz.max(0)) as u8, dir, 1, clamp16(m.y + dy.max(0)), 1, c, mat));
+        }
+        if hidden < around.len() {
+            // Darker among others, as the light the blocks around leave:
+            // by a half at most, as the game darkens leaves.
+            out.models.push(model_face(i as u8, j as u8, clamp16(m.y), m.model.first_at(m.x, m.y, m.z), m.model, 255 - 12 * hidden as u8));
+        }
+    }
+    // The cubes' faces side by side and alike make one, in a cell.
+    let across = |f: &Face| if matches!(f.dir, EAST | WEST) { f.z } else { f.x };
+    cubes.sort_unstable_by_key(|f| (f.dir, f.y, if matches!(f.dir, EAST | WEST) { f.x } else { f.z }, across(f)));
+    for f in cubes {
+        match out.cubes.last_mut() {
+            Some(l) if across(&f) as i32 % CELL != 0 && (l.dir, l.y, l.color, l.mat) == (f.dir, f.y, f.color, f.mat) && across(l) as u32 + l.len as u32 == across(&f) as u32 && (if matches!(f.dir, EAST | WEST) { l.x == f.x } else { l.z == f.z }) => l.len += 1,
+            _ => out.cubes.push(f),
+        }
+    }
+
     // The plants of the covers on the ground, where the game grows them on
     // the top of the land in the air: two faces crossed over the block,
     // one or two blocks high.
     if matches!(style.mode, MapMode::Terrain | MapMode::TrueColour) {
         let base = crate::textures::structure_base(reg);
         let mut mats: HashMap<String, u16> = HashMap::new();
+        // A mod's plants, and those it remodels, near the eyes.
+        let models = crate::view3d_models::current();
+        let mut looks: HashMap<String, Option<crate::view3d_models::Model>> = HashMap::new();
+        let mut stand = |out: &mut ChunkFaces, state: &str, f: Face| {
+            let look = match looks.get(state) {
+                Some(l) => *l,
+                None => *looks.entry(state.to_owned()).or_insert(models.as_ref().and_then(|m| m.of(state))),
+            };
+            match look {
+                Some(m) => {
+                    out.models.push(model_face(f.x, f.z, f.y, m.first_at(cx + f.x as i32, f.y as i32, cz + f.z as i32), m, 255));
+                    // A mod's own has no cross: its colour is on the ground.
+                    if crate::block_shapes::is_cross(state) {
+                        out.modelled_plants.push(f);
+                    }
+                }
+                None => out.plants.push(f),
+            }
+        };
         for j in 0..n {
             for i in 0..n {
                 let (x, z) = (cx + i as i32, cz + j as i32);
@@ -1714,9 +2021,16 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
                 if grid.cover[c] == 0 || grid.water[c] != i32::MIN || grid.fluid[c] != i32::MIN {
                     continue;
                 }
-                let Some(top) = grid.spans(x, z).last().filter(|s| s.color.is_none()) else { continue };
-                let Some((state, color)) = colors.plant(grid.cover[c], top.terrain, top.y0, top.y1, x, z, &grid.top[c]) else { continue };
-                if solid_at(x, z, top.y1) || grid.taken.contains(&(x, top.y1, z)) {
+                // On the land, or on what a structure put in its place,
+                // where the export keeps the plant.
+                let laid = |y1: i32| grid.taken.get(&(x, y1 - 1, z));
+                let (y0, y1, terrain) = match grid.spans(x, z).last() {
+                    Some(s) if s.color.is_none() => (s.y0, s.y1, s.terrain),
+                    Some(_) if laid(grid.land[c].1).is_some() => grid.land[c],
+                    _ => continue,
+                };
+                let Some((state, color)) = colors.plant(grid.cover[c], terrain, y0, y1, x, z, &grid.top[c]) else { continue };
+                if solid_at(x, z, y1) || grid.taken.contains_key(&(x, y1, z)) || grid.roofs.get(&(x, z)).is_some_and(|&r| y1 < r) || laid(y1).is_some_and(|(g, wild)| !g.holds_wild(state, *wild)) {
                     continue;
                 }
                 let mat = *mats.entry(state.to_owned()).or_insert_with(|| material(base + crate::textures::structure_state(state)));
@@ -1725,17 +2039,17 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
                 // it with its own texture, where there is room (as the
                 // export, which leaves no half alone).
                 if crate::block_shapes::is_double_plant(state) {
-                    if solid_at(x, z, top.y1 + 1) || grid.taken.contains(&(x, top.y1 + 1, z)) {
+                    if solid_at(x, z, y1 + 1) || grid.taken.contains_key(&(x, y1 + 1, z)) {
                         continue;
                     }
                     let name = state.split('[').next().unwrap_or(state);
                     let upper = format!("{name}[half=upper]");
                     let up = *mats.entry(upper.clone()).or_insert_with(|| material(base + crate::textures::structure_state(&upper)));
-                    out.plants.push(face(i as u8, j as u8, CROSS, 1, clamp16(top.y1), 1, color, mat));
-                    out.plants.push(face(i as u8, j as u8, CROSS, 1, clamp16(top.y1 + 1), 1, color, up));
+                    stand(&mut out, state, face(i as u8, j as u8, CROSS, 1, clamp16(y1), 1, color, mat));
+                    stand(&mut out, &upper, face(i as u8, j as u8, CROSS, 1, clamp16(y1 + 1), 1, color, up));
                     continue;
                 }
-                out.plants.push(face(i as u8, j as u8, CROSS, 1, clamp16(top.y1), 1, color, mat));
+                stand(&mut out, state, face(i as u8, j as u8, CROSS, 1, clamp16(y1), 1, color, mat));
             }
         }
     }
@@ -1978,6 +2292,7 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
             }
         }
     }
+    out.lay();
     TileBuild {
         heights,
         colors: column_colors,
@@ -2245,6 +2560,15 @@ fn block_tint(world: vec3<f32>, n: vec3<f32>, d: f32) -> f32 {
     return (1.0 + jitter * 0.09 * (0.4 + 0.6 * near)) * (1.0 - 0.16 * edge * near);
 }
 
+/// The light of a mod's leaves drawn as a whole cube, on its face turned `n`:
+/// `mean` in all, tops a little lighter and sides darker, so that a wood far
+/// off keeps its relief.
+fn leaves_light(n: vec3<f32>, mean: f32) -> f32 {
+    let own = g.fog.z * (0.72 + 0.28 * n.y) + g.fog.w * max(dot(n, g.sun.xyz), 0.0);
+    let top = g.fog.z + g.fog.w * g.sun.y;
+    return pow(mean, 2.2) * (0.6 + 0.5 * own / top);
+}
+
 /// The sky in direction `d`: the horizon colour low, the zenith's high.
 fn sky_color(d: vec3<f32>) -> vec3<f32> {
     let t = clamp(d.y * 1.8 + 0.06, 0.0, 1.0);
@@ -2268,6 +2592,8 @@ struct VertexOut {
     @location(0) color: vec4<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) world: vec3<f32>,
+    // Water: 1. A mod's leaves as a whole cube: -1 (see `UNSHADED`), lit
+    // alike whichever way they look, by the light in their colour's alpha.
     @location(3) water: f32,
     @location(4) @interpolate(flat) mat: u32,
     // A plant's face: where on its texture (repeated each block up).
@@ -2419,7 +2745,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, f: FaceIn) -> VertexOut {
     out.color = f.color;
     out.normal = n;
     out.world = world;
-    out.water = select(0.0, 1.0, WATER);
+    out.water = select(select(0.0, -1.0, (f.xz_dir_len.z & 128u) != 0u), 1.0, WATER);
     out.mat = f.mat.x;
     out.uv = vec2<f32>(u, (1.0 - v) * h);
     return out;
@@ -2477,16 +2803,17 @@ fn game_fragment(in: VertexOut, n: vec3<f32>, d: f32) -> vec4<f32> {
         c = mix(c, cl.rgb, cl.a);
         return vec4<f32>(c, max(tex.a, 0.55));
     }
+    let leaves = in.water < -0.5;
     let layer = face_layer(in.mat, n, in.world.y);
     // Without the game's textures, its colour, block by block.
     var base = to_linear(in.color.rgb) * block_tint(in.world, n, d);
     if (layer != 0u) {
         base = texel(layer, uv, lod).rgb;
         if (n.y > 0.5) {
-            base *= top_tint(in.mat, in.color.rgb) * ground_shade(in.mat, in.world, n);
+            base *= top_tint(in.mat, in.color.rgb) * ground_shade(in.mat, in.world);
         }
     }
-    var c = game_light(base, n, 1.0, d);
+    var c = game_light(base, select(n, vec3<f32>(0.0, 1.0, 0.0), leaves), select(1.0, pow(leaves_light(n, in.color.a), 1.0 / 2.2), leaves), d);
     c = game_marks(c, in.world, n, d);
     let cl = game_clouds(g.eye.xyz, view, d);
     return vec4<f32>(mix(c, cl.rgb, cl.a), in.color.a);
@@ -2550,6 +2877,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         c = mix(c, to_linear(g.mist.rgb), max(f * f * g.mist.w, edge_haze()));
         return vec4<f32>(c, mix(in.color.a, 1.0, 0.55 * fres));
     }
+    let leaves = in.water < -0.5;
+    let lit_n = select(n, vec3<f32>(0.0, 1.0, 0.0), leaves);
+    let light = select(1.0, leaves_light(n, in.color.a), leaves);
     if (TEXTURED) {
         // The views' own light on the game's textures (Settings ▸
         // Graphics): the block's texture, tinted on a top by what grows
@@ -2559,12 +2889,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let view = normalize(in.world - g.eye.xyz);
             var base = texel(layer, turned_uv(in.mat, in.world, n), tex_lod(d, abs(dot(n, view)))).rgb;
             if (n.y > 0.5) {
-                base *= top_tint(in.mat, in.color.rgb) * ground_shade(in.mat, in.world, n);
+                base *= top_tint(in.mat, in.color.rgb) * ground_shade(in.mat, in.world);
             }
-            return vec4<f32>(shade_lit(base, n, d, 1.0), in.color.a);
+            return vec4<f32>(shade_lit(base, lit_n, d, light), in.color.a);
         }
     }
-    let c = shade(in.color.rgb, n, d) * block_tint(in.world, n, d);
+    let c = shade_lit(to_linear(in.color.rgb), lit_n, d, light) * block_tint(in.world, n, d);
     return vec4<f32>(c, in.color.a);
 }
 "#;
@@ -2952,7 +3282,7 @@ fn column_base(col: u32, p: vec3<f32>, world: vec3<f32>, n: vec3<f32>, t: f32, v
     }
     var base = texel(layer, turned_uv(mat, world, n), tex_lod(t, abs(dot(n, view_d)))).rgb;
     if (up) {
-        base *= cover_tint(pair) * ground_shade(mat, world, n);
+        base *= cover_tint(pair) * ground_shade(mat, world);
     }
     return base;
 }
@@ -2971,7 +3301,7 @@ fn far_top(col: u32, xz: vec2<f32>) -> vec3<f32> {
     if (layer == 0u) {
         return top;
     }
-    let shade = ground_shade(mat, vec3<f32>(xz.x, 0.0, xz.y), vec3<f32>(0.0, 1.0, 0.0));
+    let shade = ground_shade(mat, vec3<f32>(xz.x, 0.0, xz.y));
     return pow(texel(layer, vec2<f32>(0.5), 4.0).rgb * cover_tint(pair) * shade, vec3<f32>(1.0 / 2.2));
 }
 
@@ -3410,15 +3740,43 @@ struct Range {
 /// solid faces and water.
 struct GpuChunk {
     slot: u16,
-    solid: Option<Range>,
-    water: Option<Range>,
-    xray: Option<Range>,
-    plants: Option<Range>,
+    /// Its faces of each kind (see [`Renderer3d::arenas`]).
+    ranges: [Option<Range>; KINDS],
     /// How many of its plants, in the order they lie (by [`plant_rank`]),
     /// have a rank under each 64th: the first `plant_share[q]` are those
-    /// the eyes see where q 64ths of them are drawn.
-    plant_share: [u32; 65],
+    /// the eyes see where q 64ths of them are drawn. Then the same of its
+    /// modelled plants, which lie twice in their range: so, then by cell.
+    plant_share: [[u32; 65]; 2],
+    /// Where its blocks with a model of their own are, if it has some.
+    cells: Option<Box<ModelCells>>,
+    /// The heights of its water's tops, from the lowest up, and how many of
+    /// them lie up to each.
+    levels: Box<[(i16, u32)]>,
 }
+
+impl GpuChunk {
+    /// How many of the tops of its water, the first ones, lie under the eyes
+    /// at height `y`: under the top of their block by an eighth, as still
+    /// water does.
+    fn tops_under(&self, y: f64) -> u32 {
+        let k = self.levels.partition_point(|&(top, _)| top as f64 - 0.125 <= y);
+        k.checked_sub(1).map_or(0, |k| self.levels[k].1)
+    }
+}
+
+/// The kinds of faces of a chunk: solid, tops of the water, X-ray, plants,
+/// cubes, models, modelled plants, sides of the water (see [`ChunkFaces`]).
+const KINDS: usize = 8;
+const WATER: usize = 1;
+const PLANTS: usize = 3;
+const CUBES: usize = 4;
+const MODELS: usize = 5;
+const MODELLED_PLANTS: usize = 6;
+const WATER_SIDES: usize = 7;
+
+/// Within this many blocks of the eyes, the cubes of the blocks with a model
+/// of their own are drawn cell by cell, those turned away left out.
+const CUBES_BY_CELL: f64 = 1600.0;
 
 /// Within this many blocks of the eyes every plant is drawn; beyond, a
 /// share falling as the square of the distance, each plant sinking into
@@ -3601,8 +3959,17 @@ pub struct Renderer3d {
     chunk_group: wgpu::BindGroup,
     slot_tiles: Vec<[i32; 2]>,
     free_slots: Vec<u16>,
-    /// The faces of every chunk: solid, then water.
-    arenas: [Vec<Arena>; 4],
+    /// The faces of every chunk: solid, the water's tops, X-ray, plants,
+    /// then the blocks with a model of their own, as cubes, as models, and
+    /// the plants among them, then the water's sides.
+    arenas: [Vec<Arena>; KINDS],
+    /// The models near the eyes: their faces and textures, whose they are,
+    /// and how they are drawn, textured and in the game's look.
+    model_table: crate::view3d_models::ModelTable,
+    models: Option<std::sync::Arc<crate::view3d_models::Models>>,
+    /// The cells of each chunk whose models were drawn last, a bit each.
+    modelled: HashMap<TilePos, u16>,
+    model_pipeline: [wgpu::RenderPipeline; 2],
     terrain: wgpu::Buffer,
     palette: wgpu::Texture,
     /// The blocks of every colour pair (see [`Skin`]).
@@ -3660,7 +4027,7 @@ impl Renderer3d {
             let (game, textured) = (look == Look::Game, look != Look::Flat);
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(format!("const GAME_LOOK: bool = {game};\nconst TEXTURED: bool = {textured};\n{GLOBALS_WGSL}{}{}{body}", massif_render::GROUND_WGSL, crate::textures::LOOK_WGSL))),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(massif_core::shader_texts::made(label, format!("const GAME_LOOK: bool = {game};\nconst TEXTURED: bool = {textured};\n{GLOBALS_WGSL}{}{}{body}", massif_render::GROUND_WGSL, crate::textures::LOOK_WGSL)))),
             })
         };
         // The meshes twice more: solid, and water (its surface a little
@@ -3886,6 +4253,26 @@ impl Renderer3d {
         let water_pipeline = water_shaders.each_ref().map(|m| pipeline("massif 3d water", wgpu::BlendState::ALPHA_BLENDING, false, wgpu::CompareFunction::Greater, None, m));
         let xray_pipeline = mesh_shaders.each_ref().map(|m| pipeline("massif 3d x-ray", wgpu::BlendState::ALPHA_BLENDING, false, wgpu::CompareFunction::Always, None, m));
         let plant_pipeline = plant_shaders.each_ref().map(|m| pipeline("massif 3d plants", wgpu::BlendState::REPLACE, true, wgpu::CompareFunction::Greater, None, m));
+        let model_table = crate::view3d_models::ModelTable::new(device);
+        let model_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("massif 3d models"),
+            bind_group_layouts: &[Some(&layout), Some(&chunk_layout), Some(&look_layout), Some(&model_table.layout)],
+            immediate_size: 0,
+        });
+        let model_pipeline = [Look::Textured, Look::Game].map(|look| {
+            let module = shader("massif 3d models", crate::view3d_models::MODEL_WGSL, look);
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("massif 3d models"),
+                layout: Some(&model_layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_model"), compilation_options: Default::default(), buffers: &buffers },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: depth(true, wgpu::CompareFunction::Greater, Default::default()),
+                multisample,
+                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_model"), compilation_options: Default::default(), targets: &target(wgpu::BlendState::REPLACE) }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
         let trace = |trace_shader: &wgpu::ShaderModule, compare: wgpu::CompareFunction| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("massif 3d tracer"),
             layout: Some(&trace_pipeline_layout),
@@ -4005,7 +4392,11 @@ impl Renderer3d {
             chunk_group,
             slot_tiles: Vec::new(),
             free_slots: Vec::new(),
-            arenas: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            arenas: Default::default(),
+            model_table,
+            models: None,
+            modelled: HashMap::new(),
+            model_pipeline,
             terrain,
             palette,
             pair_mats,
@@ -4353,7 +4744,7 @@ impl Renderer3d {
         slot as u16
     }
 
-    /// Put `faces` in an arena of `kind` (0: solid, 1: water), each carrying
+    /// Put `faces` in an arena of `kind` (see [`KINDS`]), each carrying
     /// `slot`.
     fn place(&mut self, kind: usize, faces: &[Face], slot: u16) -> Option<Range> {
         if faces.is_empty() {
@@ -4367,7 +4758,7 @@ impl Renderer3d {
                 // A new page, twice the last (or as large as these faces).
                 let capacity = arenas.last().map_or(FIRST_ARENA_FACES, |a| (a.capacity * 2).min(ARENA_FACES)).max(count);
                 let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(["massif 3d faces", "massif 3d water faces", "massif 3d x-ray faces", "massif 3d plants"][kind]),
+                    label: Some(["massif 3d faces", "massif 3d water faces", "massif 3d x-ray faces", "massif 3d plants", "massif 3d cubes", "massif 3d models", "massif 3d modelled plants", "massif 3d water sides"][kind]),
                     size: capacity as u64 * size_of::<Face>() as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
@@ -4385,7 +4776,7 @@ impl Renderer3d {
 
     /// Give a chunk's faces and slot back.
     fn free_chunk(&mut self, chunk: GpuChunk) {
-        for (kind, range) in [(0, chunk.solid), (1, chunk.water), (2, chunk.xray), (3, chunk.plants)] {
+        for (kind, range) in chunk.ranges.into_iter().enumerate() {
             if let Some(r) = range {
                 self.arenas[kind][r.page as usize].free.give(r.start, r.count);
             }
@@ -4746,24 +5137,61 @@ impl Renderer3d {
         if let Some(old) = self.chunks.remove(&tile) {
             self.free_chunk(old);
         }
-        if faces.solid.is_empty() && faces.water.is_empty() && faces.xray.is_empty() && faces.plants.is_empty() {
+        let (tops, sides) = faces.water.split_at(faces.water.partition_point(|f| f.dir == UP));
+        let lists = [&faces.solid[..], tops, &faces.xray, &faces.plants, &faces.cubes, &faces.models, &faces.modelled_plants, sides];
+        if lists.iter().all(|l| l.is_empty()) {
             return;
         }
+        let mut levels: Vec<(i16, u32)> = Vec::new();
+        for (k, f) in tops.iter().enumerate() {
+            match levels.last_mut() {
+                Some((y, end)) if *y == f.y => *end = k as u32 + 1,
+                _ => levels.push((f.y, k as u32 + 1)),
+            }
+        }
         let slot = self.take_slot(tile);
-        let solid = self.place(0, &faces.solid, slot);
-        let water = self.place(1, &faces.water, slot);
-        let xray = self.place(2, &faces.xray, slot);
         // The plants by rank, so that the first of them are a share spread
         // over the whole tile (see `render`).
         let rank = |f: &Face| plant_rank(tile.x * TILE_SIZE + f.x as i32, tile.z * TILE_SIZE + f.z as i32);
-        let mut sorted = faces.plants.clone();
-        sorted.sort_by_key(rank);
-        let mut plant_share = [0u32; 65];
-        for (q, share) in plant_share.iter_mut().enumerate() {
-            *share = sorted.partition_point(|f| ((rank(f) >> 26) as usize) < q) as u32;
+        let mut plant_share = [[0u32; 65]; 2];
+        let mut ranges = [None; KINDS];
+        for (kind, list) in lists.into_iter().enumerate() {
+            let mut sorted = Vec::new();
+            let list = match kind {
+                PLANTS | MODELLED_PLANTS => {
+                    sorted.extend_from_slice(list);
+                    sorted.sort_by_key(rank);
+                    for (q, share) in plant_share[(kind == MODELLED_PLANTS) as usize].iter_mut().enumerate() {
+                        *share = sorted.partition_point(|f| ((rank(f) >> 26) as usize) < q) as u32;
+                    }
+                    if kind == MODELLED_PLANTS {
+                        sorted.extend_from_slice(list);
+                    }
+                    &sorted[..]
+                }
+                _ => list,
+            };
+            ranges[kind] = self.place(kind, list, slot);
         }
-        let plants = self.place(3, &sorted, slot);
-        self.chunks.insert(tile, GpuChunk { slot, solid, water, xray, plants, plant_share });
+        self.chunks.insert(tile, GpuChunk { slot, ranges, plant_share, cells: faces.cells.clone(), levels: levels.into() });
+    }
+
+    /// The models of the blocks read: those of another catalogue go, the
+    /// chunks showing cubes until they are built again. Whether they are
+    /// another's.
+    pub fn set_models(&mut self, models: Option<std::sync::Arc<crate::view3d_models::Models>>) -> bool {
+        let id = |m: &Option<std::sync::Arc<crate::view3d_models::Models>>| m.as_ref().map(std::sync::Arc::as_ptr);
+        if id(&models) == id(&self.models) {
+            return false;
+        }
+        self.models = models;
+        self.modelled.clear();
+        for c in self.chunks.values_mut() {
+            if let Some(r) = c.ranges[MODELS].take() {
+                self.arenas[MODELS][r.page as usize].free.give(r.start, r.count);
+            }
+        }
+        true
     }
 
     /// Forget a tile that left the map.
@@ -4776,7 +5204,7 @@ impl Renderer3d {
 
     pub fn clear(&mut self) {
         self.chunks.clear();
-        self.arenas = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        self.arenas = Default::default();
         self.slot_tiles.clear();
         self.free_slots.clear();
         self.tracer = None;
@@ -4785,7 +5213,7 @@ impl Renderer3d {
 
     /// Bytes of GPU memory the terrain takes.
     pub fn bytes(&self) -> u64 {
-        let faces: u64 = self.arenas.iter().flatten().map(|a| a.capacity as u64 * size_of::<Face>() as u64).sum();
+        let faces: u64 = self.arenas.iter().flatten().map(|a| a.capacity as u64 * size_of::<Face>() as u64).sum::<u64>() + self.model_table.bytes();
         [&self.tracer, &self.near, &self.near_next].into_iter().flatten().map(|t| t.bytes).sum::<u64>() + faces + self.chunk_tiles.height() as u64 * SLOT_ROW as u64 * 8
     }
 
@@ -4872,29 +5300,95 @@ impl Renderer3d {
         // The plants of every tile, as far as the land is drawn: of a tile
         // far from the eyes, only the share the eyes see there.
         let (ex, ez) = (globals.eye[0] as f64 + origin.0 as f64, globals.eye[2] as f64 + origin.1 as f64);
-        let plant_count = |t: &TilePos, c: &GpuChunk, r: Range| -> u32 {
+        let away = |t: &TilePos| -> f64 {
             let (x, z) = ((t.x * TILE_SIZE + TILE_SIZE / 2) as f64, (t.z * TILE_SIZE + TILE_SIZE / 2) as f64);
             let half = TILE_SIZE as f64 / 2.0;
-            let d = ((x - ex).abs() - half).max(0.0).hypot(((z - ez).abs() - half).max(0.0));
+            ((x - ex).abs() - half).max(0.0).hypot(((z - ez).abs() - half).max(0.0))
+        };
+        // The models of the chunks near the eyes, in the textured looks.
+        self.model_table.update(&self.device, &self.queue, self.models.as_ref());
+        let look = if self.looks_failed.is_some() { Look::Flat } else { Look::of(globals) };
+        let ey = globals.eye[1] as f64;
+        // As many of them, the nearest first, as the card draws in time:
+        // whichever way the eyes look, so that turning changes none.
+        let eye = [ex, ey, ez];
+        let mut close: Vec<crate::view3d_cells::Close> = Vec::new();
+        if look != Look::Flat {
+            let far = crate::view3d_models::NEAR as f64;
+            let (tx, tz) = ((ex / TILE_SIZE as f64).floor() as i32, (ez / TILE_SIZE as f64).floor() as i32);
+            let reach = (far / TILE_SIZE as f64).ceil() as i32;
+            for t in (tz - reach..=tz + reach).flat_map(|z| (tx - reach..=tx + reach).map(move |x| TilePos::new(x, z))) {
+                let Some(cells) = self.chunks.get(&t).filter(|c| c.ranges[MODELS].is_some()).and_then(|c| c.cells.as_deref()) else { continue };
+                close.extend((0..CELLS).map(|k| (crate::view3d_cells::distance(eye, cells.bounds(&t, k)), cells.faces(k), t, k)).filter(|&(d, faces, ..)| faces > 0 && d < far));
+            }
+        }
+        let close = crate::view3d_cells::within(close, &self.modelled, crate::view3d_cells::MOST_FACES);
+        let mut near: HashMap<TilePos, u16> = HashMap::new();
+        for (_, _, t, k) in &close {
+            *near.entry(*t).or_default() |= 1 << k;
+        }
+        let view_proj = Mat4::from_cols_array_2d(&globals.view_proj);
+        let in_sight = |(lo, hi): ([f64; 3], [f64; 3])| {
+            let from = |p: [f64; 3]| Vec3::new((p[0] - origin.0 as f64) as f32, p[1] as f32, (p[2] - origin.1 as f64) as f32);
+            // The leaves of a cell reach out of it, and out of the ground.
+            in_view(&view_proj, from(lo) - Vec3::splat(2.0), from(hi) + Vec3::splat(2.0))
+        };
+        let plant_count = |t: &TilePos, c: &GpuChunk, r: Range, modelled: bool| -> u32 {
+            let d = away(t);
             let keep = (PLANT_FULL * PLANT_FULL / (d * d).max(1.0)).min(1.0);
             let q = ((keep * 64.0).ceil() as usize).min(64);
-            c.plant_share[q].min(r.count)
+            c.plant_share[modelled as usize][q].min(r.count)
         };
         #[cfg(test)]
-        let plant_count = |t: &TilePos, c: &GpuChunk, r: Range| if NO_PLANTS.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { plant_count(t, c, r) };
-        let runs = |kind: usize| -> Vec<Range> {
-            let mut ranges: Vec<Range> = tiles
-                .iter()
-                .filter_map(|t| self.chunks.get(t).map(|c| (t, c)))
-                .filter_map(|(t, c)| {
-                    let r = [c.solid, c.water, c.xray, c.plants][kind]?;
-                    if kind != 3 {
-                        return Some(r);
+        let plant_count = |t: &TilePos, c: &GpuChunk, r: Range, modelled: bool| if NO_PLANTS.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { plant_count(t, c, r, modelled) };
+        let shown: Vec<(&TilePos, &GpuChunk)> = tiles.iter().filter_map(|t| self.chunks.get(t).map(|c| (t, c))).collect();
+        // `over`: of the water's tops, those over the eyes, or those under.
+        let runs = |kind: usize, over: bool| -> Vec<Range> {
+            let mut ranges: Vec<Range> = Vec::new();
+            for &(t, c) in &shown {
+                let Some(r) = c.ranges[kind] else { continue };
+                let as_models = near.get(t).copied().unwrap_or(0);
+                match (kind, c.cells.as_deref()) {
+                    // The cubes of the cells in sight, turned to the eyes;
+                    // all of a chunk's from far, in fewer calls.
+                    (CUBES, Some(cells)) if as_models != 0 || away(t) < CUBES_BY_CELL => {
+                        let bounds: [_; CELLS] = std::array::from_fn(|k| cells.bounds(t, k));
+                        let shown: [bool; CELLS] = std::array::from_fn(|k| as_models >> k & 1 == 0 && cells.y[k].0 <= cells.y[k].1 && in_sight(bounds[k]));
+                        let mut start = r.start;
+                        for (dir, counts) in cells.cubes.iter().enumerate() {
+                            for (k, &count) in counts.iter().enumerate() {
+                                if count > 0 && shown[k] && crate::view3d_cells::facing(dir, eye, bounds[k]) {
+                                    ranges.push(Range { page: r.page, start, count });
+                                }
+                                start += count;
+                            }
+                        }
                     }
-                    let count = plant_count(t, c, r);
-                    (count > 0).then_some(Range { count, ..r })
-                })
-                .collect();
+                    (MODELLED_PLANTS, Some(cells)) if as_models != 0 => {
+                        let mut start = r.start + r.count / 2;
+                        for (k, &count) in cells.plants.iter().enumerate() {
+                            if count > 0 && as_models >> k & 1 == 0 {
+                                ranges.push(Range { page: r.page, start, count });
+                            }
+                            start += count;
+                        }
+                    }
+                    (PLANTS | MODELLED_PLANTS, _) => {
+                        let count = plant_count(t, c, r, kind == MODELLED_PLANTS);
+                        if count > 0 {
+                            ranges.push(Range { count, ..r });
+                        }
+                    }
+                    (WATER, _) => {
+                        let under = c.tops_under(ey);
+                        let (start, count) = if over { (r.start + under, r.count - under) } else { (r.start, under) };
+                        if count > 0 {
+                            ranges.push(Range { page: r.page, start, count });
+                        }
+                    }
+                    _ => ranges.push(r),
+                }
+            }
             ranges.sort_unstable_by_key(|r| (r.page, r.start));
             let mut runs: Vec<Range> = Vec::with_capacity(ranges.len());
             for r in ranges {
@@ -4905,7 +5399,27 @@ impl Renderer3d {
             }
             runs
         };
-        let draws = [runs(0), runs(1), runs(2), runs(3)];
+        // The plants with the solid faces, before the water. The water is
+        // seen through and hides nothing, so what lies behind goes first,
+        // whatever the order of the tiles: the tops over the eyes, the sides,
+        // then the tops under the eyes. In the order of the tiles, the map's
+        // side showed through the sea in patches.
+        let draws = [(0, false), (CUBES, false), (PLANTS, false), (MODELLED_PLANTS, false), (WATER, true), (WATER_SIDES, false), (WATER, false), (2, false)].map(|(kind, over)| (kind, over, runs(kind, over)));
+        let mut modelled: Vec<(usize, Range)> = Vec::new();
+        // The nearest first: they hide some of the others.
+        for (_, _, t, k) in &close {
+            let Some(c) = self.chunks.get(t) else { continue };
+            let (Some(r), Some(cells)) = (c.ranges[MODELS], c.cells.as_deref()) else { continue };
+            if !in_sight(cells.bounds(t, *k)) {
+                continue;
+            }
+            let mut start = r.start + cells.models[..*k].iter().flatten().sum::<u32>();
+            for (class, &count) in cells.models[*k].iter().enumerate().filter(|(_, n)| **n > 0) {
+                modelled.push((class, Range { page: r.page, start, count }));
+                start += count;
+            }
+        }
+        self.modelled = near;
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(globals));
         let unit = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0];
         let uniform = |tr: &Tracer, hole: [i32; 4]| {
@@ -4993,7 +5507,7 @@ impl Renderer3d {
             pass.set_viewport(0.0, 0.0, shown_region[0] as f32, shown_region[1] as f32, 0.0, 1.0);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(2, &self.look_group, &[]);
-            let look = if self.looks_failed.is_some() { Look::Flat as usize } else { Look::of(globals) as usize };
+            let look = look as usize;
             // The traced ground first, then the meshed chunks, then the
             // water over everything.
             if let Some(tr) = &self.tracer {
@@ -5009,13 +5523,24 @@ impl Renderer3d {
                     pass.draw(0..3, 0..1);
                 }
             }
-            // The plants with the solid faces, before the water.
-            for kind in [0, 3, 1, 2] {
-                let runs = &draws[kind];
+            for &(kind, over, ref runs) in &draws {
+                // The models last of what is solid: what they stand before
+                // is there already, for the water to come over.
+                if kind == WATER && over && !modelled.is_empty() {
+                    pass.set_pipeline(&self.model_pipeline[(look == Look::Game as usize) as usize]);
+                    pass.set_bind_group(1, &self.chunk_group, &[]);
+                    pass.set_bind_group(3, &self.model_table.group, &[]);
+                    for (class, r) in &modelled {
+                        pass.set_vertex_buffer(0, self.arenas[MODELS][r.page as usize].buffer.slice(..));
+                        pass.draw(0..crate::view3d_models::CLASSES[*class] as u32 * 6, r.start..r.start + r.count);
+                    }
+                }
                 if runs.is_empty() {
                     continue;
                 }
-                pass.set_pipeline([&self.opaque_pipeline[look], &self.water_pipeline[look], &self.xray_pipeline[look], &self.plant_pipeline[look]][kind]);
+                let (opaque, plants) = (&self.opaque_pipeline[look], &self.plant_pipeline[look]);
+                let water = &self.water_pipeline[look];
+                pass.set_pipeline([opaque, water, &self.xray_pipeline[look], plants, opaque, opaque, plants, water][kind]);
                 pass.set_bind_group(1, &self.chunk_group, &[]);
                 let mut page = u32::MAX;
                 for r in runs {
@@ -5024,7 +5549,7 @@ impl Renderer3d {
                         pass.set_vertex_buffer(0, self.arenas[kind][page as usize].buffer.slice(..));
                     }
                     // A plant is drawn as two crossed faces.
-                    pass.draw(if kind == 3 { 0..12 } else { 0..6 }, r.start..r.start + r.count);
+                    pass.draw(if matches!(kind, PLANTS | MODELLED_PLANTS) { 0..12 } else { 0..6 }, r.start..r.start + r.count);
                 }
             }
         }
@@ -5052,6 +5577,8 @@ impl Renderer3d {
         }
         target.shown.update(self.copier.as_ref(), &mut encoder);
         self.queue.submit([encoder.finish()]);
+        #[cfg(test)]
+        SUBMITTED.with_borrow_mut(|t| *t = Some(Instant::now()));
     }
 
     /// Wait until the graphics card has drawn what it was given.
@@ -5234,6 +5761,15 @@ impl Camera {
         ]
     }
 
+    /// Seen from the same place the same way, its point `to` blocks ahead.
+    pub fn ahead(&self, to: f64) -> Camera {
+        let eye = self.eye();
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let ahead = [-(cp * sy) as f64, -sp as f64, -(cp * cy) as f64];
+        Camera { target: std::array::from_fn(|i| eye[i] + ahead[i] * to), distance: to as f32, ..*self }
+    }
+
     /// The vertical field of view: wider at a player's eyes (the orbit
     /// camera never comes as close to what it looks at).
     pub fn fov(&self) -> f32 {
@@ -5260,7 +5796,7 @@ impl Camera {
         let aspect = aspect.max(0.01);
         let proj = perspective(fov, aspect, near, far);
         let view = look_at(eye, target, Vec3::Y);
-        let sun = Vec3::new(-0.42, 0.82, -0.38).normalize();
+        let sun = sun();
         let f = (target - eye).normalize();
         let s = f.cross(Vec3::Y).normalize();
         let u = s.cross(f);
@@ -5605,10 +6141,12 @@ fn build_glimpse(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Til
         stone: reg.block(reg.well_known.stone).color,
         deepslate: reg.block(reg.well_known.deepslate).color,
         mat: Materializer::new(reg, seed, dim.min_y),
+        min_y: dim.min_y,
         seed: seed as u64,
         lava: style.lava,
         notes: note_colors(reg, style.notes),
         truth: (style.mode == MapMode::TrueColour).then(|| crate::true_color::current(reg)),
+        models: None,
     };
     let mut pair = |skin: Skin| *index.entry(skin).or_insert_with(|| {
         pairs.push(skin);
@@ -5949,6 +6487,11 @@ pub struct Drive {
     pub fov: f32,
     /// Toward the sun, if it is up.
     pub sun: Option<[f32; 3]>,
+    /// The path tracer's image, shown over the view's own, and how much of
+    /// it (1: it alone).
+    pub traced: Option<(egui::TextureId, f32)>,
+    /// A Timeline is shown: I keeps the player's place in it.
+    pub timeline: bool,
 }
 
 /// The fly speed's bounds, blocks a second, and its first value.
@@ -5966,10 +6509,12 @@ pub struct View3d {
     pub fly_speed: f32,
     pub through_blocks: bool,
     fly_read: Option<u64>,
-    /// The camera where its eyes were last out of solid blocks.
-    free_camera: Option<Camera>,
-    /// The map's generation the eyes were last kept out of its blocks for.
-    kept_for: u64,
+    /// How the camera is being moved, and the trunks near it (see
+    /// [`crate::nav`]); the map (generation, dimension, revision) and
+    /// Spectator the eyes were last looked at for.
+    nav: crate::nav::Nav,
+    trunks: crate::nav_land::Trunks,
+    nav_for: Option<(u64, usize, u64, bool)>,
     /// The near plane drawn closer for blocks near the eyes, for this camera
     /// and generation of the map.
     near_plane: Option<(Camera, u64, Option<f32>)>,
@@ -5977,6 +6522,9 @@ pub struct View3d {
     pub water: bool,
     /// The annotations show (the tools', set every frame).
     pub annotations: bool,
+    /// The linked game's players, drawn over the land (set every frame, see
+    /// `game_players`).
+    pub players: Option<std::sync::Arc<crate::game_players::Shown>>,
     pub camera: Camera,
     /// What it last saw with the Path tool in hand.
     #[cfg(test)]
@@ -6030,7 +6578,12 @@ pub struct View3d {
     /// Asked from the header: look where the map view is, frame the map.
     goto_map: bool,
     frame_map: bool,
-    /// Walking in the view (3D Sculpt's player mode).
+    /// Player: walking in the view asked for (the button, the key), and
+    /// where in the view to come down, else at its middle.
+    pub play: bool,
+    play_at: Option<egui::Pos2>,
+    /// Its tiles were all built once since its renderer was made.
+    whole: bool,
     walk: Option<Walk>,
     /// The caves under the ground drawn through it.
     pub xray: bool,
@@ -6050,16 +6603,8 @@ pub struct View3d {
     /// shown.
     pub shaders: bool,
     shaders_read: bool,
-    /// The turn (yaw, pitch, radians a second) and the move (blocks a
-    /// second) a drag let go while moving leaves the view, dying away; and
-    /// when the drag last moved.
-    spin: [f32; 2],
-    drift: [f64; 2],
-    dragged_at: f64,
-    /// The speed of flying with the keys, eased toward what they ask.
-    fly: [f64; 3],
-    /// Where the view glides to look (a double-click, the map view's place).
-    look_goal: Option<[f64; 3]>,
+    /// Where the view is to go (the map view's place, the whole map).
+    look_goal: Option<Camera>,
     /// Until when the camera counts as moving, and the camera last drawn.
     moving_until: f64,
     last_camera: Option<[f64; 6]>,
@@ -6098,11 +6643,27 @@ pub struct View3d {
 /// workspaces back and forth finds it as it was.
 const HIDDEN_RELEASE: f64 = 20.0;
 
+/// The same for the Render and the Diorama, whose scene of the whole map
+/// takes longer to build again.
+pub const SCENE_RELEASE: f64 = 180.0;
+
+/// Whether a view last shown at `shown_at` has been out of sight for `after`
+/// seconds, to give its memory back, at once when the computer is short of
+/// it. Before that, a frame is asked for when it will have been: an app left
+/// alone draws none by itself.
+pub fn rested(ctx: &egui::Context, shown_at: f64, after: f64) -> bool {
+    let left = after - (ctx.input(|i| i.time) - shown_at);
+    if left >= 0.0 {
+        ctx.request_repaint_after(Duration::from_secs_f64(left + 0.1));
+    }
+    left < 0.0 || crate::memory::short()
+}
+
 /// The studio's sky: one dark grey, the same in both themes.
 const STUDIO_SKY: [u8; 3] = [30, 31, 34];
 
 /// The height of the bar along the bottom of the player's view.
-const BAR_HEIGHT: f32 = 36.0;
+pub const BAR_HEIGHT: f32 = 36.0;
 
 /// What the drawn image's side is, while the camera moves, of the view's
 /// pixels: on a high-density screen, and on another.
@@ -6110,8 +6671,6 @@ const MOVING_SCALE_DENSE: f32 = 0.6;
 const MOVING_SCALE: f32 = 0.8;
 /// How long the camera counts as moving after it last moved, in seconds.
 const STILL_AFTER: f64 = 0.15;
-/// How quickly a drag's leftover turn and move die away (seconds for e).
-const COAST: f32 = 0.09;
 
 /// Walking in the view, as in Minecraft.
 struct Walk {
@@ -6183,15 +6742,15 @@ fn vignette(painter: &egui::Painter, rect: Rect) {
     painter.add(mesh);
 }
 
-/// The ray through screen point `p` of a view `rect` seen by `camera`:
-/// origin and direction in block coordinates.
-fn camera_ray(camera: &Camera, rect: Rect, p: egui::Pos2) -> ([f64; 3], [f64; 3]) {
+/// The ray through screen point `p` of a view `rect` seen by `camera`, its
+/// vertical field of view `fov`: origin and direction in block coordinates.
+fn camera_ray(camera: &Camera, fov: f32, rect: Rect, p: egui::Pos2) -> ([f64; 3], [f64; 3]) {
     let eye = camera.eye();
     let t = camera.target;
     let f = Vec3::new((t[0] - eye[0]) as f32, (t[1] - eye[1]) as f32, (t[2] - eye[2]) as f32).normalize();
     let s = f.cross(Vec3::Y).normalize();
     let u = s.cross(f);
-    let half = (camera.fov() * 0.5).tan();
+    let half = (fov * 0.5).tan();
     let aspect = rect.width() / rect.height().max(1.0);
     let nx = (p.x - rect.center().x) / (rect.width() * 0.5);
     let ny = -(p.y - rect.center().y) / (rect.height() * 0.5);
@@ -6235,6 +6794,7 @@ impl Default for View3d {
             mode: MapMode::Terrain,
             water: true,
             annotations: true,
+            players: None,
             camera: Camera::default(),
             #[cfg(test)]
             seen: None,
@@ -6264,6 +6824,9 @@ impl Default for View3d {
             frame: None,
             goto_map: false,
             frame_map: false,
+            play: false,
+            play_at: None,
+            whole: false,
             walk: None,
             xray: false,
             objects: true,
@@ -6273,17 +6836,14 @@ impl Default for View3d {
             fly_speed: FLY_SPEED,
             through_blocks: false,
             fly_read: None,
-            free_camera: None,
-            kept_for: u64::MAX,
+            nav: Default::default(),
+            trunks: Default::default(),
+            nav_for: None,
             near_plane: None,
             studio_read: false,
             density: false,
             shaders: false,
             shaders_read: false,
-            spin: [0.0; 2],
-            drift: [0.0; 2],
-            dragged_at: 0.0,
-            fly: [0.0; 3],
             look_goal: None,
             moving_until: 0.0,
             changed_at: 0.0,
@@ -6299,6 +6859,28 @@ impl Default for View3d {
             glimpse_at: None,
             shape_for: None,
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When a 3D view last gave a frame to the graphics card.
+    static SUBMITTED: std::cell::RefCell<Option<Instant>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl View3d {
+    /// Wait for the frame given last: how long the graphics card took over
+    /// it, in ms (none if the view drew none).
+    pub fn wait_frame(&self) -> Option<f64> {
+        let at = SUBMITTED.with_borrow_mut(Option::take)?;
+        self.renderer.as_ref()?.wait();
+        Some(at.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Draw again though nothing changed.
+    pub fn draw_again(&mut self) {
+        self.needs_render = true;
     }
 }
 
@@ -6332,58 +6914,101 @@ impl View3d {
         if self.walk.is_some() || self.xray { massif_core::compose::Caves::All } else { massif_core::compose::Caves::Openings }
     }
 
-    pub fn header(&mut self, ui: &mut Ui) {
-        let narrow = ui.available_width() < 480.0;
-        crate::map_view::mode_selector(ui, &mut self.mode, narrow, "3d mode");
-        ui.separator();
-        ui.toggle_value(&mut self.water, theme::glyph(Icon::Waves).to_string())
-            .on_hover_text(tr!("Show water"));
-        ui.toggle_value(&mut self.xray, theme::glyph(Icon::ScanEye).to_string())
-            .on_hover_text(tr!("X-ray: the caves under the ground drawn through it, warm near the surface, cold deep down"));
-        ui.toggle_value(self.objects_mut(), theme::glyph(Icon::TreePine).to_string())
-            .on_hover_text(tr!("Objects: the trees, bushes and rocks of the layers, shown or hidden"));
-        ui.toggle_value(&mut self.density, theme::glyph(Icon::Grid3x3).to_string())
-            .on_hover_text(tr!("Density: the land coloured by how many objects its layers will place, from few (blue) to many (red); the objects step aside meanwhile"));
-        let id = egui::Id::unique("3d view shaders");
+    /// The modes and what is shown, in the area's header, fitted to its room
+    /// (see `header_fit`): `spawn`, the spawn point's pin, on the map too;
+    /// with `sculpt`, the way to 3D Sculpt last. Whether that was clicked.
+    pub fn header(&mut self, ui: &mut Ui, spawn: &mut bool, sculpt: bool) -> bool {
+        use crate::header_fit as fit;
+        let ctx = ui.ctx().clone();
+        let (shaders, studio) = (egui::Id::unique("3d view shaders"), egui::Id::unique("3d view studio"));
         if !self.shaders_read {
-            self.shaders = ui.ctx().data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(false);
+            self.shaders = ctx.data_mut(|d| d.get_persisted::<bool>(shaders)).unwrap_or(false);
             self.shaders_read = true;
         }
-        if ui
-            .toggle_value(&mut self.shaders, theme::glyph(Icon::SunMedium).to_string())
-            .on_hover_text(tr!("Shaders: the look of a shader pack, with the sun's shadows, shade in the corners and softer colours"))
-            .changed()
-        {
-            ui.ctx().data_mut(|d| d.insert_persisted(id, self.shaders));
-            self.needs_render = true;
-        }
-        let id = egui::Id::unique("3d view studio");
         if !self.studio_read {
-            self.studio = ui.ctx().data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(false);
+            self.studio = ctx.data_mut(|d| d.get_persisted::<bool>(studio)).unwrap_or(false);
             self.studio_read = true;
         }
-        if ui
-            .toggle_value(&mut self.studio, theme::glyph(Icon::Aperture).to_string())
-            .on_hover_text(tr!("Studio: a plain dark sky, without fog, clouds or shaders, and the land's surface alone, without the map's sides"))
-            .changed()
-        {
-            ui.ctx().data_mut(|d| d.insert_persisted(id, self.studio));
-            self.needs_render = true;
+        let icons = [Icon::PersonStanding, Icon::Waves, Icon::ScanEye, Icon::TreePine, Icon::Grid3x3, Icon::MapPinHouse, Icon::SunMedium, Icon::Aperture, Icon::Crosshair, Icon::Rotate3d];
+        let mut widths = icons.map(|i| fit::icon(ui, i)).to_vec();
+        // Player and Sculpt by their names too, when there is room for them.
+        widths[0] = fit::separator(ui) + crate::panels::player_width(ui, false);
+        let player_named = fit::whole(ui, &widths);
+        if !player_named {
+            widths[0] = fit::separator(ui) + crate::panels::player_width(ui, true);
         }
-        if ui
-            .small_button(theme::glyph(Icon::Crosshair).to_string())
-            .on_hover_text(tr!("Look at the middle of the map view"))
-            .clicked()
-        {
-            self.goto_map = true;
+        let named = theme::with_icon(Icon::Pickaxe, tr!("Sculpt"));
+        let mut long = widths.clone();
+        long.push(fit::separator(ui) + fit::button(ui, &named));
+        let long = sculpt && fit::whole(ui, &long);
+        let sculpt_text = if long { named } else { theme::glyph(Icon::Pickaxe).to_string() };
+        if sculpt {
+            widths.push(fit::separator(ui) + fit::button(ui, &sculpt_text));
         }
-        if ui
-            .small_button(theme::glyph(Icon::Rotate3d).to_string())
-            .on_hover_text(tr!("Show the whole map"))
-            .clicked()
-        {
-            self.frame_map = true;
-        }
+        let mut mode = self.mode;
+        let mut clicked = false;
+        fit::header(ui, &mut mode, "3d mode", &widths, |ui, k, menu| {
+            if (k == 0 || k == icons.len()) && !menu {
+                ui.separator();
+            }
+            let glyph = icons.get(k).map(|&i| theme::glyph(i).to_string()).unwrap_or_default();
+            match k {
+                0 => crate::panels::player_chip(ui, &mut self.play, !menu && !player_named),
+                1 => {
+                    ui.toggle_value(&mut self.water, glyph).on_hover_text(tr!("Show water"));
+                }
+                2 => {
+                    ui.toggle_value(&mut self.xray, glyph).on_hover_text(tr!("X-ray: the caves under the ground drawn through it, warm near the surface, cold deep down"));
+                }
+                3 => {
+                    ui.toggle_value(self.objects_mut(), glyph).on_hover_text(tr!("Objects: the trees, bushes and rocks of the layers, shown or hidden"));
+                }
+                4 => {
+                    ui.toggle_value(&mut self.density, glyph)
+                        .on_hover_text(tr!("Density: the land coloured by how many objects its layers will place, from few (blue) to many (red); the objects step aside meanwhile"));
+                }
+                5 => {
+                    ui.toggle_value(spawn, glyph).on_hover_text(tr!("The spawn point's pin, on the map and in 3D"));
+                }
+                6 => {
+                    if ui.toggle_value(&mut self.shaders, glyph).on_hover_text(tr!("Shaders: the look of a shader pack, with the sun's shadows, shade in the corners and softer colours")).changed() {
+                        ctx.data_mut(|d| d.insert_persisted(shaders, self.shaders));
+                        self.needs_render = true;
+                    }
+                }
+                7 => {
+                    if ui.toggle_value(&mut self.studio, glyph).on_hover_text(tr!("Studio: a plain dark sky, without fog, clouds or shaders, and the land's surface alone, without the map's sides")).changed() {
+                        ctx.data_mut(|d| d.insert_persisted(studio, self.studio));
+                        self.needs_render = true;
+                    }
+                }
+                8 => {
+                    if ui.small_button(glyph).on_hover_text(tr!("Look at the middle of the map view")).clicked() {
+                        self.goto_map = true;
+                    }
+                }
+                9 => {
+                    if ui.small_button(glyph).on_hover_text(tr!("Show the whole map")).clicked() {
+                        self.frame_map = true;
+                    }
+                }
+                _ => {
+                    if ui.button(sculpt_text.as_str()).on_hover_text(tr!("Build and dig in 3D: the 3D Sculpt workspace")).clicked() {
+                        clicked = true;
+                        if menu {
+                            ui.close();
+                        }
+                    }
+                }
+            }
+        });
+        self.mode = mode;
+        clicked
+    }
+
+    /// The whole map in view, from the next frame on.
+    pub fn show_all(&mut self) {
+        self.frame_map = true;
     }
 
     /// No pages of every block around the eyes: their faces gone, the grid
@@ -6474,7 +7099,7 @@ impl View3d {
                 if n.stale.contains(t) {
                     continue;
                 }
-                n.built.insert(*t, b.faces.solid.len() + b.faces.water.len());
+                n.built.insert(*t, b.faces.count());
                 built_any = true;
             }
         }
@@ -6497,7 +7122,7 @@ impl View3d {
                         renderer.upload_near_columns(t, &packed, next);
                         renderer.upload(t, &b.faces);
                         let n = if next { self.near_next.as_mut() } else { self.near.as_mut() }.expect("listed above");
-                        n.built.insert(t, b.faces.solid.len() + b.faces.water.len());
+                        n.built.insert(t, b.faces.count());
                         n.stale.remove(&t);
                         built_any = true;
                     }
@@ -6581,10 +7206,10 @@ impl View3d {
         if self.builder.take().is_some() {
             log::info!("3D view out of sight: its tile building stopped");
         }
-        let now = ctx.input(|i| i.time);
-        if self.renderer.is_some() && now - self.shown_at > HIDDEN_RELEASE {
+        if self.renderer.is_some() && rested(ctx, self.shown_at, HIDDEN_RELEASE) {
             log::info!("3D view out of sight for {HIDDEN_RELEASE} s: {} tiles and {} MB of the graphics card given back", self.tiles.len(), self.gpu_bytes() / 1_000_000);
             self.drop_renderer();
+            crate::memory::freed();
         }
     }
 
@@ -6593,6 +7218,7 @@ impl View3d {
     /// it everything again, the blocks' colours and textures included.
     fn drop_renderer(&mut self) {
         self.renderer = None;
+        self.whole = false;
         self.tiles.clear();
         self.near = None;
         self.near_next = None;
@@ -6624,6 +7250,13 @@ impl View3d {
     #[cfg(test)]
     pub fn brush_frame(&self) -> Option<massif_core::voxel::Frame> {
         self.frame
+    }
+
+    /// How long the last tiles took no longer written over the view: two
+    /// pictures of it then differ by the map alone.
+    #[cfg(test)]
+    pub fn forget_timing(&mut self) {
+        self.build_ms = 0.0;
     }
 
     /// The last rendered image, read back from the GPU.
@@ -6763,7 +7396,6 @@ impl View3d {
     }
 
     /// Whether the view holds the mouse.
-    #[cfg(test)]
     pub fn captured(&self) -> bool {
         self.walk.as_ref().is_some_and(|w| w.captured)
     }
@@ -6816,8 +7448,24 @@ impl View3d {
         }
     }
 
-    /// Come down into the map where the middle of the view looks, as a
-    /// player: on the ground there, before a wall, under a roof.
+    /// Whether someone walks in the view.
+    pub fn walking(&self) -> bool {
+        self.walk.is_some()
+    }
+
+    /// Whether its own image shows the map (every tile of a first build in).
+    pub fn shown_whole(&self) -> bool {
+        self.whole
+    }
+
+    /// The player gone, without a move of the camera, the mouse given back.
+    pub fn leave_player(&mut self, ctx: &egui::Context) {
+        self.play = false;
+        if self.walk.take().is_some_and(|w| w.captured) {
+            hold_mouse(ctx, false);
+        }
+    }
+
     /// Walking as a ghost, through the ground, for tests.
     #[cfg(test)]
     pub fn ghost_for_tests(&mut self) {
@@ -6826,21 +7474,19 @@ impl View3d {
         }
     }
 
-    fn start_walking(&mut self, doc: &Document, rect: Rect) {
-        let (o, d) = self.ray(rect, rect.center());
+    /// Come down into the map where the view looks at `at`, as a player: on
+    /// the ground there, on a roof, before a wall. `take`: the view takes
+    /// the mouse at once (3D Sculpt waits for a click: its cursor works).
+    fn start_walking(&mut self, ctx: &egui::Context, doc: &Document, rect: Rect, at: egui::Pos2, take: bool) {
+        let (o, d) = self.ray(rect, at);
         let dim = doc.dimension();
-        let mut blocks = crate::player::MapBlocks::new(dim);
-        let feet = match massif_core::voxel::raycast_out(dim, o, d, 100_000.0) {
-            Some(hit) => {
-                let (n, p) = (hit.normal, hit.point);
-                let y = if n.1 < 0 { p[1] - crate::player::HEIGHT - 0.05 } else { p[1] + 0.02 };
-                Some([p[0] + n.0 as f64 * 0.35, y, p[2] + n.2 as f64 * 0.35])
-            }
-            None => {
-                let (x, z) = (self.camera.target[0], self.camera.target[2]);
-                blocks.top(x.floor() as i32, z.floor() as i32).map(|y| [x, y as f64, z])
-            }
-        };
+        let feet = crate::player_land::landing(dim, o, d).or_else(|| {
+            let (x, z) = (self.camera.target[0], self.camera.target[2]);
+            crate::player::MapBlocks::new(dim).top(x.floor() as i32, z.floor() as i32).map(|y| [x, y as f64, z])
+        });
+        if take {
+            hold_mouse(ctx, true);
+        }
         let mut player = crate::player::Player::new(feet.unwrap_or(self.camera.target));
         // Over nothing, flying.
         player.flying = feet.is_none();
@@ -6848,9 +7494,9 @@ impl View3d {
         self.camera.pitch = 0.15;
         self.walk = Some(Walk {
             player,
-            captured: false,
-            swallow: false,
-            anchor: None,
+            captured: take,
+            swallow: take,
+            anchor: take.then_some(at),
             pinned: None,
             raw: None,
             raw_delta: egui::Vec2::ZERO,
@@ -6868,13 +7514,10 @@ impl View3d {
             hold_mouse(ctx, false);
         }
         let eye = walk.player.eye();
-        let (sy, cy) = self.camera.yaw.sin_cos();
-        let (sp, cp) = self.camera.pitch.sin_cos();
-        let ahead = [-(cp * sy) as f64, -sp as f64, -(cp * cy) as f64];
+        let ahead = self.camera.ahead(1.0).target;
+        let ahead: [f64; 3] = std::array::from_fn(|i| ahead[i] - self.camera.eye()[i]);
         let to = massif_core::voxel::raycast_out(doc.dimension(), eye, ahead, 256.0).map_or(32.0, |h| h.distance).clamp(8.0, 256.0);
-        self.camera.pitch = self.camera.pitch.clamp(-1.2, 1.55);
-        self.camera.distance = to as f32;
-        self.camera.target = [eye[0] + ahead[0] * to, eye[1] + ahead[1] * to, eye[2] + ahead[2] * to];
+        self.camera = self.camera.ahead(to);
     }
 
     /// A frame of walking: the mouse taken and given back, looking around,
@@ -6884,10 +7527,17 @@ impl View3d {
     /// Ctrl moves it, the middle one with Ctrl sizes the brush, the wheel
     /// sets the speed of flight; a click lends the view the mouse, as in
     /// the game.
-    fn walk_ui(&mut self, ui: &Ui, response: &egui::Response, doc: &Document, tools: &mut ToolState, rect: Rect) {
+    ///
+    /// Outside 3D Sculpt (`sculpt`), the buttons shape nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_ui(&mut self, ui: &Ui, response: &egui::Response, doc: &Document, tools: &mut ToolState, rect: Rect, sculpt: bool) {
         profiling::scope!("3D view: walking");
-        let Some(walk) = &mut self.walk else { return };
+        let (lens, objects) = (self.lens(), self.objects_on());
         let ctx = ui.ctx().clone();
+        let Some(walk) = &mut self.walk else { return };
+        if objects && !walk.player.ghost {
+            self.trunks.follow(doc, walk.player.eye(), &ctx);
+        }
         walk.pass = ctx.cumulative_pass_nr();
         // Read before the input is locked: `peek` locks the context itself,
         // and a lock taken inside another freezes the app as soon as a
@@ -6927,7 +7577,7 @@ impl View3d {
             && ctrl
             && let Some(p) = pressed_at(PointerButton::Primary).or_else(|| pressed_at(PointerButton::Secondary))
         {
-            let (o, d) = camera_ray(&camera, rect, p);
+            let (o, d) = camera_ray(&camera, lens, rect, p);
             walk.pivot = Some(match cast(doc.dimension(), o, d, 4096.0) {
                 Some(hit) => hit.point,
                 None => [o[0] + d[0] * 32.0, o[1] + d[1] * 32.0, o[2] + d[2] * 32.0],
@@ -6970,12 +7620,12 @@ impl View3d {
             let d = response.drag_delta();
             let eye = walk.player.eye();
             let far = walk.pivot.map_or(32.0, |p| ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt()).max(4.0);
-            let k = far * 2.0 * (camera.fov() as f64 * 0.5).tan() / rect.height().max(1.0) as f64;
+            let k = far * 2.0 * (lens as f64 * 0.5).tan() / rect.height().max(1.0) as f64;
             let [_, s, u] = basis(self.camera.yaw, self.camera.pitch);
             let to = std::array::from_fn(|i| eye[i] - s[i] * d.x as f64 * k + u[i] * d.y as f64 * k);
             put_eyes(walk, to);
         }
-        if free && ctrl && response.dragged_by(PointerButton::Middle) {
+        if sculpt && free && ctrl && response.dragged_by(PointerButton::Middle) {
             // The brush's size, sideways (as wide as the tool goes in 3D).
             use crate::tools::Use3d;
             // (Raise / Lower, wider, raises open land as on the map.)
@@ -6996,11 +7646,11 @@ impl View3d {
             walk.captured = false;
             hold_mouse(&ctx, false);
         }
-        if free && !ctrl && response.clicked_by(PointerButton::Middle) {
+        if sculpt && free && !ctrl && response.clicked_by(PointerButton::Middle) {
             // Pick block: the terrain under the cursor becomes the one
             // painted.
             if let Some(p) = response.interact_pointer_pos() {
-                let (o, d) = camera_ray(&camera, rect, p);
+                let (o, d) = camera_ray(&camera, lens, rect, p);
                 if let Some(hit) = cast(doc.dimension(), o, d, 4096.0)
                     && let Some(probe) = crate::tools::probe(doc, hit.block.0, hit.block.2)
                 {
@@ -7084,8 +7734,11 @@ impl View3d {
         if walk.frame != frame {
             walk.frame = frame;
             walk.player.fly_speed = tools.sculpt.fly_speed as f64;
-            let mut blocks = crate::player::MapBlocks::new(doc.dimension());
-            walk.player.step(&mut blocks, keys, self.camera.yaw, dt);
+            let mut land = crate::player_land::PlayerLand::new(doc.dimension(), objects.then_some(&self.trunks));
+            if !walk.player.ghost {
+                walk.player.feet = land.beside_trunk(walk.player.feet);
+            }
+            walk.player.step(&mut land, keys, self.camera.yaw, dt);
         }
         // The camera at the eyes, looking just ahead.
         let eye = walk.player.eye();
@@ -7101,7 +7754,8 @@ impl View3d {
     /// Over the player's view: the game's crosshair while the view holds
     /// the mouse, and along the bottom, as in Axiom's editor, what the
     /// buttons and keys do, how the player moves and the speed of flight.
-    fn player_bar(&mut self, ui: &mut Ui, rect: Rect, tools: &mut ToolState, back: Option<&str>, inside: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn player_bar(&mut self, ui: &mut Ui, rect: Rect, tools: &mut ToolState, back: Option<&str>, inside: bool, sculpt: bool) {
         use crate::player::Motion;
         use crate::tools::Use3d;
         let Some(walk) = &mut self.walk else { return };
@@ -7134,9 +7788,13 @@ impl View3d {
             Use3d::Click => (Some(name), None),
             Use3d::Brush => (Some(name), Some(tr!("Inverse"))),
         };
+        // Only 3D Sculpt works with its tool; elsewhere one walks.
+        let (tool, inverse) = if sculpt { (tool, inverse) } else { (None, None) };
+        let keep = self.drive.is_some_and(|d| d.timeline);
+        let leave_key = crate::keymap::get().label(crate::keymap::Action::Player);
         let ghost_key = crate::keymap::get().label(crate::keymap::Action::Ghost);
         let ghost_hint = (walk.player.ghost, ghost_key.as_deref());
-        let map_only = tool.is_none().then(|| tr!("{name}: on the map only", name));
+        let map_only = (sculpt && tool.is_none()).then(|| tr!("{name}: on the map only", name));
         let mut hints: Vec<(&str, &str)> = Vec::new();
         if walk.captured {
             if let Some(tool) = tool {
@@ -7150,6 +7808,20 @@ impl View3d {
                 hints.push((key, if on { tr!("Leave Ghost") } else { tr!("Ghost: through the ground") }));
             }
             hints.push(("Esc", tr!("Free the mouse")));
+            if keep {
+                hints.push(("I", tr!("Keyframe here")));
+            }
+            if let Some(key) = &leave_key {
+                hints.push((key, tr!("Leave Player")));
+            }
+        } else if !sculpt {
+            hints.extend([(tr!("Click"), tr!("Take the mouse")), ("LMB", tr!("Look around")), ("W A S D", tr!("Move")), ("Ctrl+LMB", tr!("Orbit")), ("Ctrl+RMB", tr!("Pan"))]);
+            if keep {
+                hints.push(("I", tr!("Keyframe here")));
+            }
+            if let Some(key) = &leave_key {
+                hints.push((key, tr!("Leave Player")));
+            }
         } else {
             hints.push(("LMB", tr!("Look around")));
             match (tool, &map_only) {
@@ -7188,7 +7860,7 @@ impl View3d {
         let font = FontId::proportional(11.0);
         let width = |text: &str, size: f32| painter.layout_no_wrap(text.to_owned(), FontId::proportional(size), pal.text).size().x;
         let group_w: f32 = labels.iter().map(|l| width(l, 12.5) + 26.0).sum::<f32>() + 6.0;
-        let right_w = 16.0 + 150.0 + 8.0 + group_w + state.map_or(0.0, |s| 8.0 + width(s, 11.0));
+        let right_w = 18.0 + 150.0 + 8.0 + group_w + state.map_or(0.0, |s| 8.0 + width(s, 11.0));
         let mut x = bar.left() + 10.0;
         let limit = bar.right() - right_w - 8.0;
         for (key, what) in hints {
@@ -7206,6 +7878,9 @@ impl View3d {
         }
         let right = Rect::from_min_max(pos2(bar.right() - right_w, bar.top() + 1.0), bar.right_bottom());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(8.0, 3.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        // (Its gaps are those counted in `right_w`: with egui's own between
+        // them too, the three motions had no room and stood on one another.)
+        child.spacing_mut().item_spacing.x = 0.0;
         let mut percent = (tools.sculpt.fly_speed * 100.0).round();
         let (lo, hi) = crate::tools::SculptSettings::FLY_SPEEDS;
         let field = child.add(crate::widgets::Field::new(&mut percent, (lo * 100.0).round()..=(hi * 100.0).round()).text(tr!("Flight speed")).suffix("%").width(150.0));
@@ -7280,8 +7955,13 @@ impl View3d {
         if let Some(b) = &mut self.builder {
             let share = if budget.is_zero() { UPLOAD_BUDGET_MOVING } else { UPLOAD_BUDGET };
             let started = Instant::now();
+            // Not one more than fits: a chunk of dense woods takes 2 ms.
+            let (mut longest, mut before) = (Duration::ZERO, Duration::ZERO);
             loop {
-                if uploaded > 0 && started.elapsed() > share {
+                let spent = started.elapsed();
+                longest = longest.max(spent - before);
+                before = spent;
+                if uploaded > 0 && spent + longest > share {
                     more = true;
                     break;
                 }
@@ -7311,7 +7991,7 @@ impl View3d {
                         self.tiles.insert(
                             t,
                             TileInfo {
-                                faces: built.faces.solid.len() + built.faces.water.len(),
+                                faces: built.faces.count(),
                                 // A first look stays to build.
                                 stale: edited || level.is_none(),
                                 level: level.unwrap_or(FIRST_LOOK),
@@ -7428,7 +8108,7 @@ impl View3d {
                     self.tiles.insert(
                         t,
                         TileInfo {
-                            faces: b.faces.solid.len() + b.faces.water.len(),
+                            faces: b.faces.count(),
                             stale: false,
                             level,
                         },
@@ -7450,6 +8130,7 @@ impl View3d {
         }
         let away = self.builder.as_ref().map_or(0, |b| b.given.len().saturating_sub(b.delivered));
         self.pending = todo.len() - done + away;
+        self.whole |= self.pending == 0 && !self.tiles.is_empty();
         // At once for the work left here, or what the builder brought that
         // did not fit in this frame; the builder wakes the frames itself as
         // it brings more.
@@ -7566,6 +8247,18 @@ impl View3d {
         }
     }
 
+    /// The models of the blocks read, for those that are not cubes, once
+    /// they are read (away from the frames): the tiles then show them.
+    fn update_models(&mut self, renderer: &mut Renderer3d, ctx: &egui::Context) {
+        if let Some(cat) = &self.catalogue {
+            crate::view3d_models::read(cat, Some(ctx));
+        }
+        if renderer.set_models(crate::view3d_models::current().filter(|_| self.catalogue.is_some())) {
+            self.invalidate_all();
+            self.needs_render = true;
+        }
+    }
+
     /// The game's textures for the blocks of the map, made again when the
     /// game's blocks arrive or the registry gains blocks or objects; only
     /// those added when blocks of structures are met.
@@ -7627,7 +8320,12 @@ impl View3d {
     /// The ray through screen point `p` of the view `rect`: origin and
     /// direction in block coordinates.
     fn ray(&self, rect: Rect, p: egui::Pos2) -> ([f64; 3], [f64; 3]) {
-        camera_ray(&self.camera, rect, p)
+        camera_ray(&self.camera, self.lens(), rect, p)
+    }
+
+    /// The vertical field of view drawn: the Render's lens in its viewport.
+    fn lens(&self) -> f32 {
+        self.drive.map_or(self.camera.fov(), |d| d.fov)
     }
 
     /// Why the game's textures, on in Settings ▸ Graphics, are not drawn
@@ -7670,7 +8368,7 @@ impl View3d {
         let y = ground_at(doc, x, z).unwrap_or(self.camera.target[1]);
         match &mut self.walk {
             Some(walk) => walk.player = crate::player::Player::new([x, y, z]),
-            None if glide => self.look_goal = Some([x, y, z]),
+            None if glide => self.look_goal = Some(Camera { target: [x, y, z], ..self.camera }),
             None => {
                 self.look_goal = None;
                 self.camera.target = [x, y, z];
@@ -7719,6 +8417,7 @@ impl View3d {
             .renderer
             .take()
             .unwrap_or_else(|| Renderer3d::with_samples(&render_state.device, &render_state.queue, graphics.samples()));
+        self.update_models(&mut renderer, ui.ctx());
         self.update_look(doc, &mut renderer);
 
         // A new world: show all of it, forget the old tiles, and a stroke
@@ -7726,12 +8425,7 @@ impl View3d {
         if self.generation != Some(doc.generation) {
             self.generation = Some(doc.generation);
             self.sculpt = None;
-            if let Some(walk) = self.walk.take() {
-                if walk.captured {
-                    hold_mouse(ui.ctx(), false);
-                }
-                tools.sculpt.player = false;
-            }
+            self.leave_player(ui.ctx());
             // Where it was left in the project, else all of the map (the
             // Render's view keeps the camera it is given).
             if drive.is_none() {
@@ -7741,6 +8435,7 @@ impl View3d {
                 };
             }
             self.tiles.clear();
+            self.whole = false;
             self.grid = None;
             self.pairs = Pairs::default();
             renderer.clear();
@@ -7748,16 +8443,11 @@ impl View3d {
         }
         if std::mem::take(&mut self.frame_map) {
             // The whole map is seen from above: no more walking.
-            if let Some(walk) = self.walk.take() {
-                if walk.captured {
-                    hold_mouse(ui.ctx(), false);
-                }
-                tools.sculpt.player = false;
-            }
-            self.camera = Camera {
+            self.leave_player(ui.ctx());
+            self.look_goal = Some(Camera {
                 yaw: self.camera.yaw,
                 ..framing(doc)
-            };
+            });
         }
         if std::mem::take(&mut self.goto_map)
             && let Some(c) = map_center
@@ -7766,7 +8456,7 @@ impl View3d {
             match &mut self.walk {
                 // The player goes there.
                 Some(walk) => walk.player = crate::player::Player::new([c[0], y, c[1]]),
-                None => self.look_goal = Some([c[0], y, c[1]]),
+                None => self.look_goal = Some(Camera { target: [c[0], y, c[1]], ..self.camera }),
             }
         }
         let style = Style {
@@ -7791,18 +8481,30 @@ impl View3d {
         // ---- walking ---------------------------------------------------------
         drop(section);
         let section = profiling::tracing::span!(profiling::tracing::Level::INFO, "3D view: walking and camera").entered();
-        // 3D Sculpt's player mode: a click lends the view the mouse (Esc
-        // takes it back), which looks around; the keys walk, jump, fly; the
-        // buttons sculpt at the crosshair.
-        let walking = sculpt && tools.sculpt.player;
+        // Player, in every 3D view: the view holds the mouse (Esc gives it
+        // back, a click lends it again), which looks around; the keys walk,
+        // jump, fly; in 3D Sculpt the buttons sculpt at the crosshair. Its
+        // key comes down where the pointer is, its button where the middle
+        // of the view looks.
+        let hovered = response.hover_pos();
+        if input && (hovered.is_some() || self.captured()) && !ui.ctx().egui_wants_keyboard_input() && crate::keymap::take(ui.ctx(), crate::keymap::Action::Player).is_some() {
+            self.play = !self.play;
+            self.play_at = hovered;
+            crate::sounds::play(crate::sounds::Cue::Toggle);
+            ui.ctx().request_repaint();
+        }
+        let walking = self.play && input;
         if walking != self.walk.is_some() {
             if walking {
-                self.start_walking(doc, rect);
+                let at = self.play_at.take().unwrap_or(rect.center());
+                self.start_walking(ui.ctx(), doc, rect, at, !sculpt);
             } else {
                 self.stop_walking(ui.ctx(), doc);
+                // (From the ghost's place in the ground, gently out.)
+                self.nav.rest_at(self.camera);
             }
         }
-        self.walk_ui(ui, &response, doc, tools, rect);
+        self.walk_ui(ui, &response, doc, tools, rect, sculpt);
         let captured = self.walk.as_ref().is_some_and(|w| w.captured);
 
         // ---- camera control ------------------------------------------------
@@ -7813,7 +8515,9 @@ impl View3d {
         use crate::tools::Use3d;
         let use3d = tools.in_3d_here();
         // The filters' eyedropper takes the click rather than the tool.
-        let sculpting = sculpt && drive.is_none() && use3d != Use3d::MapOnly && tools.filter_pick.is_none();
+        // The Structures tool places and moves by its own hand, as on the map.
+        let by_hand = input && drive.is_none() && crate::structure_hand::active_3d(tools, walking);
+        let sculpting = sculpt && drive.is_none() && use3d != Use3d::MapOnly && tools.filter_pick.is_none() && !by_hand;
         // The tools that shape matter in 3D sculpt this far at most; Paint
         // and the map's brushes go as wide as on the map.
         let in_3d = matches!(use3d, Use3d::Sculpt | Use3d::Smooth);
@@ -7830,111 +8534,63 @@ impl View3d {
             )
         } else {
             (
-                response.dragged_by(PointerButton::Primary),
-                response.dragged_by(PointerButton::Secondary) || response.dragged_by(PointerButton::Middle),
+                response.dragged_by(PointerButton::Primary) && !shift,
+                response.dragged_by(PointerButton::Secondary) || response.dragged_by(PointerButton::Middle) || (response.dragged_by(PointerButton::Primary) && shift),
             )
         };
         // The Path tool takes hold of its path; the rest is the camera's.
         let paths = drive.is_none() && crate::path_3d::active(tools, walking);
-        let taken = if paths {
-            let (reach, water, camera) = ((self.camera.distance as f64 + extent as f64) * 1.5, self.water, self.camera);
+        let rivers = drive.is_none() && crate::river_3d::active(tools, walking);
+        let taken = if paths || rivers || by_hand {
+            let (reach, water, camera, lens) = ((self.camera.distance as f64 + extent as f64) * 1.5, self.water, self.camera, self.lens());
             let land = |doc: &Document, p: egui::Pos2| {
-                let (o, d) = camera_ray(&camera, rect, p);
+                let (o, d) = camera_ray(&camera, lens, rect, p);
                 zoom_point(doc.dimension(), o, d, reach, water)
             };
-            crate::path_3d::pointer(ui, &response, self.sight(rect), doc, tools, &land, &mut self.feedback)
+            let take = if by_hand { crate::structure_hand::pointer_3d } else if rivers { crate::river_3d::pointer } else { crate::path_3d::pointer };
+            take(ui, &response, self.sight(rect), doc, tools, &land, &mut self.feedback)
         } else {
             Default::default()
         };
         let (orbit, pan) = (orbit && !taken.drag, pan && !taken.drag);
-        let (now, dt) = ui.input(|i| (i.time, i.stable_dt.clamp(1.0 / 240.0, 0.1)));
-        // Reduce motion (Settings ▸ Accessibility): no coasting, no easing,
-        // looking somewhere goes straight there.
-        let still = crate::theme::reduce_motion(ui.ctx());
-        if orbit && !walking {
-            let d = response.drag_delta();
-            let turn = [-d.x * 0.008, d.y * 0.006];
-            self.camera.yaw += turn[0];
-            self.camera.pitch = (self.camera.pitch + turn[1]).clamp(-1.2, 1.55);
-            if d != egui::Vec2::ZERO {
-                self.spin = [self.spin[0] * 0.5 + turn[0] / dt * 0.5, self.spin[1] * 0.5 + turn[1] / dt * 0.5];
-                self.dragged_at = now;
-            }
-            self.drift = [0.0; 2];
-            self.look_goal = None;
-        }
-        if pan && !walking {
-            let d = response.drag_delta();
-            // Farther off, wider; and by the speed of flight, as the keys.
-            let k = self.camera.distance as f64 * 0.0018 * self.hand();
-            let (s, c) = (self.camera.yaw.sin() as f64, self.camera.yaw.cos() as f64);
-            let step = [-(d.x as f64 * c + d.y as f64 * s) * k, -(-d.x as f64 * s + d.y as f64 * c) * k];
-            self.camera.target[0] += step[0];
-            self.camera.target[2] += step[1];
-            if d != egui::Vec2::ZERO {
-                let dt = dt as f64;
-                self.drift = [self.drift[0] * 0.5 + step[0] / dt * 0.5, self.drift[1] * 0.5 + step[1] / dt * 0.5];
-                self.dragged_at = now;
-            }
-            self.spin = [0.0; 2];
-            self.look_goal = None;
-        }
-        // Let go while moving, the view turns or moves on a little, dying
-        // away; a press stops it.
-        if !(orbit || pan) {
-            let pressed = ui.input(|i| i.pointer.any_pressed());
-            if walking || pressed || still || (response.drag_stopped() && now - self.dragged_at > 0.06) {
-                self.spin = [0.0; 2];
-                self.drift = [0.0; 2];
-            }
-            if self.spin != [0.0; 2] || self.drift != [0.0; 2] {
-                self.camera.yaw += self.spin[0] * dt;
-                self.camera.pitch = (self.camera.pitch + self.spin[1] * dt).clamp(-1.2, 1.55);
-                self.camera.target[0] += self.drift[0] * dt as f64;
-                self.camera.target[2] += self.drift[1] * dt as f64;
-                let k = (-dt / COAST).exp();
-                self.spin = self.spin.map(|v| v * k);
-                self.drift = self.drift.map(|v| v * k as f64);
-                let slow = self.spin[0].abs() + self.spin[1].abs() < 0.02 && self.drift[0].abs() + self.drift[1].abs() < 0.02 * self.camera.distance as f64;
-                if slow {
-                    self.spin = [0.0; 2];
-                    self.drift = [0.0; 2];
-                }
-                ui.ctx().request_repaint();
-            }
-        }
-        // Gliding to look somewhere.
-        if let Some(goal) = self.look_goal {
-            // As fast as the speed of flight says.
-            let t = if still { 1.0 } else { 1.0 - (-dt as f64 * (12.0 * self.hand()).clamp(0.6, 120.0)).exp() };
-            for (v, g) in self.camera.target.iter_mut().zip(goal) {
-                *v += (g - *v) * t;
-            }
-            let left = (0..3).map(|k| (goal[k] - self.camera.target[k]).abs()).fold(0.0, f64::max);
-            if left < 0.05 + self.camera.distance as f64 * 0.0005 {
-                self.camera.target = goal;
-                self.look_goal = None;
-            } else {
-                ui.ctx().request_repaint();
-            }
-        }
-        // The wheel: toward the land under the cursor or away from it;
-        // with Alt, closer or farther around what the view turns about;
-        // with Shift, forward or back over the land; with ⌘ (Ctrl), the size
-        // of the sculpting brush.
-        // The keys of flight held: the wheel sets its speed.
-        let fly_held = ui.input(|i| {
+        let now = ui.input(|i| i.time);
+        // Moved as in every 3D view (see [`crate::nav`]). The keys of flight
+        // fly while the pointer is over the view, and the wheel then sets
+        // their speed; else it comes toward what is under the pointer, with
+        // Alt toward the middle of the view, with Shift forward or back over
+        // the land, with ⌘ (Ctrl) it sizes the sculpting brush.
+        let over = input && !walking && response.hovered() && !ui.ctx().egui_wants_keyboard_input();
+        let (keys, faster) = ui.input(|i| {
             use crate::keymap::{Action, held};
-            [Action::FlyForward, Action::FlyBack, Action::FlyLeft, Action::FlyRight, Action::FlyUp, Action::FlyDown].into_iter().any(|a| held(i, a))
+            let k = |a: Action| held(i, a) as i32 as f64;
+            ([k(Action::FlyForward) - k(Action::FlyBack), k(Action::FlyRight) - k(Action::FlyLeft), k(Action::FlyUp) - k(Action::FlyDown)], held(i, Action::FlyFaster))
         });
-        if response.hovered() && input && fly_held && !walking && !ui.ctx().egui_wants_keyboard_input() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
+        let map = map_rect(doc).unwrap_or((0.0, 0.0, 512.0, 512.0));
+        let mut hand = crate::nav::Hand {
+            rect,
+            fov: self.lens(),
+            dt: ui.input(|i| i.stable_dt.clamp(1.0 / 1000.0, 0.1)) as f64,
+            // (Settings ▸ Accessibility.)
+            still: crate::theme::reduce_motion(ui.ctx()),
+            ghost: self.through_blocks,
+            pointer: response.interact_pointer_pos().or(response.hover_pos()),
+            pressed: ui.input(|i| i.pointer.any_pressed()),
+            turn: orbit.then(|| response.drag_delta()),
+            slide: pan.then(|| response.drag_delta()),
+            zoom: 0.0,
+            to_middle: alt,
+            forward: 0.0,
+            keys: if over && !command { keys } else { [0.0; 3] },
+            speed: 0.0,
+            map: [map.0, map.1, map.2, map.3],
+        };
+        // Sideways, a trackpad's fingers do nothing (Shift turns a wheel so).
+        let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y + if shift { i.smooth_scroll_delta.x } else { 0.0 }));
+        if over && hand.keys != [0.0; 3] {
             if scroll != 0.0 {
                 self.fly_speed = (self.fly_speed * (scroll * 0.004).exp()).clamp(FLY_SLOWEST, FLY_FASTEST);
             }
         } else if response.hovered() && input && !taken.wheel {
-            let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y + i.smooth_scroll_delta.x));
-            let far = (extent * 3.0).max(30000.0);
             if sculpting && command && zoom != 1.0 {
                 // The brush of every tool, as in Brush Settings, as wide as
                 // it sculpts in 3D (Raise / Lower, wider, raises open land
@@ -7944,37 +8600,52 @@ impl View3d {
                 *r = (r.min(most) * zoom).clamp(1.0, most);
             } else if walking {
                 // Walking, the wheel only sizes the brush.
-            } else if shift && scroll != 0.0 {
-                let step = self.camera.distance as f64 * 0.002 * scroll as f64 * self.hand();
-                let (s, c) = (self.camera.yaw.sin() as f64, self.camera.yaw.cos() as f64);
-                self.camera.target[0] -= s * step;
-                self.camera.target[2] -= c * step;
+            } else if zoom != 1.0 {
+                hand.zoom = (zoom.max(0.01) as f64).ln();
+            } else if shift {
+                hand.forward = scroll as f64 * 0.002;
             } else {
-                // A share of the way a turn of the wheel goes, by the speed
-                // of flight too.
-                let hand = self.hand() as f32;
-                let factor = if zoom != 1.0 { (1.0 / zoom).powf(hand) } else { (-scroll * 0.003 * hand).exp() }.clamp(0.05, 3.0);
-                // Toward the land under the cursor, which stays under it,
-                // the view turning about it from then on: on a large map the
-                // point the view first turns about is high over the land,
-                // and closing in on it alone stopped the eyes far over the
-                // ground. With Alt, around that point as it is. Each turn of
-                // the wheel goes a share of the way: slower near the land.
-                if factor != 1.0
-                    && !alt
-                    && let Some(p) = response.hover_pos()
-                {
-                    let (o, d) = self.ray(rect, p);
-                    if let Some(point) = zoom_point(doc.dimension(), o, d, (self.camera.distance as f64 + extent as f64) * 1.5, self.water) {
-                        let k = 1.0 - factor as f64;
-                        for (t, p) in self.camera.target.iter_mut().zip(point) {
-                            *t += (p - *t) * k;
-                        }
-                    }
-                }
-                if factor != 1.0 {
-                    self.camera.distance = (self.camera.distance * factor).clamp(MIN_DISTANCE, far);
-                }
+                hand.zoom = scroll as f64 * 0.004;
+            }
+        }
+        // Shift three times faster, Alt three times slower.
+        hand.speed = self.fly_speed as f64 * if faster { 3.0 } else if alt { 1.0 / 3.0 } else { 1.0 };
+        // Double-click: what is under the pointer comes to the middle; the
+        // full stop, in close on it.
+        let look = if !input || walking {
+            None
+        } else if response.double_clicked() {
+            response.interact_pointer_pos().map(|p| (p, false))
+        } else if over && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Period)) {
+            response.hover_pos().map(|p| (p, true))
+        } else {
+            None
+        };
+        // (The World side's Home comes through the app's shortcuts.)
+        if over && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+            self.look_goal = Some(Camera { yaw: self.camera.yaw, ..framing(doc) });
+        }
+        // The eyes are looked at again when the map changed: blocks laid
+        // where they are.
+        let nav_for = Some((doc.generation, doc.dim, doc.revision, self.through_blocks));
+        if walking {
+            self.look_goal = None;
+        } else if self.nav_for != nav_for || self.look_goal.is_some() || look.is_some() || !self.nav.at_rest(&self.camera, &hand) {
+            self.nav_for = nav_for;
+            let objects = self.objects_on() && !self.through_blocks;
+            if objects {
+                self.trunks.follow(doc, self.camera.eye(), ui.ctx());
+            }
+            let mut land = crate::nav_land::MapLand::new(doc.dimension(), objects.then_some(&self.trunks), self.water, self.through_blocks);
+            if let Some(goal) = self.look_goal.take() {
+                self.camera = self.nav.go_to(self.camera, goal, &hand, &mut land);
+            }
+            if let Some((p, close)) = look {
+                self.nav.look_at(self.camera, &hand, &mut land, p, close);
+            }
+            self.camera = self.nav.step(self.camera, &hand, &mut land);
+            if self.nav.moving() {
+                ui.ctx().request_repaint();
             }
         }
 
@@ -8120,67 +8791,6 @@ impl View3d {
             ui.ctx().request_repaint();
         }
 
-        // Fly with the keyboard while the pointer is over the view: W A S D
-        // (or the arrows) move, Q and E go down and up, Shift goes faster.
-        if !walking && input && response.hovered() && !ui.ctx().egui_wants_keyboard_input() {
-            let (dt, keys, faster, slower) = ui.input(|i| {
-                use crate::keymap::{Action, held};
-                let k = |a: Action| held(i, a) as i32 as f64;
-                let mods = i.modifiers.command || i.modifiers.ctrl;
-                let keys = if mods {
-                    [0.0; 3]
-                } else {
-                    [k(Action::FlyForward) - k(Action::FlyBack), k(Action::FlyRight) - k(Action::FlyLeft), k(Action::FlyUp) - k(Action::FlyDown)]
-                };
-                (i.stable_dt.min(0.1) as f64, keys, held(i, Action::FlyFaster), i.modifiers.alt)
-            });
-            // As fast as the speed set (the slider in the corner, or the
-            // wheel while flying), whatever is near: Shift three times
-            // faster, Alt three times slower. The speed eases toward what
-            // the keys ask: starting and stopping take a tenth of a second.
-            let speed = self.fly_speed as f64 * if faster { 3.0 } else if slower { 1.0 / 3.0 } else { 1.0 };
-            let (s, c) = (self.camera.yaw.sin() as f64, self.camera.yaw.cos() as f64);
-            let want = [(-s * keys[0] + c * keys[1]) * speed, keys[2] * speed * 0.6, (-c * keys[0] - s * keys[1]) * speed];
-            let t = if still { 1.0 } else { 1.0 - (-dt * 14.0).exp() };
-            for (v, w) in self.fly.iter_mut().zip(want) {
-                *v += (w - *v) * t;
-            }
-            if keys == [0.0; 3] && self.fly.iter().all(|v| v.abs() < 0.02 * speed) {
-                self.fly = [0.0; 3];
-            }
-            if self.fly != [0.0; 3] {
-                for (v, f) in self.camera.target.iter_mut().zip(self.fly) {
-                    *v += f * dt;
-                }
-                self.look_goal = None;
-                ui.ctx().request_repaint();
-            }
-        } else {
-            self.fly = [0.0; 3];
-        }
-        // Double-click: look at the point under the cursor.
-        if !walking
-            && input
-            && response.double_clicked()
-            && let Some(p) = response.interact_pointer_pos()
-        {
-            let (o, d) = self.ray(rect, p);
-            if let Some(hit) = massif_core::voxel::raycast(doc.dimension(), o, d, 100_000.0) {
-                self.look_goal = Some(hit.point);
-            }
-        }
-
-        // The eyes keep out of solid blocks, as a player's do, sliding along
-        // what they meet (Spectator, by the speed of flight: through them).
-        // Checked again when the camera moved or the map changed under it
-        // (blocks laid where the eyes are, another view's camera taken):
-        // eyes in blocks are pushed out to the nearest free spot.
-        if !walking && !self.through_blocks && (self.free_camera != Some(self.camera) || self.kept_for != doc.generation) {
-            self.camera = keep_out(&mut crate::player::MapBlocks::for_eyes(doc.dimension()), self.free_camera, self.camera);
-        }
-        self.free_camera = Some(self.camera);
-        self.kept_for = doc.generation;
-
         // ---- tiles -----------------------------------------------------------
         drop(section);
         let section = profiling::tracing::span!(profiling::tracing::Level::INFO, "3D view: tiles and near").entered();
@@ -8232,14 +8842,14 @@ impl View3d {
         };
         // (Steering the Render's path tracer only, nothing to build.)
         // (With the path being laid out, where there is one.)
-        tools.path_preview.swap(doc);
+        tools.swap_shown(doc);
         if draw && self.build_tiles(doc, budget, &mut renderer, ui.ctx()) {
             ui.ctx().request_repaint();
         }
         if draw && self.update_near(doc, &mut renderer, budget.is_zero(), ui.ctx()) {
             ui.ctx().request_repaint();
         }
-        tools.path_preview.swap(doc);
+        tools.swap_shown(doc);
 
         // ---- render ----------------------------------------------------------
         drop(section);
@@ -8282,17 +8892,18 @@ impl View3d {
             // through, as in the game's spectator mode, up to the air
             // beyond (the tracer starts there; the meshes show only the
             // faces turned to the eyes, those of the caves beyond).
-            (blocks.fluid(x, (eye[1] + 0.12).floor() as i32, z), sculpt && blocks.solid(x, eye[1].floor() as i32, z))
+            (blocks.fluid(x, (eye[1] + 0.12).floor() as i32, z), (sculpt || walking) && blocks.solid(x, eye[1].floor() as i32, z))
         };
         // The player's view looks like the game: its blocks, light, sky and
         // clouds, the brush marking the blocks it takes as Axiom does.
-        let game = walking && !self.studio && matches!(self.mode, MapMode::Terrain | MapMode::TrueColour);
+        // (The Render's Preview keeps the sun and the haze of its own.)
+        let game = walking && drive.is_none() && !self.studio && matches!(self.mode, MapMode::Terrain | MapMode::TrueColour);
         let under_water = under && self.water;
         let sky = if self.studio && !under_water {
             Sky::flat(STUDIO_SKY)
         } else if under_water {
             Sky::under_water(if doc.world.meta.lava { [150, 52, 12] } else { [22, 64, 112] })
-        } else if game {
+        } else if game || (walking && !self.studio && drive.is_some_and(|d| d.sun.is_some())) {
             Sky::GAME
         } else {
             Sky::of(&pal)
@@ -8303,7 +8914,7 @@ impl View3d {
         let near = match self.near_plane {
             Some((c, g, near)) if c == self.camera && g == doc.generation => near,
             _ => {
-                let near = (!walking && self.camera.distance >= 2.0 && near_blocks(doc.dimension(), self.camera.eye(), (self.camera.distance * 0.02).clamp(0.4, 16.0) as f64)).then_some(0.05);
+                let near = (!walking && self.camera.distance >= 2.0 && near_blocks(doc.dimension(), self.objects_on().then_some(&self.trunks), self.camera.eye(), (self.camera.distance * 0.02).clamp(0.4, 16.0) as f64)).then_some(0.05);
                 self.near_plane = Some((self.camera, doc.generation, near));
                 near
             }
@@ -8454,6 +9065,10 @@ impl View3d {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(region[0] as f32 / px[0].max(1) as f32, region[1] as f32 / px[1].max(1) as f32));
             painter.image(id, rect, uv, Color32::WHITE);
         }
+        // Rendered: the path tracer's image, under the controls.
+        if let Some((id, shown)) = drive.and_then(|d| d.traced) {
+            painter.image(id, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(shown));
+        }
         if inside {
             vignette(&painter, rect);
         }
@@ -8464,6 +9079,17 @@ impl View3d {
                 self.seen = Some(sight);
             }
             crate::path_3d::draw(ui, &response, sight, doc, tools, &mut self.feedback);
+        }
+        if by_hand {
+            let sight = self.sight(rect);
+            #[cfg(test)]
+            {
+                self.seen = Some(sight);
+            }
+            crate::structure_hand::draw_3d(ui, sight, doc, tools);
+        }
+        if rivers {
+            crate::river_3d::draw(ui, &response, self.sight(rect), doc, tools, &mut self.feedback);
         }
         if let Some(err) = &self.error {
             painter.text(rect.center(), Align2::CENTER_CENTER, err, FontId::proportional(13.0), pal.danger);
@@ -8585,6 +9211,9 @@ impl View3d {
                 (v.w > 0.1).then(|| pos2(rect.center().x + v.x / v.w * rect.width() * 0.5, rect.center().y - v.y / v.w * rect.height() * 0.5))
             };
             crate::measure::draw_3d(ui, &painter, &to_screen, doc, tools);
+            if let Some(shown) = &self.players {
+                crate::game_players::draw_3d(&painter, shown, eye, response.hover_pos(), |p| to_screen(p.map(|v| v as f32)));
+            }
             // The travel rings on the ground, round the pointer or their pin
             // (a click pins them, see `tools::click`; Esc lets them go).
             if sculpting && tools.tool == Tool::TravelRange {
@@ -8627,7 +9256,8 @@ impl View3d {
         let pill = (self.walk.is_none() && input).then(|| self.fly_controls(ui, rect, doc));
         // The camera kept with the project (not a change to save by itself).
         if drive.is_none() {
-            let c = self.camera;
+            // (Walking, as it is given back on leaving.)
+            let c = if self.walk.is_some() { self.camera.ahead(32.0) } else { self.camera };
             let saved = massif_core::world::SavedCamera { target: c.target, yaw: c.yaw, pitch: c.pitch, distance: c.distance as f64, lens: None };
             if doc.world.meta.cameras.get("3d") != Some(&saved) {
                 doc.world.meta.cameras.insert("3d".to_owned(), saved);
@@ -8654,7 +9284,7 @@ impl View3d {
             }
         }
         let back = crate::tools::unpaint_to(doc, tools).map(|t| crate::i18n::tr_name(&doc.world.registry.terrain(t).name).to_owned());
-        self.player_bar(ui, rect, tools, back.as_deref(), inside);
+        self.player_bar(ui, rect, tools, back.as_deref(), inside, sculpt);
         if captured {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         } else if response.hovered() {
@@ -8672,29 +9302,20 @@ impl View3d {
 }
 
 impl View3d {
-    /// How much faster than at the usual speed of flight the mouse moves
-    /// the camera: a drag over the land, the wheel, a glide to a point
-    /// double-clicked go as the speed set in the corner says, as the keys.
-    fn hand(&self) -> f64 {
-        (self.fly_speed / FLY_SPEED) as f64
-    }
-
-    /// Glide to look at `point`, as a double click on it does.
-    #[cfg(test)]
-    pub fn glide_to(&mut self, point: [f64; 3]) {
-        self.look_goal = Some(point);
-    }
-
     /// Put the camera somewhere from outside (a path played, the minimap):
     /// there, or out of the blocks it would be in, at the nearest free spot
     /// (Spectator off), without the way there being swept.
     pub fn place(&mut self, camera: Camera) {
         self.camera = camera;
-        self.free_camera = None;
+        // The player goes there, flying, and looks the same way.
+        if let Some(walk) = &mut self.walk {
+            let (eye, motion) = (camera.eye(), walk.player.motion());
+            walk.player = crate::player::Player::new([eye[0], eye[1] - crate::player::EYE, eye[2]]);
+            walk.player.set_motion(if motion == crate::player::Motion::Ghost { motion } else { crate::player::Motion::Flying });
+        }
         // No glide, turn or drift of before carries it off from there.
         self.look_goal = None;
-        self.spin = [0.0; 2];
-        self.drift = [0.0; 2];
+        self.nav.stop();
     }
 
     /// The bottom right corner of `rect`: how the camera moves now (flying
@@ -8703,274 +9324,54 @@ impl View3d {
     /// (through solid blocks or not) and the speed of flight.
     fn fly_controls(&mut self, ui: &mut Ui, rect: Rect, doc: &Document) -> Rect {
         let pal = Palette::of(ui);
-        let size = vec2(262.0, 30.0);
+        let size = vec2(290.0, 30.0);
         let at = Rect::from_min_size(rect.right_bottom() - size - vec2(10.0, 10.0), size);
         ui.painter().rect(at, crate::theme::PILL, pal.panel, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(at.shrink2(vec2(8.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         inner.spacing_mut().item_spacing.x = 6.0;
-        let flying = self.fly.iter().any(|v| v.abs() > 0.05);
+        let flying = self.nav.flying();
         let (icon, mode, how) = if flying {
             (crate::theme::Icon::Move, tr!("Fly"), tr!("Flying with the keys: W A S D, E up, Q down"))
         } else {
-            (crate::theme::Icon::Rotate3d, tr!("Orbit"), tr!("Turning round the point looked at: drag to turn, right-drag to move, the wheel to come closer"))
+            (crate::theme::Icon::Rotate3d, tr!("Orbit"), tr!("Turning round the point under the pointer: drag to turn, right-drag to move, the wheel to come closer"))
         };
         inner.add(egui::Label::new(egui::RichText::new(crate::theme::with_icon(icon, mode)).size(11.5).color(pal.weak)).selectable(false)).on_hover_text(how);
         let recentre = inner.add(egui::Button::new(crate::theme::glyph(crate::theme::Icon::Focus).to_string()).frame_when_inactive(false)).on_hover_text(tr!("Recentre: the whole map in view"));
         recentre.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("Recentre: the whole map in view")));
         if recentre.clicked() {
-            self.place(framing(doc));
+            self.look_goal = Some(framing(doc));
+        }
+        if player_button(&mut inner, false).clicked() {
+            self.play = true;
         }
         let ghost = crate::widgets::toggle_button(&mut inner, crate::theme::glyph(crate::theme::Icon::Ghost).to_string(), self.through_blocks).on_hover_text(tr!("Spectator: fly through solid blocks"));
         if ghost.clicked() {
             self.through_blocks = !self.through_blocks;
         }
-        inner.add(crate::widgets::Field::new(&mut self.fly_speed, FLY_SLOWEST..=FLY_FASTEST).logarithmic(true).suffix(tr!(" b/s")).max_decimals(0)).on_hover_text(tr!("Speed of flight with the keys (the wheel while flying; Shift faster, Alt slower)"));
+        inner.add(crate::widgets::Field::new(&mut self.fly_speed, FLY_SLOWEST..=FLY_FASTEST).logarithmic(true).suffix(tr!(" b/s")).max_decimals(0)).on_hover_text(tr!("Speed of flight with the keys, faster high over the land (the wheel while flying; Shift faster, Alt slower)"));
         at
     }
 }
 
-/// `want`, the camera as the hand moved it, its eyes kept out of solid
-/// blocks. The way from `from` (where they were out) is gone a fifth of a
-/// block at a time, so that no speed carries them through a wall or the
-/// ground: at each step its turn, its moves along each axis and its
-/// distance are taken one by one, each as far as the eyes stay out, and a
-/// move stopped is dropped from what is left, so that they slide along a
-/// wall rather than stop; a turn they cannot take round the point looked
-/// at is taken round the eyes. Eyes in blocks at `from`, or `from` not
-/// known (the camera put somewhere), or a jump no hand makes in a frame,
-/// are pushed out to the nearest free spot instead.
-fn keep_out(blocks: &mut impl crate::player::Blocks, from: Option<Camera>, want: Camera) -> Camera {
-    // Under the bottom of the world counts as in blocks: nothing is there.
-    let bottom = blocks.bottom() as f64;
-    let mut inside = |c: &Camera| {
-        let eye = c.eye();
-        eye[1] - EYE_RADIUS < bottom || crate::player::eyes_in_blocks(blocks, eye, EYE_RADIUS)
-    };
-    let dist = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
-    let start = match from {
-        Some(f) if dist(f.eye(), want.eye()) > TELEPORT => None,
-        Some(f) if !inside(&f) => Some(f),
-        Some(mut f) => {
-            f.target[1] += (bottom + EYE_RADIUS - f.eye()[1]).max(0.0);
-            Some(push_out(&mut inside, f))
-        }
-        None => None,
-    };
-    let Some(mut c) = start else {
-        if !inside(&want) {
-            return want;
-        }
-        // From under the world's bottom, the search starts on it.
-        let mut w = want;
-        w.target[1] += (bottom + EYE_RADIUS - w.eye()[1]).max(0.0);
-        return push_out(&mut inside, w);
-    };
-    let mut goal = want;
-    let left = |c: &Camera, goal: &Camera| dist(c.eye(), goal.eye()).max(dist(c.target, goal.target)).max((goal.distance - c.distance).abs() as f64);
-    for _ in 0..20_000 {
-        let rest = left(&c, &goal);
-        if rest < 1e-6 {
-            return goal;
-        }
-        let w = blend(c, goal, (0.2 / rest).min(1.0));
-        let (next, turned_round_eyes) = slide(&mut inside, c, w);
-        // What did not go as far as asked is stopped: dropped from the goal.
-        if let Some(shift) = turned_round_eyes {
-            for (g, d) in goal.target.iter_mut().zip(shift) {
-                *g += d;
-            }
-        }
-        if next.yaw != w.yaw || next.pitch != w.pitch {
-            goal.yaw = next.yaw;
-            goal.pitch = next.pitch;
-        }
-        for i in 0..3 {
-            if (next.target[i] - w.target[i]).abs() > 1e-9 && turned_round_eyes.is_none() {
-                goal.target[i] = next.target[i];
-            }
-        }
-        if next.distance != w.distance {
-            goal.distance = next.distance;
-        }
-        if next == c && left(&next, &goal) >= rest {
-            break;
-        }
-        c = next;
-    }
-    c
+/// The Player's button of the views' corner: its picture alone.
+fn player_button(ui: &mut Ui, on: bool) -> egui::Response {
+    let r = crate::widgets::toggle_button(ui, crate::theme::glyph(crate::theme::Icon::PersonStanding).to_string(), on).on_hover_text(player_tip());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr!("Walk here as a player")));
+    r
 }
 
-/// A move of the eyes in one frame longer than flying at the fastest
-/// speed, Shift held, up or down and sideways at once, can make (a tenth
-/// of a second at most): the camera put somewhere, not moved there.
-const TELEPORT: f64 = 250.0;
-
-/// One short step of [`keep_out`] from `c` (out of blocks) toward `w`, and
-/// the shift of the point looked at when the turn was taken round the eyes.
-fn slide(inside: &mut impl FnMut(&Camera) -> bool, mut c: Camera, w: Camera) -> (Camera, Option<[f64; 3]>) {
-    if !inside(&w) {
-        return (w, None);
-    }
-    // The turn: round the point looked at, or else round the eyes.
-    let mut round_eyes = None;
-    let mut n = Camera { yaw: w.yaw, pitch: w.pitch, ..c };
-    if inside(&n) {
-        let eye = c.eye();
-        let back = Camera { target: [0.0; 3], ..n }.eye();
-        let target = std::array::from_fn(|i| eye[i] - back[i]);
-        round_eyes = Some(std::array::from_fn(|i| target[i] - c.target[i]));
-        n.target = target;
-    }
-    if !inside(&n) {
-        c = n;
-    } else {
-        round_eyes = None;
-    }
-    // Each move, or as much of it as keeps the eyes out: they come up to
-    // what stops them.
-    let mut toward = |c: Camera, n: Camera| -> Camera {
-        if !inside(&n) {
-            return n;
-        }
-        let (mut lo, mut hi) = (0.0f64, 1.0f64);
-        for _ in 0..10 {
-            let mid = 0.5 * (lo + hi);
-            if inside(&blend(c, n, mid)) {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        blend(c, n, lo)
-    };
-    let shift = round_eyes.unwrap_or([0.0; 3]);
-    for (i, d) in shift.into_iter().enumerate() {
-        let mut n = c;
-        n.target[i] = w.target[i] + d;
-        c = toward(c, n);
-    }
-    c = toward(c, Camera { distance: w.distance, ..c });
-    (c, round_eyes)
-}
-
-/// The camera `t` of the way from `a` to `b`, each of its numbers.
-fn blend(a: Camera, b: Camera, t: f64) -> Camera {
-    let tf = t as f32;
-    Camera {
-        target: std::array::from_fn(|i| a.target[i] + (b.target[i] - a.target[i]) * t),
-        yaw: a.yaw + (b.yaw - a.yaw) * tf,
-        pitch: a.pitch + (b.pitch - a.pitch) * tf,
-        distance: a.distance + (b.distance - a.distance) * tf,
+/// What the Player's buttons say, with its key.
+pub fn player_tip() -> String {
+    let what = tr!("Player: walk the map at a player's height, as in Minecraft. W A S D walk, Space jumps (twice: flies), Shift sneaks, Ctrl sprints; Esc gives the mouse back");
+    match crate::keymap::get().label(crate::keymap::Action::Player) {
+        Some(key) => tr!("{what}. {key}, over a view: come down where the pointer is", what, key),
+        None => what.to_owned(),
     }
 }
-
-/// `c` moved to the nearest spot where its eyes are out of blocks: up
-/// first, then across, then down, a quarter of a block further each time.
-fn push_out(inside: &mut impl FnMut(&Camera) -> bool, c: Camera) -> Camera {
-    const WAYS: [[f64; 3]; 6] = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]];
-    for k in 1..=2400 {
-        let r = k as f64 * 0.25;
-        for way in WAYS {
-            let n = Camera { target: std::array::from_fn(|i| c.target[i] + way[i] * r), ..c };
-            if !inside(&n) {
-                return n;
-            }
-        }
-    }
-    c
-}
-
-#[cfg(test)]
-mod keep_out_tests {
-    use super::*;
-
-    /// Ground up to y 64, and a wall at x 10 to 12.
-    struct Ground;
-
-    impl crate::player::Blocks for Ground {
-        fn solid(&mut self, x: i32, y: i32, _z: i32) -> bool {
-            y < 64 || ((10..12).contains(&x) && y < 80)
-        }
-        fn fluid(&mut self, _: i32, _: i32, _: i32) -> bool {
-            false
-        }
-        fn bottom(&self) -> i32 {
-            -64
-        }
-    }
-
-    /// The eyes stop at the ground and at a wall, slide along them, and go
-    /// where they are asked in the air.
-    #[test]
-    fn the_eyes_keep_out_of_solid_blocks() {
-        let at = Camera { target: [0.0, 66.0, 0.0], yaw: 0.0, pitch: 0.0, distance: 0.5 };
-        let down = Camera { target: [3.0, 60.0, 0.0], ..at };
-        let kept = keep_out(&mut Ground, Some(at), down);
-        assert!(kept.eye()[1] >= 64.2 - 1e-9, "stayed over the ground: {:?}", kept.eye());
-        assert_eq!(kept.target[0], 3.0, "slid along it");
-        let into_wall = Camera { target: [10.5, 70.0, 5.0], ..at };
-        let kept = keep_out(&mut Ground, Some(at), into_wall);
-        assert!(kept.eye()[0] < 10.0, "stopped at the wall: {:?}", kept.eye());
-        assert_eq!(kept.target[2], 5.0, "slid along it");
-        let up = Camera { target: [2.0, 90.0, -4.0], ..at };
-        assert_eq!(keep_out(&mut Ground, Some(at), up), up, "free in the air");
-        let up_out = keep_out(&mut Ground, None, down);
-        assert!(!crate::player::eyes_in_blocks(&mut Ground, up_out.eye(), EYE_RADIUS) && up_out.eye()[1] < 64.5, "nowhere known out of blocks: pushed out to the surface: {:?}", up_out.eye());
-    }
-
-    /// However far a single frame carries them, the eyes stop at the
-    /// ground and at a wall two blocks thick, never beyond.
-    #[test]
-    fn a_fast_move_does_not_go_through() {
-        let at = Camera { target: [0.0, 70.0, 0.0], yaw: 0.0, pitch: 0.0, distance: 0.5 };
-        for depth in [10.0, 50.0, 200.0] {
-            let kept = keep_out(&mut Ground, Some(at), Camera { target: [1.0, 70.0 - depth, 0.0], ..at });
-            assert!(kept.eye()[1] >= 64.2 - 1e-9 && kept.eye()[1] < 64.25, "dived {depth}: stopped on the ground {:?}", kept.eye());
-        }
-        // Further than a frame's flight: put there, pushed up out of the
-        // ground, and never under the world's bottom.
-        for depth in [500.0, 5000.0] {
-            let kept = keep_out(&mut Ground, Some(at), Camera { target: [1.0, 70.0 - depth, 0.0], ..at });
-            assert!(kept.eye()[1] >= 64.2 - 1e-9 && kept.eye()[1] < 64.5, "put {depth} down: on the ground {:?}", kept.eye());
-        }
-        for far in [20.0, 200.0] {
-            let kept = keep_out(&mut Ground, Some(at), Camera { target: [far, 70.0, 3.0], ..at });
-            assert!(kept.eye()[0] < 10.0 && kept.eye()[0] > 9.75, "through the wall at {far}: {:?}", kept.eye());
-            assert!((kept.target[2] - 3.0).abs() < 1e-9, "slid along it");
-        }
-        // Zoomed in toward a point on the ground, from far off: stops over it.
-        let high = Camera { target: [0.0, 64.0, 0.0], yaw: 0.3, pitch: 0.6, distance: 400.0 };
-        let kept = keep_out(&mut Ground, Some(high), Camera { target: [0.0, 40.0, 0.0], distance: 0.0, ..high });
-        assert!(!crate::player::eyes_in_blocks(&mut Ground, kept.eye(), EYE_RADIUS) && kept.eye()[1] >= 64.2 - 1e-9, "zoomed in: {:?}", kept.eye());
-        // Turned round a point by the wall: the eyes never enter it.
-        let by = Camera { target: [9.0, 70.0, 0.0], yaw: -std::f32::consts::FRAC_PI_2, pitch: 0.0, distance: 6.0 };
-        assert!(by.eye()[0] < 10.0);
-        let mut c = by;
-        for k in 1..=40 {
-            c = keep_out(&mut Ground, Some(c), Camera { yaw: by.yaw + k as f32 * 0.25, ..c });
-            assert!(!crate::player::eyes_in_blocks(&mut Ground, c.eye(), EYE_RADIUS), "turned {k}: {:?}", c.eye());
-        }
-    }
-
-    /// Eyes found in blocks (a view's camera taken over, blocks laid where
-    /// they were) go to the nearest free spot, then move from there.
-    #[test]
-    fn eyes_in_blocks_are_pushed_out() {
-        let buried = Camera { target: [0.0, 50.0, 0.0], yaw: 0.0, pitch: 0.0, distance: 0.5 };
-        let kept = keep_out(&mut Ground, Some(buried), buried);
-        assert!(!crate::player::eyes_in_blocks(&mut Ground, kept.eye(), EYE_RADIUS) && kept.eye()[1] < 64.5, "pushed up to the surface: {:?}", kept.eye());
-        let in_wall = Camera { target: [10.4, 75.0, 0.0], ..buried };
-        let kept = keep_out(&mut Ground, Some(in_wall), in_wall);
-        assert!(kept.eye()[0] < 10.0 && (kept.eye()[1] - 75.0).abs() < 1e-9, "out of the wall sideways: {:?}", kept.eye());
-    }
-}
-
-/// How far the eyes keep from solid blocks.
-const EYE_RADIUS: f64 = 0.2;
 
 /// Whether a solid block is within `reach` of the eyes at `eye`.
-fn near_blocks(dim: &massif_core::Dimension, eye: [f64; 3], reach: f64) -> bool {
-    crate::player::eyes_in_blocks(&mut crate::player::MapBlocks::for_eyes(dim), eye, reach)
+fn near_blocks(dim: &massif_core::Dimension, trunks: Option<&crate::nav_land::Trunks>, eye: [f64; 3], reach: f64) -> bool {
+    crate::player::eyes_in_blocks(&mut crate::nav_land::MapLand::new(dim, trunks, false, false), eye, reach)
 }
 
 /// A whole map put on the graphics card once, to draw pictures of it from
@@ -9003,6 +9404,10 @@ impl Still3d {
         cells.sort_unstable_by_key(|t| (t.z, t.x));
         cells.dedup();
         let (sea, seed) = (world.meta.sea_level as f32, world.meta.seed);
+        if let Some(cat) = crate::true_color::catalogue().filter(|_| catalogue.is_some()) {
+            crate::view3d_models::read(&cat, None);
+            renderer.set_models(crate::view3d_models::current());
+        }
         let mut pairs = Pairs::default();
         let mut tiles = Vec::new();
         // A few at a time: the builds of a large map would not all fit.
@@ -9013,7 +9418,7 @@ impl Still3d {
             let built: Vec<(TilePos, TileBuild)> = part.par_iter().map(|&c| (c, build_cell(d, reg, sea, seed, c, shape.stride, style))).collect();
             for (c, b) in built {
                 renderer.upload_columns(c, &pairs.pack(&b));
-                if !b.faces.solid.is_empty() || !b.faces.water.is_empty() {
+                if b.faces.count() > 0 {
                     renderer.upload(c, &b.faces);
                     tiles.push(c);
                 }
@@ -9156,8 +9561,8 @@ mod tests {
         let at = |i: usize, j: usize| density[j * n + i];
         assert!(at(64, 64) > 1.0, "{} objects per 100 blocks² in the forest", at(64, 64));
         assert!(at(n - 4, n - 4) < 0.01, "none far from it");
-        let shown = object_runs(dim, Standing { reg, seed: w.meta.seed, lava: false, objects: true, truth: None }, x0 + 24, z0 + 24, 80, 80).runs;
-        let hidden = object_runs(dim, Standing { reg, seed: w.meta.seed, lava: false, objects: false, truth: None }, x0 + 24, z0 + 24, 80, 80).runs;
+        let shown = object_runs(dim, Standing { reg, seed: w.meta.seed, lava: false, objects: true, structures: true, truth: None }, x0 + 24, z0 + 24, 80, 80).runs;
+        let hidden = object_runs(dim, Standing { reg, seed: w.meta.seed, lava: false, objects: false, structures: true, truth: None }, x0 + 24, z0 + 24, 80, 80).runs;
         assert!(shown.iter().any(|c| !c.is_empty()), "the forest stands");
         assert!(hidden.iter().all(|c| c.is_empty()), "hidden with the button");
         assert_eq!(density_color(0.0), DENSITY_STOPS[0].1);
@@ -9185,7 +9590,7 @@ mod tests {
         h.begin("flowers", 0);
         ops::paint_objects(&mut h.edit(&mut w, 0), &brush, (x0 + 64) as f32, (z0 + 64) as f32, layer, 1);
         h.commit();
-        let stood = object_runs(&w.dims[0], Standing { reg: &w.registry, seed: w.meta.seed, lava: false, objects: true, truth: None }, x0 + 24, z0 + 24, 80, 80);
+        let stood = object_runs(&w.dims[0], Standing { reg: &w.registry, seed: w.meta.seed, lava: false, objects: true, structures: true, truth: None }, x0 + 24, z0 + 24, 80, 80);
         assert!(stood.fine.iter().filter(|f| f.shape == CROSSED).count() > 30, "the flowers stand crossed");
         assert!(stood.runs.iter().all(|c| c.is_empty()), "no whole block of them");
         // Every plant of the game's drawn crossed: its model's parent is the
@@ -9197,6 +9602,46 @@ mod tests {
                 assert!(cat.block(id).is_some_and(|b| b.cross), "{id}'s model is the game's cross");
             }
         }
+    }
+
+    /// A mod's blocks are drawn as they stand: those of an object that is
+    /// turned or mirrored on the map as the export writes them, so that a
+    /// limb's pieces, which lie towards one side, meet there too.
+    #[test]
+    fn an_objects_blocks_turn_with_it() {
+        let mut w = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Flat, seed: 3, ..GenParams::default() });
+        let sides = ["north", "east", "south", "west"];
+        let limb = |side: &str| format!("looktest:limb[facing={side}]");
+        let k = w.registry.objects.len() as u32;
+        w.registry.objects.push(massif_core::objects::ObjectDef::new("Limb", [1, 1, 1], vec!["minecraft:air".to_owned(), limb("north")], vec![1]));
+        let mut def = massif_core::objects::ObjectLayerDef::new("Limbs", &[k], &w.registry);
+        def.spacing = 4;
+        def.density = 1.0;
+        def.soil_only = false;
+        let layer = w.registry.add_object_layer(def);
+        let corner = w.dims[0].bounds().expect("a tile").0;
+        let (x0, z0) = (corner.x * TILE_SIZE, corner.z * TILE_SIZE);
+        let brush = Brush { shape: BrushShape::Circle, radius: 40.0, profile: Profile::Constant, strength: 1.0, rotation: 0.0, mask: None, filter: None, repeat: 1.0 };
+        let mut h = History::default();
+        h.begin("limbs", 0);
+        ops::paint_objects(&mut h.edit(&mut w, 0), &brush, (x0 + 64) as f32, (z0 + 64) as f32, layer, 1);
+        h.commit();
+        let model = |k: usize| crate::view3d_models::Model { first: k as u32, count: 1, variants: 1, tint: [255; 3], far: None };
+        let states = sides.map(limb);
+        let models = crate::view3d_models::Models::known(&[0, 1, 2, 3].map(|k| (states[k].as_str(), model(k))));
+        let stood = runs_with(&w.dims[0], Standing { reg: &w.registry, seed: w.meta.seed, lava: false, objects: true, structures: true, truth: None }, Some(&models), x0, z0, 128, 128);
+        // Each as the export has it there.
+        let mat = Materializer::new(&w.registry, w.meta.seed, w.dims[0].min_y).with_smooth(&smooth_settings());
+        let stack = TileStack::from_above(&w.dims[0], corner, false).expect("the corner's tile");
+        let placed = massif_core::objects::tile_placements(&w.registry, &mat, w.meta.seed as u64, false, &stack, corner);
+        let mut ways = HashSet::new();
+        for p in &placed {
+            let here = stood.models.iter().find(|m| (m.x, m.z) == (p.x, p.z)).expect("each is drawn");
+            let state = p.state(&limb("north"));
+            assert_eq!(limb(sides[here.model.first as usize]), state, "{p:?}");
+            ways.insert(state);
+        }
+        assert!(placed.len() > 30 && ways.len() == 4, "{} limbs, {} ways", placed.len(), ways.len());
     }
 
     /// Where the water of MASSIF_WATER_WORLD (a .massif) stands over what
@@ -9593,6 +10038,280 @@ mod tests {
         assert_eq!((b.heights[10 * 128 + 10], b.depths[10 * 128 + 10]), (20 + 64, 43));
     }
 
+    /// The sea at the end of a map looks the same whatever order its tiles
+    /// came to the graphics card in. Where the top of one tile was drawn
+    /// after the map's side of another, the side showed dark through it, and
+    /// pale where it was drawn before: triangles and steps along the edge.
+    #[test]
+    fn the_sea_at_the_map_edge_is_drawn_in_one_order() {
+        use massif_core::world::{Dimension, DimensionKind, WorldMeta};
+        let Some((device, queue)) = card() else { return };
+        let mut w = World::new(WorldMeta::default());
+        let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320);
+        for z in 0..4 {
+            for x in 0..4 {
+                dim.ground_mut().insert(TilePos::new(x, z), massif_core::tile::Tile::ground(40.0, TerrainId::ROCK.0, 63));
+            }
+        }
+        w.dims = vec![dim];
+        let mut tiles: Vec<TilePos> = w.dims[0].ground().positions().collect();
+        tiles.sort_unstable_by_key(|t| (t.z, t.x));
+        let size = [600, 380];
+        // Over the sea, and in it.
+        for (k, camera) in [Camera { target: [256.0, 63.0, 120.0], yaw: 0.7, pitch: 0.3, distance: 120.0 }, Camera { target: [256.0, 52.0, 120.0], yaw: 0.7, pitch: 0.02, distance: 60.0 }].into_iter().enumerate() {
+            let one = seen(&mut laid(&device, &queue, &w, &tiles, STYLE), &w, &tiles, camera, size, false);
+            tiles.reverse();
+            let other = seen(&mut laid(&device, &queue, &w, &tiles, STYLE), &w, &tiles, camera, size, false);
+            keep_shot(&one, &format!("sea-edge-{k}-a"));
+            keep_shot(&other, &format!("sea-edge-{k}-b"));
+            let apart = one.pixels().zip(other.pixels()).filter(|(a, b)| a.0.iter().zip(&b.0).any(|(a, b)| a.abs_diff(*b) > 3)).count();
+            assert!(apart < 60, "view {k}: {apart} pixels hang on the order of the tiles");
+        }
+    }
+
+    /// The water of a chunk lies as it is drawn: its tops first, from the
+    /// lowest up, for those under the eyes to be the first of them, then its
+    /// sides.
+    #[test]
+    fn the_waters_tops_lie_before_its_sides() {
+        let w = sea_and_river();
+        let (mut heights, mut sides) = (0, 0);
+        for t in w.dims[0].ground().positions() {
+            let water = build_tile(&w.dims[0], &w.registry, 63.0, w.meta.seed, t, STYLE).faces.water;
+            let tops = water.iter().take_while(|f| f.dir == UP).count();
+            assert!(water[tops..].iter().all(|f| f.dir != UP), "a top among the sides of {t:?}");
+            assert!(water[..tops].is_sorted_by_key(|f| f.y), "the tops of {t:?}");
+            heights = heights.max(water[..tops].chunk_by(|a, b| a.y == b.y).count());
+            sides += water.len() - tops;
+        }
+        assert!(heights > 3 && sides > 100, "{heights} heights in a tile, {sides} sides");
+    }
+
+    /// A graphics card to draw on, if the machine has one.
+    fn card() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: skipping");
+            return None;
+        };
+        Some(pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap())
+    }
+
+    /// `world` on the graphics card, its tiles in the order of `tiles`.
+    fn laid(device: &wgpu::Device, queue: &wgpu::Queue, world: &World, tiles: &[TilePos], style: Style) -> Renderer3d {
+        let dim = &world.dims[0];
+        let mut renderer = Renderer3d::new(device, queue);
+        let shape = GridShape::of(dim, PAGE_BUDGET).unwrap();
+        renderer.set_grid(shape.stride, shape.page0, shape.pages, &shape.present).unwrap();
+        let mut pairs = Pairs::default();
+        for &t in tiles {
+            let b = build_tile(dim, &world.registry, world.meta.sea_level as f32, world.meta.seed, t, style);
+            renderer.upload_columns(t, &pairs.pack(&b));
+            renderer.upload(t, &b.faces);
+        }
+        renderer.flush();
+        renderer.set_palette(pairs.list());
+        renderer
+    }
+
+    /// What `camera` sees of it, in the views' own look or the game's (its
+    /// textures set before).
+    fn seen(renderer: &mut Renderer3d, world: &World, tiles: &[TilePos], camera: Camera, size: [u32; 2], game: bool) -> image::RgbaImage {
+        renderer.ensure_target(size);
+        let origin = (camera.target[0].floor() as i32, camera.target[2].floor() as i32);
+        let mut globals = camera.globals(origin, size[0] as f32 / size[1] as f32, 512.0, Sky::GAME, size[1]);
+        if game {
+            let (materials, fluids) = renderer.look_info();
+            globals.look = [1.0, 1.0, CLOUDS_Y, materials as f32];
+            globals.rock = [world.registry.well_known.stone.0 as f32, world.registry.well_known.deepslate.0 as f32, fluids[0] as f32, fluids[1] as f32];
+        }
+        renderer.render(&globals, origin, tiles, world.dims[0].min_y, Substrate { stone: [128; 3], deepslate: [80; 3], whole: false }, size);
+        renderer.wait();
+        let (w, h, rgba) = renderer.read_image().expect("the image");
+        image::RgbaImage::from_raw(w, h, rgba).unwrap()
+    }
+
+    /// Kept in MASSIF_SNAPSHOT_DIR, when it is set.
+    fn keep_shot(image: &image::RgbaImage, name: &str) {
+        if let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(std::path::PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            image.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+    }
+
+    /// A map of 5 × 4 tiles: the sea in the west, and a river coming down to
+    /// it from the east in steps of 3 blocks and one fall of 14, through a
+    /// lake that stands higher.
+    fn sea_and_river() -> World {
+        use massif_core::coords::local_index;
+        use massif_core::world::{Dimension, DimensionKind, WorldMeta};
+        let mut w = World::new(WorldMeta::default());
+        let grass = w.registry.terrain_by_name("Grass").unwrap();
+        let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320);
+        for tz in 0..4 {
+            for tx in 0..5 {
+                let mut tile = massif_core::tile::Tile::ground(60.0, grass.0, massif_core::tile::NO_FLUID);
+                for z in 0..128 {
+                    for x in 0..128 {
+                        let (wx, wz) = (tx * 128 + x, tz * 128 + z);
+                        let up = (wx - 230).max(0);
+                        // The land, and the river's level at this place.
+                        let land = 46.0 + (wx - 150).max(0) as f32 * 0.22 + if wx > 420 { 14.0 } else { 0.0 } + ((wx as f32 * 0.05).sin() + (wz as f32 * 0.07).cos()) * 1.5;
+                        let level = 63 + up / 24 * 3 + if wx > 420 { 14 } else { 0 };
+                        let middle = 250.0 + (wx as f32 * 0.02).sin() * 24.0;
+                        let off = (wz as f32 - middle).abs();
+                        let lake = ((wx - 340) as f32).hypot(wz as f32 - 380.0) < 46.0;
+                        let k = local_index(x, z);
+                        if lake {
+                            tile.top.set(k, 88.0);
+                            tile.fluid.set(k, 96);
+                        } else if wx > 200 && off < 9.0 {
+                            tile.top.set(k, level as f32 - 4.0);
+                            tile.fluid.set(k, level as i16);
+                        } else {
+                            let bank = if wx > 200 && off < 14.0 { land.max(level as f32 + 1.0) } else { land };
+                            tile.top.set(k, if ((wx - 340) as f32).hypot(wz as f32 - 380.0) < 52.0 { 98.0 } else { bank });
+                            if bank < 63.0 {
+                                tile.fluid.set(k, 63);
+                            }
+                        }
+                    }
+                }
+                dim.ground_mut().insert(TilePos::new(tx, tz), tile);
+            }
+        }
+        w.dims = vec![dim];
+        w
+    }
+
+    /// The waters of the 3D View (MASSIF_SNAPSHOT_DIR): the sea at the edge
+    /// of the map, a river, a fall, waters at several heights, the eyes under
+    /// water, lava, the caves' X-ray, in the views' own look and the game's.
+    #[test]
+    fn the_waters_from_every_side() {
+        if std::env::var_os("MASSIF_SNAPSHOT_DIR").is_none() {
+            return;
+        }
+        let Some((device, queue)) = card() else { return };
+        let mut w = sea_and_river();
+        let cat = massif_assets::load_newest().and_then(Result::ok);
+        if let Some(cat) = &cat {
+            massif_assets::apply_colors(&mut w.registry, cat);
+        }
+        let mut tiles: Vec<TilePos> = w.dims[0].ground().positions().collect();
+        // As they come while a map loads: in no order.
+        tiles.sort_unstable_by_key(|t| (t.x * 7 + t.z * 5) % 11);
+        let most = device.limits().max_texture_array_layers as usize;
+        let atlas = cat.as_ref().map_or_else(crate::textures::Atlas::plain, |c| crate::textures::atlas(&w.registry, c, most));
+        let eyes = |target: [f64; 3], yaw: f32, pitch: f32, distance: f32| Camera { target, yaw, pitch, distance };
+        let views = [
+            ("edge", eyes([60.0, 63.0, 30.0], 0.6, 0.25, 150.0)),
+            ("edge-outside", eyes([20.0, 58.0, 20.0], 3.9, 0.12, 140.0)),
+            ("river", eyes([320.0, 72.0, 250.0], -1.3, 0.45, 150.0)),
+            ("fall", eyes([418.0, 90.0, 262.0], -1.1, 0.2, 60.0)),
+            ("heights", eyes([330.0, 80.0, 320.0], -0.7, 0.35, 330.0)),
+            ("under", eyes([60.0, 56.0, 60.0], 0.7, 0.05, 40.0)),
+            ("under-lower-than-river", eyes([200.0, 66.0, 250.0], -1.4, -0.15, 40.0)),
+        ];
+        for (tag, style) in [("", STYLE), ("lava-", Style { lava: true, ..STYLE }), ("xray-", Style { xray: true, ..STYLE })] {
+            let mut renderer = laid(&device, &queue, &w, &tiles, style);
+            renderer.set_look(&atlas, Some(&crate::textures::clouds(cat.as_ref())));
+            for (name, camera) in views {
+                for game in [false, true] {
+                    let image = seen(&mut renderer, &w, &tiles, camera, [1280, 720], game);
+                    keep_shot(&image, &format!("water-{tag}{name}{}", if game { "-game" } else { "" }));
+                }
+            }
+        }
+    }
+
+    /// What the water costs the graphics card (MASSIF_PERF): 4,096 tiles of
+    /// islands in the sea, and 1,024 of hills under water that stands at the
+    /// height of the ground, a step or a slope nearly everywhere, seen from
+    /// afar, from low, and from under the highest water; at 1,600 × 1,000,
+    /// and small, where the corners of the faces weigh more. Times to give
+    /// the card a frame, and to have it drawn.
+    #[test]
+    fn a_sea_of_many_tiles_on_the_gpu() {
+        use massif_core::world::{Dimension, DimensionKind, WorldMeta};
+        if std::env::var_os("MASSIF_PERF").is_none() {
+            return;
+        }
+        let Some((device, queue)) = card() else { return };
+        for (name, landform, side, flooded) in [("sea", Landform::Islands, 64, false), ("rivers", Landform::Hills, 32, true)] {
+            let mut from = generate(&GenParams { tiles_x: 16, tiles_z: 16, landform, seed: 5, ..GenParams::default() });
+            let around: Vec<TilePos> = from.dims[0].ground().positions().collect();
+            if flooded {
+                for &t in &around {
+                    let tile = from.dims[0].ground_mut().tile_mut(t).unwrap();
+                    for i in 0..(TILE_SIZE * TILE_SIZE) as usize {
+                        let top = tile.top.get(i);
+                        tile.fluid.set(i, top.floor() as i16 + 2);
+                    }
+                }
+            }
+            let (lo, _) = from.dims[0].bounds().unwrap();
+            let built: HashMap<TilePos, TileBuild> = around.iter().map(|&t| (t, build_tile(&from.dims[0], &from.registry, 63.0, from.meta.seed, t, STYLE))).collect();
+            // The map's own edge around it, its middle again and again.
+            let mut w = World::new(WorldMeta::default());
+            let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320);
+            let blank = massif_core::tile::Tile::ground(40.0, TerrainId::ROCK.0, 63);
+            for z in 0..side {
+                for x in 0..side {
+                    dim.ground_mut().insert(TilePos::new(x, z), blank.clone());
+                }
+            }
+            w.dims = vec![dim];
+            let tiles: Vec<TilePos> = w.dims[0].ground().positions().collect();
+            let source = |t: TilePos| {
+                let at = |v: i32| if v == 0 { 0 } else if v == side - 1 { 15 } else { 1 + (v - 1) % 14 };
+                &built[&TilePos::new(lo.x + at(t.x), lo.z + at(t.z))]
+            };
+            let mut renderer = Renderer3d::new(&device, &queue);
+            let shape = GridShape::of(&w.dims[0], PAGE_BUDGET).unwrap();
+            renderer.set_grid(shape.stride, shape.page0, shape.pages, &shape.present).unwrap();
+            let mut pairs = Pairs::default();
+            let (mut tops, mut sides, mut solid) = (0, 0, 0);
+            for &t in &tiles {
+                let b = source(t);
+                renderer.upload_columns(t, &pairs.pack(b));
+                renderer.upload(t, &b.faces);
+                let up = b.faces.water.iter().filter(|f| f.dir == UP).count();
+                (tops, sides, solid) = (tops + up, sides + b.faces.water.len() - up, solid + b.faces.solid.len());
+            }
+            renderer.flush();
+            renderer.set_palette(pairs.list());
+            eprintln!("{name}: {} tiles, {tops} tops and {sides} sides of water, {solid} solid faces, {:.0} MB on the card", tiles.len(), renderer.bytes() as f64 / 1048576.0);
+            let middle = side as f64 * 64.0;
+            for (view, camera) in [
+                ("whole map", Camera { target: [middle, 63.0, middle], yaw: 0.7, pitch: 0.8, distance: side as f32 * 150.0 }),
+                ("low", Camera { target: [middle, 80.0, middle], yaw: 0.7, pitch: 0.12, distance: 400.0 }),
+                ("under the highest", Camera { target: [middle, 50.0, middle], yaw: 0.7, pitch: 0.02, distance: 100.0 }),
+            ] {
+                for size in [[1600u32, 1000], [320, 200]] {
+                    renderer.ensure_target(size);
+                    let (mut given, mut drawn) = (Vec::new(), Vec::new());
+                    for k in 0..60 {
+                        let camera = Camera { yaw: camera.yaw + (k % 10) as f32 * 0.01, ..camera };
+                        let origin = (middle as i32, middle as i32);
+                        let globals = camera.globals(origin, 1.6, side as f32 * 128.0, Sky::GAME, size[1]);
+                        let t = Instant::now();
+                        renderer.render(&globals, origin, &tiles, -64, Substrate { stone: [128; 3], deepslate: [80; 3], whole: false }, size);
+                        let cpu = t.elapsed().as_secs_f64() * 1000.0;
+                        renderer.wait();
+                        if k >= 10 {
+                            given.push(cpu);
+                            drawn.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    given.sort_by(f64::total_cmp);
+                    drawn.sort_by(f64::total_cmp);
+                    eprintln!("{name}, {view}, {} × {}: given {:.3} ms, drawn best {:.3} ms, middle {:.3} ms", size[0], size[1], given[0], drawn[0], drawn[drawn.len() / 2]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn walls_only_where_neighbours_leave_air() {
         let mut out = Vec::new();
@@ -9693,6 +10412,34 @@ mod tests {
         // None on grass, north of z = 0.
         let b = build_tile(dim, &w.registry, 63.0, w.meta.seed, TilePos::new(-1, 0), STYLE);
         assert!(!b.faces.solid.iter().any(|f| f.dir >> 3 != 0), "grass has no pieces of its own");
+    }
+
+    /// A trunk kept block for block on the ground (as a world imported with
+    /// what stands on it): its sides are its log all the way down, not the
+    /// rock under the ground's soil.
+    #[test]
+    fn a_kept_trunk_shows_its_log_down_to_the_ground() {
+        use massif_core::registry::{Mix, Stratum, TerrainDef, TerrainId};
+        let mut w = World::new(massif_core::world::WorldMeta::default());
+        let reg = &mut w.registry;
+        let log = reg.intern_block("minecraft:poplar_log", [90, 70, 50]);
+        reg.terrains.push(TerrainDef { name: "Poplar log".into(), group: "Test".into(), color: [90, 70, 50], strata: vec![Stratum { blocks: vec![(log, 1)], depth: (4096, 4096), mix: Mix::Grain }], submerged_top: None, biome_hint: None });
+        let trunk = TerrainId((reg.terrains.len() - 1) as u16);
+        let tile = TilePos::new(0, 0);
+        w.dims[0].ground_mut().insert(tile, massif_core::tile::Tile::ground(80.0, 0, massif_core::NO_FLUID));
+        let mut v = massif_core::voxel::VoxelChunk::air();
+        for ly in 0..8 {
+            v.set(5, ly, 5, 255);
+            v.set_terrain(5, ly, 5, Some(trunk));
+        }
+        w.dims[0].voxels.insert(massif_core::voxel::ChunkPos { x: 0, y: 5, z: 0 }, std::sync::Arc::new(v));
+        let b = build_tile(&w.dims[0], &w.registry, 63.0, w.meta.seed, tile, STYLE);
+        let sides: Vec<&Face> = b.faces.solid.iter().filter(|f| f.dir == EAST && f.x == 6 && f.z == 5).collect();
+        assert!(!sides.is_empty(), "the trunk has an east side");
+        for f in &sides {
+            assert_eq!(f.mat, log.0, "the trunk's side at y {} ({} high) is its log", f.y, f.h);
+        }
+        assert_eq!(sides.iter().map(|f| f.h as i32).sum::<i32>(), 8, "all 8 blocks of the trunk");
     }
 
     /// Smooth terrain over a terrain of a mix (Jack's "Mixed Upland"): each
@@ -9826,6 +10573,57 @@ mod tests {
         shot(&w, Style { water: false, ..STYLE }, "3d-water-hidden.png");
         w.registry.covers[low as usize - 1].hidden = true;
         shot(&w, STYLE, "3d-cover-hidden.png");
+    }
+
+    /// With Smooth terrain on, the layers and slabs over the ground show
+    /// what the view colours the ground by, not their block: in Height,
+    /// Slope, Biome and Relief every face of the land is of the view's
+    /// colours, and an annotation goes over them (MASSIF_SNAPSHOT_DIR: hills
+    /// in Slope, `3d-smooth-slope.png`; needs a GPU).
+    #[test]
+    fn smooth_pieces_take_the_colours_of_the_view() {
+        let mut w = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Hills, seed: 21, ..GenParams::default() });
+        let stone = w.registry.terrain_by_name("Stone").unwrap();
+        for pos in w.dims[0].ground().positions().collect::<Vec<_>>() {
+            let t = w.dims[0].ground_mut().tile_mut(pos).unwrap();
+            for i in 0..massif_core::TILE_AREA {
+                t.terrain.set(i, stone.0);
+            }
+        }
+        SMOOTH_HERE.with(|s| *s.borrow_mut() = Some(std::sync::Arc::new(massif_core::shapes::SmoothSettings { on: true, ..Default::default() })));
+        let tile = TilePos::new(0, 0);
+        let is_piece = |f: &Face| (1..8).any(|e| [UP, EAST, WEST, SOUTH, NORTH].iter().any(|&d| f.dir == part(d, e)));
+        let ramp: Vec<[u8; 3]> = (0..=900).map(|d| slope_color(d as f32 / 10.0)).collect();
+        let near = |c: [u8; 4], to: &[[u8; 3]]| to.iter().any(|t| (0..3).all(|k| c[k].abs_diff(t[k]) <= 2));
+        for mode in [MapMode::Height, MapMode::Slope, MapMode::Biome, MapMode::Relief] {
+            let b = build_tile(&w.dims[0], &w.registry, 63.0, w.meta.seed, tile, Style { mode, water: false, objects: false, ..STYLE });
+            let pieces: Vec<&Face> = b.faces.solid.iter().filter(|f| is_piece(f)).collect();
+            assert!(pieces.len() > 1000, "{mode:?}: {} faces of pieces", pieces.len());
+            assert!(pieces.iter().all(|f| f.mat == 0), "{mode:?}: a piece shows its block");
+            let colors: Vec<[u8; 3]> = match mode {
+                MapMode::Slope => ramp.clone(),
+                MapMode::Height => (-64..320).map(|y| height_color(y as f32, 63.0)).collect(),
+                MapMode::Biome => w.registry.biomes.iter().map(|b| b.color).collect(),
+                _ => vec![[206, 206, 210], [190, 190, 194]],
+            };
+            let odd: Vec<_> = pieces.iter().filter(|f| !near(f.color, &colors)).map(|f| f.color).take(5).collect();
+            assert!(odd.is_empty(), "{mode:?}: colours out of the view's: {odd:?}");
+        }
+        // In Terrain, the blocks' own.
+        let b = build_tile(&w.dims[0], &w.registry, 63.0, w.meta.seed, tile, STYLE);
+        assert!(b.faces.solid.iter().filter(|f| is_piece(f)).all(|f| f.mat != 0), "in Terrain, a piece shows its block");
+        if let (Some(dir), Some((device, queue))) = (std::env::var_os("MASSIF_SNAPSHOT_DIR").map(std::path::PathBuf::from), gpu()) {
+            let mut renderer = Renderer3d::new(&device, &queue);
+            renderer.ensure_target([1600, 900]);
+            let h = massif_core::ops::height_at(&w.dims[0], 0, 0, 0, massif_core::ops::Surface::Top).unwrap_or(70.0) as f64;
+            let camera = Camera { target: [0.0, h, 0.0], yaw: 0.75, pitch: 0.4, distance: 90.0 };
+            let tiles = load(&mut renderer, &w, Style { mode: MapMode::Slope, ..STYLE });
+            let globals = camera.globals((0, 0), 16.0 / 9.0, 512.0, Sky::flat([120, 160, 205]), 900);
+            renderer.render(&globals, (0, 0), &tiles, w.dims[0].min_y, Substrate { whole: true, ..substrate(&w) }, [8192, 8192]);
+            let (width, height, rgba) = renderer.read_image().unwrap();
+            image::save_buffer(dir.join("3d-smooth-slope.png"), &rgba, width, height, image::ColorType::Rgba8).unwrap();
+        }
+        SMOOTH_HERE.with(|s| *s.borrow_mut() = None);
     }
 
     /// Lily pads painted over a pond and the land beside it float as thin
@@ -10077,6 +10875,9 @@ mod tests {
         assert_eq!((cave & HEIGHT_MASK, (cave >> HEIGHT_BITS) & 0x3ff, cave >> 22), (0, 104, 114));
         let overhang = air_bits(&[span(50, 70)], -64);
         assert_eq!(((overhang >> HEIGHT_BITS) & 0x3ff, overhang >> 22), (0, 114), "air from the bottom of the world");
+        // Blocks kept on the ground, one on the other, are ground: no air.
+        let trunk = air_bits(&[span(-64, 40), span(40, 44), span(44, 46)], -64);
+        assert_eq!(((trunk >> HEIGHT_BITS) & 0x3ff, trunk >> 22), (110, 110));
         let b = TileBuild { airs: vec![0, cave, 0], ..b };
         assert_eq!(pairs.pack(&b)[1], cave);
         for i in 0..5000u32 {
@@ -10141,6 +10942,16 @@ mod tests {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).ok()
+    }
+
+    /// Where the checks count on a graphics card (`MASSIF_NEEDS_GPU`, set on
+    /// GitHub's machines), there is one: without it, the tests that draw
+    /// return at once and would pass for nothing.
+    #[test]
+    fn a_graphics_card_is_there_when_counted_on() {
+        if std::env::var_os("MASSIF_NEEDS_GPU").is_some() {
+            assert!(gpu().is_some(), "no graphics card: the tests that draw did not run");
+        }
     }
 
     /// Put every tile of a world on the GPU.
@@ -10614,13 +11425,7 @@ mod perf {
         let style = Style { mode: MapMode::TrueColour, water: true, lava: false, notes: None, caves: massif_core::compose::Caves::Openings, xray: false, objects: true, density: false };
         let dim = &world.dims[0];
         let tiles: Vec<TilePos> = dim.ground().positions().collect();
-        let cpu = || {
-            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-            // SAFETY: getrusage only fills the struct it is given.
-            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-            let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
-            t(usage.ru_utime) + t(usage.ru_stime)
-        };
+        let cpu = || crate::devtools::cpu_time().map_or(0.0, |t| t.as_secs_f64());
         let (mut wall, mut cpu_best) = (f64::MAX, f64::MAX);
         let mut built = Vec::new();
         for _ in 0..3 {
@@ -10752,7 +11557,7 @@ mod perf {
         let n = TILE_SIZE as usize;
         let t = Instant::now();
         for _ in 0..10 {
-            let standing = Standing { reg, seed: world.meta.seed, lava: false, objects: true, truth: None };
+            let standing = Standing { reg, seed: world.meta.seed, lava: false, objects: true, structures: true, truth: None };
             std::hint::black_box(compose_area(dim, -1, -1, n + 2, n + 2, style.mode, style.water, style.caves, Some(standing)));
         }
         eprintln!("compose a tile: {:.1} ms", t.elapsed().as_secs_f32() * 100.0);
@@ -11561,7 +12366,7 @@ mod gradient_shots {
                     TreePreset::Spruce => ("norway_spruce", "conquest:dark_spruce_needles"),
                     _ => ("oak", "oak"),
                 };
-                let p = TreeParams { engine: Engine::Growth, block_set: Some(Box::new(set.clone())), height: tall.max(6.0), seed: k as u64 + 1, wood: wood.into(), leaves: leaves.into(), ..preset.params_at(TreeScale::Grand) };
+                let p = TreeParams { engine: Engine::Growth, block_set: Some(set.clone()), height: tall.max(6.0), seed: k as u64 + 1, wood: wood.into(), leaves: leaves.into(), ..preset.params_at(TreeScale::Grand) };
                 let mut ours = massif_core::treegen::grow(&p, "ours");
                 // (Experiments: every leaf at distance 7; no sprays of twigs.)
                 if std::env::var_os("MASSIF_QF_D7").is_some() {

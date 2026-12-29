@@ -18,8 +18,9 @@ use massif_core::TilePos;
 use massif_core::registry::{BlockId, CoverDef, Registry, Stratum, TerrainDef, TerrainId};
 use massif_core::tile::{NO_FLUID, Tile};
 use massif_core::treepack::TreeKind;
+use massif_core::water::IMPORT_HOT;
 use massif_core::world::Dimension;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const LAYERS: &str = "org.pepsoft.worldpainter.layers.";
 /// What the layers of WorldPainter's tree pack say they are.
@@ -75,9 +76,61 @@ pub enum Conv {
     River,
     /// A custom ground cover of water: water standing where painted, as
     /// Flood keeps it (a level in each column), once the whole dimension is
-    /// read. `sink`: how many blocks of the ground it takes the place of;
-    /// `rise`: how many it stands over the ground.
-    Water { sink: u8, rise: u8 },
+    /// read. `sink`: how many blocks of the ground it takes the place of,
+    /// fewer towards its `edge`; `rise`: how many it stands over the ground,
+    /// a cover of water blocks (`cover`, its number) where it cannot hold.
+    Water { sink: u8, rise: u8, cover: u16, edge: Edge },
+}
+
+/// How a ground cover that takes the place of the ground grows shallower
+/// towards its edge, over so many blocks (WorldPainter's `EdgeShape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Edge {
+    /// As deep up to its edge.
+    Sheer,
+    Linear(u8),
+    Rounded(u8),
+}
+
+impl Edge {
+    fn read(arena: &Arena, key: Value) -> Self {
+        let width = arena.field(key, "edgeWidth").and_then(|v| arena.int(v)).unwrap_or(0).clamp(0, 100) as u8;
+        match arena.field(key, "edgeShape").and_then(|v| arena.enum_name(v)) {
+            _ if width == 0 => Edge::Sheer,
+            // (Smooth is linear but for a block here and there.)
+            Some("LINEAR" | "SMOOTH") => Edge::Linear(width),
+            Some("ROUNDED") => Edge::Rounded(width),
+            _ => Edge::Sheer,
+        }
+    }
+
+    /// How many blocks inside its edge the cover is as deep as it gets.
+    fn reach(self) -> i32 {
+        match self {
+            Edge::Sheer => 0,
+            Edge::Linear(w) | Edge::Rounded(w) => w as i32 + 1,
+        }
+    }
+
+    /// How deep a cover `depth` blocks deep is at `distance` blocks from the
+    /// nearest column it is not painted on: a block at its edge, down to
+    /// its depth. Worked out from WorldPainter's exports: the linear edge of
+    /// covers three and four blocks deep is WorldPainter's block for block.
+    pub fn depth(self, depth: u8, distance: f64) -> u8 {
+        let more = depth.max(1) - 1;
+        let reach = self.reach() as f64;
+        if distance >= reach {
+            return depth;
+        }
+        1 + match self {
+            Edge::Sheer => more,
+            Edge::Linear(_) => (more as f64 * distance / reach) as u8,
+            Edge::Rounded(_) => {
+                let u = ((distance - 0.5) / reach).clamp(0.0, 1.0);
+                (more as f64 * (1.0 - (1.0 - u) * (1.0 - u)).sqrt()) as u8
+            }
+        }
+    }
 }
 
 impl Conv {
@@ -212,6 +265,9 @@ pub struct Converter {
     pub lay_covers: bool,
     /// The ground covers made of custom ground covers, by number.
     pub laid: Vec<u16>,
+    /// The ground covers of water blocks standing over the ground, by
+    /// number: laid only where that water cannot hold (see [`Conv::Water`]).
+    pub waters: Vec<u16>,
     /// Where WorldPainter's export comes to what each layer became: a
     /// combined layer's parts at their own layers' places, as WorldPainter
     /// exports them one by one.
@@ -283,7 +339,14 @@ impl Converter {
                 // cover of water blocks the 2D map and Flood know nothing of.
                 if self.lay_covers && blocks.iter().all(|(state, _)| state == "minecraft:water" || state == "minecraft:water[level=0]") {
                     let n = thickness.unsigned_abs().min(64) as u8;
-                    return vec![(if thickness < 0 { Conv::Water { sink: n, rise: 0 } } else { Conv::Water { sink: 0, rise: n } }, 1.0)];
+                    if thickness < 0 {
+                        return vec![(Conv::Water { sink: n, rise: 0, cover: 0, edge: Edge::read(arena, key) }, 1.0)];
+                    }
+                    let mut def = cover_def(&GroundCover { name, blocks: vec![("minecraft:water".to_owned(), 1)], thickness, smooth: false, blobs: None });
+                    def.palette = palette_of(arena, key, &mut mapper.registry);
+                    let cover = mapper.registry.add_cover(def);
+                    self.waters.push(cover);
+                    return vec![(Conv::Water { sink: 0, rise: n, cover, edge: Edge::Sheer }, 1.0)];
                 }
                 let cover = GroundCover { name, blocks, thickness, smooth, blobs };
                 if self.lay_covers {
@@ -700,6 +763,7 @@ fn object_layer(arena: &Arena, key: Value, name: &str, reg: &mut Registry) -> Op
     let int = |n: &str, default: i64| arena.field(key, n).and_then(|v| arena.int(v)).unwrap_or(default).clamp(1, 1 << 20) as u32;
     let settings = crate::placement::Settings { density: int("density", 20), grid: [int("gridX", 1), int("gridY", 1)], rotate };
     let (_, curve) = calibrate(&mut layer, reg, settings);
+    layer.wp_density = settings.density;
     Some((reg.add_object_layer(layer), curve))
 }
 
@@ -916,7 +980,8 @@ fn wp_object(arena: &Arena, object: Value) -> Option<(massif_core::objects::Obje
 /// ground's, the ground raised by the cover's thickness), tunnels (a level
 /// each: Carve, or Solid when floating) and caves carved where painted, as
 /// deep as the strength (Edit ▸ Caves over a selection of those weights).
-pub fn apply_after(dim: &mut Dimension, painted: &[(TilePos, After)], conv: &Converter, reg: &mut Registry, seed: i64, sea: i32) {
+/// Returns the covers of water blocks left somewhere (see [`lay_water`]).
+pub fn apply_after(dim: &mut Dimension, painted: &[(TilePos, After)], conv: &Converter, reg: &mut Registry, seed: i64, sea: i32) -> HashSet<u16> {
     use massif_core::compose::block_top;
     use massif_core::plane::Plane;
     const AREA: usize = massif_core::TILE_AREA;
@@ -944,14 +1009,13 @@ pub fn apply_after(dim: &mut Dimension, painted: &[(TilePos, After)], conv: &Con
                 }
             }
             tile.compact();
+            dim.ground_mut().trim_now_and_then(IMPORT_HOT);
         }
     }
 
     // Water laid where painted.
     let waters: Vec<(TilePos, Conv, &Vec<u8>)> = painted.iter().flat_map(|(pos, parts)| parts.iter().filter(|(c, _)| matches!(c, Conv::Water { .. })).map(move |(c, s)| (*pos, *c, s))).collect();
-    if !waters.is_empty() {
-        lay_water(dim, &waters);
-    }
+    let loose = if waters.is_empty() { HashSet::new() } else { lay_water(dim, &waters) };
 
     // Rivers, dug into the ground where painted.
     let rivers: Vec<(TilePos, &Vec<u8>)> = of(Conv::River).collect();
@@ -1055,6 +1119,7 @@ pub fn apply_after(dim: &mut Dimension, painted: &[(TilePos, After)], conv: &Con
                 tile.caves.set(i, n);
             }
             tile.compact();
+            dim.ground_mut().trim_now_and_then(IMPORT_HOT);
         }
         dim.caves = massif_core::caves::CaveLayers::new(defs);
     }
@@ -1064,6 +1129,7 @@ pub fn apply_after(dim: &mut Dimension, painted: &[(TilePos, After)], conv: &Con
     for level in &mut dim.levels {
         level.freeze();
     }
+    loose
 }
 
 /// WorldPainter's River layer, dug as its exporter digs it (RiverExporter,
@@ -1232,6 +1298,7 @@ pub fn dig_painted_rivers(dim: &mut Dimension, tiles: &[(TilePos, &Vec<u8>)], re
             }
         }
         tile.compact();
+        dim.ground_mut().trim_now_and_then(IMPORT_HOT);
     }
     // Down a slope, the water two blocks under each column's ground stands
     // over the lower bank beside it, and the game would run it out over the
@@ -1244,6 +1311,38 @@ pub fn dig_painted_rivers(dim: &mut Dimension, tiles: &[(TilePos, &Vec<u8>)], re
     }
 }
 
+/// A height for some columns of a tile only (those not [`f32::MIN`]): the
+/// rivers of a large map cross tens of thousands of tiles, 64 KB each were
+/// every column kept.
+struct Sparse {
+    /// Which columns have one, a bit each, and how many come before each 64.
+    has: [u64; massif_core::TILE_AREA / 64],
+    before: [u16; massif_core::TILE_AREA / 64],
+    heights: Vec<f32>,
+}
+
+impl Sparse {
+    fn new(whole: &[f32]) -> Self {
+        let mut s = Self { has: [0; massif_core::TILE_AREA / 64], before: [0; massif_core::TILE_AREA / 64], heights: whole.iter().copied().filter(|&h| h != f32::MIN).collect() };
+        let mut n = 0;
+        for (k, columns) in whole.chunks(64).enumerate() {
+            s.before[k] = n;
+            s.has[k] = columns.iter().enumerate().fold(0, |bits, (b, &h)| bits | u64::from(h != f32::MIN) << b);
+            n += s.has[k].count_ones() as u16;
+        }
+        s
+    }
+
+    fn get(&self, column: usize) -> Option<f32> {
+        let (k, b) = (column / 64, column % 64);
+        (self.has[k] >> b & 1 != 0).then(|| self.heights[self.before[k] as usize + (self.has[k] & ((1 << b) - 1)).count_ones() as usize])
+    }
+
+    fn whole(&self) -> Vec<f32> {
+        (0..massif_core::TILE_AREA).map(|i| self.get(i).unwrap_or(f32::MIN)).collect()
+    }
+}
+
 /// WorldPainter's ground covers of water ([`Conv::Water`]) as the map's
 /// water, the way Flood keeps it: each column painted takes a water level
 /// up to the top of the water the cover lays (the ground going down under
@@ -1251,34 +1350,49 @@ pub fn dig_painted_rivers(dim: &mut Dimension, tiles: &[(TilePos, &Vec<u8>)], re
 /// Then the water is made to hold, as a dug river's is
 /// ([`massif_core::water::seal_level`]): down a slope, where a column's
 /// water stands over the lower ground beside it, that ground rises back to
-/// what it had, or the water goes down to what holds it.
-fn lay_water(dim: &mut Dimension, waters: &[(TilePos, Conv, &Vec<u8>)]) {
+/// what it had, or the water goes down to what holds it. Water standing
+/// over the ground that cannot hold (a stream painted down a hillside) is
+/// laid as WorldPainter lays it, a cover of water blocks: the column keeps
+/// the cover it was painted with, and the others lose it. Returns the
+/// covers left somewhere.
+fn lay_water(dim: &mut Dimension, waters: &[(TilePos, Conv, &Vec<u8>)]) -> HashSet<u16> {
     use massif_core::compose::block_top;
     const AREA: usize = massif_core::TILE_AREA;
     // The ground each column painted had: its banks may rise back to it.
-    let mut dug: HashMap<TilePos, Vec<f32>> = HashMap::new();
-    for &(pos, conv, strength) in waters {
-        let Conv::Water { sink, rise } = conv else { continue };
+    let mut dug: HashMap<TilePos, Sparse> = HashMap::new();
+    let depths = water_depths(waters);
+    // The water standing over the ground: how high it is to be, the water
+    // that was there, and the cover it is painted with.
+    let mut standing: Vec<(TilePos, u16, u16, i16, i16)> = Vec::new();
+    for (&(pos, conv, strength), depths) in waters.iter().zip(&depths) {
+        let Conv::Water { sink, rise, cover, .. } = conv else { continue };
         let Some(tile) = dim.ground_mut().tile_mut(pos) else { continue };
-        let was = dug.entry(pos).or_insert_with(|| vec![f32::MIN; AREA]);
+        let mut was = dug.get(&pos).map_or_else(|| vec![f32::MIN; AREA], Sparse::whole);
         let (ox, oz) = pos.origin();
         for (i, &s) in strength.iter().enumerate() {
             let (x, z) = (ox + (i & 127) as i32, oz + (i >> 7) as i32);
-            if s == 0 || !tile.present(i) || !kept(s, Curve::Linear, x, z, 0x7761_7465_7200) {
+            if !tile.present(i) || !wet(s, x, z) {
                 continue;
             }
+            let sink = depths.as_ref().map_or(sink, |d| d[i]);
             // Twice painted: the ground goes down once.
             let ground = if was[i] == f32::MIN { tile.top.get(i) } else { was[i] };
             let (top, surface) = if sink > 0 { (ground - sink as f32, block_top(ground)) } else { (ground, block_top(ground) + rise as i32) };
             let f = tile.fluid.get(i);
             let own = if f != NO_FLUID && f as i32 > block_top(ground) { f as i32 } else { i32::MIN };
             was[i] = ground;
+            let level = surface.max(own).clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
             tile.top.set(i, top.min(tile.top.get(i)));
-            tile.fluid.set(i, surface.max(own).clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16);
+            tile.fluid.set(i, level);
+            if rise > 0 {
+                standing.push((pos, i as u16, cover, level, f));
+            }
         }
+        dug.insert(pos, Sparse::new(&was));
         tile.compact();
+        dim.ground_mut().trim_now_and_then(IMPORT_HOT);
     }
-    let painted = |x: i32, z: i32| dug.get(&TilePos::containing(x, z)).map(|w| w[massif_core::coords::local_index(x, z)]).filter(|&h| h != f32::MIN);
+    let painted = |x: i32, z: i32| dug.get(&TilePos::containing(x, z)).and_then(|w| w.get(massif_core::coords::local_index(x, z)));
     // A part of eight tiles a side at a time, where water was laid.
     const PART: i32 = 8;
     let mut parts: Vec<(i32, i32)> = dug.keys().map(|p| (p.x.div_euclid(PART), p.z.div_euclid(PART))).collect();
@@ -1287,6 +1401,96 @@ fn lay_water(dim: &mut Dimension, waters: &[(TilePos, Conv, &Vec<u8>)]) {
     let size = PART * massif_core::TILE_SIZE;
     let parts: Vec<massif_core::coords::BlockRect> = parts.into_iter().map(|(px, pz)| massif_core::coords::BlockRect::new(px * size, pz * size, (px + 1) * size, (pz + 1) * size)).collect();
     massif_core::water::seal_parts(dim.ground_mut(), &parts, &|x, z| painted(x, z).unwrap_or(f32::MIN), &|x, z| painted(x, z).is_some(), i16::MIN);
+    // What stands over the ground and does not hold: water blocks.
+    let mut left = HashSet::new();
+    let mut k = 0;
+    while k < standing.len() {
+        let pos = standing[k].0;
+        let end = k + standing[k..].iter().take_while(|s| s.0 == pos).count();
+        if let Some(tile) = dim.ground_mut().tile_mut(pos) {
+            for &(_, i, cover, level, was) in &standing[k..end] {
+                let i = i as usize;
+                // (Where a river is painted too, the ground went down.)
+                let holds = tile.fluid.get(i) >= level || Some(tile.top.get(i)) != dug[&pos].get(i);
+                if !holds {
+                    tile.fluid.set(i, was);
+                    left.insert(cover);
+                } else if tile.cover.get(i) == cover {
+                    let next = tile.stacked.pop_cover(i).unwrap_or(0);
+                    tile.cover.set(i, next);
+                } else {
+                    tile.stacked.remove(i, massif_core::layer_stack::Kind::Cover, cover);
+                }
+            }
+            tile.compact();
+            dim.ground_mut().trim_now_and_then(IMPORT_HOT);
+        }
+        k = end;
+    }
+    left
+}
+
+/// Whether a cover of water of strength `s` in column `(x, z)` is painted
+/// there.
+pub fn wet(s: u8, x: i32, z: i32) -> bool {
+    s != 0 && kept(s, Curve::Linear, x, z, 0x7761_7465_7200)
+}
+
+/// How deep each of `waters` is in each column, for those that grow
+/// shallower towards their edges: by the distance to the nearest column the
+/// same cover is not painted on.
+fn water_depths(waters: &[(TilePos, Conv, &Vec<u8>)]) -> Vec<Option<Vec<u8>>> {
+    use rayon::prelude::*;
+    const SIDE: i32 = massif_core::TILE_SIZE;
+    let tiles: HashMap<(TilePos, Conv), &Vec<u8>> = waters.iter().filter(|w| matches!(w.1, Conv::Water { edge, .. } if edge != Edge::Sheer)).map(|&(p, c, s)| ((p, c), s)).collect();
+    waters
+        .par_iter()
+        .map(|&(pos, conv, _)| {
+            let Conv::Water { sink, edge, .. } = conv else { return None };
+            if sink == 0 || edge == Edge::Sheer {
+                return None;
+            }
+            let reach = edge.reach();
+            let n = SIDE + 2 * reach;
+            let (ox, oz) = pos.origin();
+            // Each column in and around the tile, painted or not.
+            let mut painted = vec![false; (n * n) as usize];
+            for z in 0..n {
+                let mut x = 0;
+                while x < n {
+                    let (wx, wz) = (ox + x - reach, oz + z - reach);
+                    let p = TilePos::containing(wx, wz);
+                    let (from, row) = (wx - p.x * SIDE, (wz - p.z * SIDE) * SIDE);
+                    let run = (SIDE - from).min(n - x);
+                    if let Some(s) = tiles.get(&(p, conv)) {
+                        for k in 0..run {
+                            painted[(z * n + x + k) as usize] = wet(s[(row + from + k) as usize], wx + k, wz);
+                        }
+                    }
+                    x += run;
+                }
+            }
+            // How far the nearest bare column is along z, `reach` at most;
+            // then, over the columns beside, as the crow flies.
+            let mut along = vec![reach; (n * n) as usize];
+            for x in 0..n {
+                for (a, step) in [(0, 1), (n - 1, -1)] {
+                    let mut far = reach;
+                    for k in 0..n {
+                        let c = ((a + step * k) * n + x) as usize;
+                        far = if painted[c] { (far + 1).min(reach) } else { 0 };
+                        along[c] = along[c].min(far);
+                    }
+                }
+            }
+            let depths = (0..SIDE * SIDE).map(|i| {
+                let c = (i / SIDE + reach) * n + i % SIDE + reach;
+                let near = (-reach..=reach).map(|d| d * d + along[(c + d) as usize].pow(2)).min().unwrap_or(0);
+                edge.depth(sink, (near as f64).sqrt())
+            });
+            Some(depths.collect())
+        })
+        .collect()
 }
 
 /// A block state with a `layers` property made whole (`layers=8`); others
@@ -1921,6 +2125,16 @@ mod tests {
     /// block, its frequency a share of the rock in thousandths, its scale
     /// the size of its blobs, between the same heights, in its colour.
     #[test]
+    fn sparse_heights_are_those_kept() {
+        for share in [0u32, 1, 40, 99, 100] {
+            let whole: Vec<f32> = (0..massif_core::TILE_AREA as i32).map(|i| if massif_core::compose::hash2(i, 3, 7) % 100 < share { i as f32 * 0.25 - 60.0 } else { f32::MIN }).collect();
+            let s = Sparse::new(&whole);
+            assert_eq!(s.whole(), whole);
+            assert_eq!(s.heights.len(), whole.iter().filter(|&&h| h != f32::MIN).count());
+        }
+    }
+
+    #[test]
     fn underground_pockets_are_read() {
         use crate::javaser::tests::StreamWriter;
         use crate::javaser::*;
@@ -2244,5 +2458,26 @@ mod tests {
         let parts = conv.parts(arena, value, h, &mut mapper);
         let [(Conv::Laid { cover, .. }, _)] = parts[..] else { panic!("{parts:?}") };
         assert_eq!(mapper.registry.covers[cover as usize - 1].color, [0xF0, 0xD8, 0xE0]);
+    }
+
+    /// Covers of water three and two blocks deep, shallower over five blocks
+    /// from their edge, as WorldPainter exports them (Jack's River and
+    /// Shallow Water).
+    #[test]
+    fn a_river_cover_grows_shallower_towards_its_edge() {
+        let pos = TilePos::new(0, 0);
+        let conv = |sink| Conv::Water { sink, rise: 0, cover: 0, edge: Edge::Linear(5) };
+        // Painted from x = 100 on, into the tile to the east.
+        let west: Vec<u8> = (0..massif_core::TILE_AREA).map(|i| if i % 128 >= 100 { 255 } else { 0 }).collect();
+        let east: Vec<u8> = (0..massif_core::TILE_AREA).map(|i| if i % 128 < 4 { 255 } else { 0 }).collect();
+        let depths = |sink| water_depths(&[(pos, conv(sink), &west), (TilePos::new(1, 0), conv(sink), &east)]);
+        let row = |d: &[Option<Vec<u8>>], tile: usize, x: std::ops::Range<usize>| d[tile].as_ref().unwrap()[60 * 128..][x].to_vec();
+        let three = depths(3);
+        assert_eq!(row(&three, 0, 100..107), [1, 1, 2, 2, 2, 3, 3]);
+        assert_eq!((row(&three, 0, 122..128), row(&three, 1, 0..4)), (vec![3, 3, 3, 3, 3, 2], vec![2, 2, 1, 1]), "the edge in the tile beside");
+        assert_eq!(row(&depths(2), 0, 100..107), [1, 1, 1, 1, 1, 2, 2]);
+        // Nothing is painted north of the map's edge: bare there too.
+        assert_eq!([1, 2, 5].map(|z| three[0].as_ref().unwrap()[z * 128 + 110]), [1, 2, 3]);
+        assert_eq!((Edge::Sheer.depth(3, 1.0), Edge::Linear(5).depth(4, 2.0), Edge::Linear(8).depth(3, 4.47), Edge::Linear(8).depth(3, 5.0)), (3, 2, 1, 2));
     }
 }

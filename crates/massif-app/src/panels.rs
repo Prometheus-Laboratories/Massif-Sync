@@ -93,7 +93,7 @@ fn toggle_chip(ui: &mut Ui, icon: Icon, label: &str, on: bool) -> egui::Response
     let pal = Palette::of(ui);
     let font = egui::FontId::proportional(12.5);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, pal.text);
-    let (rect, response) = ui.allocate_exact_size(vec2(10.0 + 16.0 + 6.0 + galley.size().x + 12.0, 26.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(chip_width(ui, label), 26.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
     let fill = if on {
         pal.accent_soft
@@ -115,6 +115,37 @@ fn toggle_chip(ui: &mut Ui, icon: Icon, label: &str, on: bool) -> egui::Response
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
+}
+
+/// How wide [`player_chip`] is.
+pub fn player_width(ui: &Ui, narrow: bool) -> f32 {
+    if narrow {
+        return crate::header_fit::icon(ui, Icon::PersonStanding) + 2.0;
+    }
+    chip_width(ui, tr!("Player"))
+}
+
+fn chip_width(ui: &Ui, label: &str) -> f32 {
+    10.0 + 16.0 + 6.0 + ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.5), Color32::WHITE).size().x + 12.0
+}
+
+/// Player, in the headers of the 3D views: walking in the view, as in
+/// Minecraft; its picture alone where there is little room.
+pub fn player_chip(ui: &mut Ui, play: &mut bool, narrow: bool) {
+    let tip = crate::view3d::player_tip();
+    let chip = if narrow {
+        crate::widgets::toggle_button(ui, theme::glyph(Icon::PersonStanding).to_string(), *play).on_hover_text(tip)
+    } else {
+        toggle_chip(ui, Icon::PersonStanding, tr!("Player"), *play).on_hover_text(tip)
+    };
+    let on = *play;
+    chip.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr!("Player")));
+    if chip.clicked() {
+        *play = !*play;
+        crate::sounds::play(crate::sounds::Cue::Toggle);
+        // Space would press it again.
+        chip.surrender_focus();
+    }
 }
 
 // ------------------------------------------------------------------ tools --
@@ -181,11 +212,11 @@ pub fn tools_panel(ui: &mut Ui, tools: &mut ToolState) {
 // --------------------------------------------------------- tool settings --
 
 /// Along the top of the 3D Sculpt editor: the tool in hand — the one chosen
-/// in the Tools panel, as on the map —, the player, the brush — the one
+/// in the Tools panel, as on the map —, the brush — the one
 /// chosen in the Brushes panel, as on the map —, how big, how hard; with
 /// Paint, the terrain it paints; what the buttons do. Whether the brush was
 /// clicked, to show the Brushes panel.
-pub fn sculpt_toolbar(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLibrary, reg: &Registry) -> bool {
+pub fn sculpt_toolbar(ui: &mut Ui, tools: &mut ToolState, play: bool, library: &mut BrushLibrary, reg: &Registry) -> bool {
     use crate::tools::Use3d;
     let pal = Palette::of(ui);
     let use3d = tools.in_3d_here();
@@ -195,24 +226,6 @@ pub fn sculpt_toolbar(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
         ui.spacing_mut().interact_size.y = 22.0;
         let name = crate::i18n::tr_name(tools.tool.label());
         crate::cards::tool(tool_tag(ui, tools.tool, name, use3d != Use3d::MapOnly || tools.tool == Tool::Road), tools.tool);
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        // Walking in the view, as in Minecraft.
-        let player = toggle_chip(ui, Icon::PersonStanding, tr!("Player"), tools.sculpt.player).on_hover_text(
-            "See and walk the map as in Minecraft with Axiom: the game's blocks, light and sky. The cursor free, \
-             the left button looks around, the right one uses the tool (Alt: its inverse), the middle one picks a block, \
-             Ctrl turns about a point or moves the view, the wheel sets the flight speed. A click takes the mouse \
-             as in the game (Esc gives it back): the right button builds, the left one breaks. W A S D walk, \
-             Space jumps (twice: flies), Shift sneaks or goes down, Ctrl sprints, G turns Ghost on and off: \
-             flying through the ground, into caves",
-        );
-        if player.clicked() {
-            tools.sculpt.player = !tools.sculpt.player;
-            crate::sounds::play(crate::sounds::Cue::Toggle);
-            // Space would press it again.
-            player.surrender_focus();
-        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
@@ -241,7 +254,7 @@ pub fn sculpt_toolbar(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
         let hint = match use3d {
             Use3d::MapOnly if tools.tool == Tool::Road => std::borrow::Cow::Borrowed(tr!("Click: add a point · drag a point or the path: move it, curve it · wheel over a point: its bend · drag elsewhere: turn")),
             Use3d::MapOnly => tr!("{name} works on the map: here the left button turns the view, the right one moves it", name).into(),
-            _ if tools.sculpt.player => std::borrow::Cow::Borrowed(tr!("The keys and buttons: along the bottom of the view")),
+            _ if play => std::borrow::Cow::Borrowed(tr!("The keys and buttons: along the bottom of the view")),
             Use3d::Paint if tools.unpaint == crate::tools::Unpaint::MapTerrain => tr!("Left: paint · right: back to the map's terrain · Shift+drag: move · Alt+drag: turn · ⌘+wheel: size · Alt+wheel: fly to the point").into(),
             Use3d::Paint => tr!("Left: paint · right: what the height calls for · Shift+drag: move · Alt+drag: turn · ⌘+wheel: size · Alt+wheel: fly to the point").into(),
             Use3d::Smooth => tr!("Left: smooth · Shift+drag: move · Alt+drag: turn · ⌘+wheel: size · Alt+wheel: fly to the point").into(),
@@ -500,7 +513,9 @@ fn title_of(ui: &mut Ui, tool: Tool, name: &str, accent: Color32) {
             .fold(0.0, f32::max);
         let room = ui.available_width() - 2.0;
         let size = if longest > room { (14.0 * room / longest).floor().clamp(10.0, 14.0) } else { 14.0 };
-        ui.add(egui::Label::new(RichText::new(name).bold().size(size)).wrap());
+        let label = egui::Label::new(RichText::new(name).bold().size(size));
+        // Too long at the smallest too: cut (whole on hover), not broken.
+        ui.add(if longest * size / 14.0 > room { label.truncate() } else { label.wrap() });
     });
 }
 
@@ -632,30 +647,46 @@ fn tool_options(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: 
                     .custom_parser(crate::widgets::parse_percent)
             }
             let mut changed = false;
-            changed |= tip_row(ui, tr!("Width"), tr!("Width of the water at the source"), |ui| ui.add(crate::widgets::Field::new(&mut r.width, 2.0..=200.0).suffix(tr!(" blocks")).max_decimals(0)));
-            changed |= tip_row(ui, tr!("Flow"), tr!("How much wider and deeper it grows downstream"), |ui| ui.add(percent(&mut r.flow)));
-            changed |= tip_row(ui, tr!("Depth"), tr!("Depth of the water at the source"), |ui| ui.add(crate::widgets::Field::new(&mut r.depth, 1.0..=30.0).suffix(tr!(" blocks")).max_decimals(0)));
-            changed |= tip_row(ui, tr!("Erosion"), tr!("How much it wears the land beside its bed"), |ui| ui.add(percent(&mut r.erosion)));
-            changed |= tip_row(ui, tr!("Banks"), tr!("How far its banks slope back up to the land"), |ui| ui.add(crate::widgets::Field::new(&mut r.banks, 0.0..=120.0).suffix(tr!(" blocks")).max_decimals(0)));
-            changed |= tip_row(ui, tr!("Lakes"), tr!("Which hollows on its way fill up as lakes: none, the deep ones, all"), |ui| ui.add(percent(&mut r.lakes)));
-            crate::widgets::checkbox(ui, &mut r.water, tr!("Fill it with water"));
-            crate::widgets::checkbox(ui, &mut r.biome, tr!("River biome on its water"));
+            changed |= tip_row(ui, tr!("Width"), tr!("Its width near its source, on gentle land: a river is narrower where it is steep, and wider as it runs on"), |ui| ui.add(crate::widgets::Field::new(&mut r.width, 2.0..=200.0).suffix(tr!(" blocks")).max_decimals(0)));
+            changed |= tip_row(ui, tr!("Flow"), tr!("How much wider and deeper it grows as it runs on: fully only over a long way"), |ui| ui.add(percent(&mut r.flow)));
+            changed |= tip_row(ui, tr!("Depth"), tr!("Its depth near its source, on gentle land"), |ui| ui.add(crate::widgets::Field::new(&mut r.depth, 1.0..=30.0).suffix(tr!(" blocks")).max_decimals(0)));
+            changed |= tip_row(ui, tr!("Bends"), tr!("How much it winds where the land lets it"), |ui| ui.add(percent(&mut r.bends)));
             ui.horizontal(|ui| {
-                side_label(ui, tr!("Bed"));
-                let shown = if r.bed.is_empty() { tr!("As it is").to_owned() } else { r.bed.clone() };
-                let width = (ui.available_width() - ui.spacing().item_spacing.x).clamp(60.0, 150.0);
-                crate::widgets::combo("river bed").selected_text(shown).width(width).truncate().show_ui(ui, |ui| {
-                    if ui.selectable_label(r.bed.is_empty(), tr!("As it is")).clicked() {
-                        r.bed.clear();
-                    }
-                    for t in &doc.world.registry.terrains {
-                        if ui.selectable_label(t.name == r.bed, &t.name).clicked() {
-                            r.bed = t.name.clone();
-                        }
-                    }
-                });
+                side_label(ui, tr!("Tributaries"));
+                let now = [0.0f32, 0.4, 0.9].iter().enumerate().min_by(|a, b| (a.1 - r.tributaries).abs().total_cmp(&(b.1 - r.tributaries).abs())).map_or(0, |k| k.0);
+                if let Some(k) = crate::widgets::button_group(ui, "river tributaries", &[tr!("None"), tr!("Few"), tr!("Many")], &[now == 0, now == 1, now == 2]) {
+                    r.tributaries = [0.0, 0.4, 0.9][k];
+                    changed = true;
+                }
             });
-            changed |= tip_row(ui, tr!("Range"), tr!("The longest it runs from its source"), |ui| ui.add(crate::widgets::Field::new(&mut r.range, 16.0..=crate::tools::SPRING_REACH as f32).logarithmic(true).suffix(tr!(" blocks")).max_decimals(0)));
+            egui::CollapsingHeader::new(tr!("Details")).id_salt("river details").show(ui, |ui| {
+                changed |= tip_row(ui, tr!("Valley"), tr!("How wide a floor it wears beside it on gentle land"), |ui| ui.add(percent(&mut r.erosion)));
+                changed |= tip_row(ui, tr!("Gravel bars"), tr!("How much it parts round bars of gravel where it is wide"), |ui| ui.add(percent(&mut r.braids)));
+                changed |= tip_row(ui, tr!("Delta"), tr!("How far up it parts into arms before a low coast"), |ui| ui.add(percent(&mut r.delta)));
+                changed |= tip_row(ui, tr!("Lakes"), tr!("Which hollows on its way fill up as lakes: none, the deep ones, all"), |ui| ui.add(percent(&mut r.lakes)));
+                changed |= tip_row(ui, tr!("Range"), tr!("The longest it runs from its source"), |ui| ui.add(crate::widgets::Field::new(&mut r.range, 16.0..=crate::tools::SPRING_REACH as f32).logarithmic(true).suffix(tr!(" blocks")).max_decimals(0)));
+                changed |= crate::widgets::checkbox(ui, &mut r.water, tr!("Fill it with water")).changed();
+                changed |= crate::widgets::checkbox(ui, &mut r.biome, tr!("River biome on its water")).changed();
+                ui.horizontal(|ui| {
+                    side_label(ui, tr!("Bed"));
+                    let shown = if r.bed.is_empty() { tr!("As it is").to_owned() } else { r.bed.clone() };
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x).clamp(60.0, 150.0);
+                    crate::widgets::combo("river bed").selected_text(shown).width(width).truncate().show_ui(ui, |ui| {
+                        if ui.selectable_label(r.bed.is_empty(), tr!("As it is")).clicked() {
+                            r.bed.clear();
+                        }
+                        for t in &doc.world.registry.terrains {
+                            if ui.selectable_label(t.name == r.bed, &t.name).clicked() {
+                                r.bed = t.name.clone();
+                            }
+                        }
+                    });
+                });
+                if crate::widgets::button(ui, theme::with_icon(Icon::Dices, tr!("Shuffle"))).on_hover_text(tr!("Other bends and bars, along the same way")).clicked() {
+                    r.seed = r.seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    changed = true;
+                }
+            });
             crate::widgets::checkbox(ui, &mut r.draw_only, tr!("Draw only"));
             if r.draw_only {
                 ui.horizontal(|ui| {
@@ -687,27 +718,35 @@ fn tool_options(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, blocks: 
                 });
                 hint(ui, tr!("Paints its course, as wide as it would be dug, and leaves the land as it is: a stream cuts its own bed."));
             }
-            let spec = r.spring_spec(&doc.world.registry);
-            hint(
-                ui,
-                &tr!("{width:.0} × {depth:.0} at the source, {width_end:.0} × {depth_end:.0} at the end (width × depth).", width = spec.width, depth = spec.depth, width_end = spec.width_end, depth_end = spec.depth_end),
-            );
+            if let Some(main) = tools.river_draft.as_ref().and_then(|d| d.made.as_ref()).and_then(|n| n.rivers.first()) {
+                let (from, to) = main.knots.iter().fold((f32::MAX, 0.0f32), |(a, b), k| (a.min(2.0 * k.half), b.max(2.0 * k.half)));
+                let deep = main.knots.iter().fold(0.0f32, |a, k| a.max(k.depth));
+                hint(ui, &tr!("{from:.0} to {to:.0} blocks wide, {deep:.0} deep at most.", from, to, deep));
+            }
             ui.add_space(4.0);
             if changed && let Some(draft) = &mut tools.river_draft {
                 draft.plan(doc, &tools.river, None);
             }
-            match &tools.river_draft {
-                None => hint(ui, tr!("Click on land: where it springs. The water finds its way down.")),
-                Some(draft) => {
-                    ui.label(RichText::new(draft.summary()).strong());
-                    hint(ui, tr!("Drag the river to guide it · click elsewhere: where it ends · right-click a point: remove it."));
+            let drafted = tools.river_draft.as_ref().map(|d| (d.summary(), d.editing.is_some(), crate::tools::river_verb(d, &tools.river)));
+            match drafted {
+                None => {
+                    hint(ui, tr!("Click on land: where it springs. The water finds its way down."));
+                    if !doc.dimension().rivers.is_empty() {
+                        hint(ui, tr!("Click a river made with this tool to change it or take it away."));
+                    }
+                }
+                Some((summary, editing, label)) => {
+                    ui.label(RichText::new(summary).strong());
+                    hint(ui, tr!("Drag the river to guide it · click elsewhere: where it ends · right-click a point: remove it · wheel over a point: wider or narrower there."));
                     ui.horizontal(|ui| {
-                        let label = if tools.river.draw_only { tr!("Draw river") } else { tr!("Dig river") };
                         if crate::widgets::button(ui, theme::with_icon(Icon::Route, label)).on_hover_text(tr!("Enter")).clicked() {
                             tools.river_note = crate::tools::dig_draft(doc, tools);
                         }
                         if crate::widgets::button(ui, tr!("Cancel")).on_hover_text(tr!("Esc")).clicked() {
                             tools.river_draft = None;
+                        }
+                        if editing && crate::widgets::button(ui, tr!("Remove")).on_hover_text(tr!("Take it off the map: the land is again as it was before it")).clicked() {
+                            tools.river_note = crate::tools::remove_river(doc, tools);
                         }
                     });
                 }
@@ -1237,6 +1276,9 @@ pub fn brush_settings(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
         }
     });
 
+    crate::widgets::checkbox(ui, &mut tools.show_filter, tr!("Show on the map"))
+        .on_hover_text(tr!("Shades the 2D map by these options: dark where the brush does nothing, tinted where it acts."));
+
     section(ui, Icon::ArrowUpDown, tr!("Height limits"));
     height_limits(ui, f, heights, min_y, max_y, sea);
 
@@ -1253,6 +1295,14 @@ pub fn brush_settings(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
         crate::widgets::checkbox(ui, &mut f.slope_below, tr!("below"));
         crate::widgets::drag_enabled(ui, f.slope_above || f.slope_below, egui::DragValue::new(&mut f.slope).range(0.0..=90.0).speed(0.5).suffix("°"),
         );
+    });
+    ui.horizontal(|ui| {
+        ui.label(tr!("Slope detail")).on_hover_text(slope_detail_help());
+        let mut reach = f.reach();
+        let unit = if reach == 1 { tr!(" block") } else { tr!(" blocks") };
+        if crate::widgets::drag_enabled(ui, f.slope_above || f.slope_below, egui::DragValue::new(&mut reach).range(1..=massif_core::filter::MAX_SLOPE_REACH).speed(0.05).suffix(unit)).changed() {
+            f.slope_reach = reach;
+        }
     });
 
     section(ui, Icon::Compass, tr!("Facing"));
@@ -1310,6 +1360,11 @@ pub fn brush_settings(ui: &mut Ui, tools: &mut ToolState, library: &mut BrushLib
     section(ui, Icon::Ruler, tr!("Distance"));
     crate::keep_away_ui::keep_away_editor(ui, &mut f.keep_away, reg, &|| crate::keep_away_ui::structure_blocks(structures), "brush keep away", true);
     crate::keep_away_ui::only_near_editor(ui, &mut f.only_near, reg, &|| crate::keep_away_ui::structure_blocks(structures), "brush only near");
+}
+
+/// What Slope detail sets, where it is set.
+pub fn slope_detail_help() -> &'static str {
+    tr!("How far around each column its slope is measured. 1 follows every step of the land, as WorldPainter does; more follows the hillside as a whole and leaves its steps out.")
 }
 
 /// The pattern of the Paint tool: its shape, its terrains and their
@@ -1423,79 +1478,6 @@ pub fn object_picture(def: &massif_core::objects::ObjectDef) -> egui::ColorImage
         }
     }
     egui::ColorImage::new([iw, ih], pixels)
-}
-
-/// The picture of an object with its blocks' textures, as the inventory
-/// shows a block: each block a cube of its top and side textures, `s`
-/// pixels wide (a thin one, a fence, a wall, a mod's branch, half as wide),
-/// laid from the back to the front. A block the catalogue does not know is
-/// a cube of the object's colour for it.
-pub fn object_picture_textured(def: &massif_core::objects::ObjectDef, cat: &massif_assets::Catalogue, s: usize) -> egui::ColorImage {
-    let [w, h, l] = def.size.map(|s| s as usize);
-    let s = s.max(4) & !3;
-    // The cube of each block of the palette, and where in a cell it goes.
-    let sprites: Vec<(Vec<u8>, usize, usize)> = (0..def.palette.len())
-        .map(|k| {
-            let state = &def.palette[k];
-            let id = state.split('[').next().unwrap_or(state);
-            let leafy = id.ends_with("leaves") || id.ends_with("needles") || id.contains("leaf");
-            match cat.block(id) {
-                Some(b) => {
-                    let size = if b.full_cube || leafy { s } else { s / 2 };
-                    (massif_assets::cube_icon(cat, b, size), size, (s - size) / 2)
-                }
-                None => {
-                    let c = def.color(k as u16);
-                    let size = if leafy || id.ends_with("_log") || id.ends_with("_wood") { s } else { s / 2 };
-                    (massif_assets::cube_of(None, None, [c, c], size), size, (s - size) / 2)
-                }
-            }
-        })
-        .collect();
-    // What lies under the foot is in the ground: only the top of its
-    // highest layer shows.
-    let foot = (def.anchor[1] as usize).min(h);
-    let base = foot.saturating_sub(1);
-    let (iw, ih) = ((w + l) * s / 2 + s / 2, (w + l) * s / 4 + (h - base) * s / 2 + s / 2);
-    let mut rgba = vec![0u8; iw * ih * 4];
-    for d in 0..w + l {
-        for y in base..h {
-            for x in d.saturating_sub(l - 1)..=d.min(w - 1) {
-                let z = d - x;
-                let k = def.at(x, y, z) as usize;
-                if k == 0 {
-                    continue;
-                }
-                // Hidden on its three sides seen.
-                let solid = |x: usize, y: usize, z: usize| x < w && y < h && z < l && def.at(x, y, z) != 0;
-                if solid(x + 1, y, z) && solid(x, y + 1, z) && solid(x, y, z + 1) {
-                    continue;
-                }
-                let Some((sprite, size, at)) = sprites.get(k) else { continue };
-                let under = y < foot;
-                let (ox, oy) = ((x + l - 1 - z) * s / 2 + at, (x + z) * s / 4 + (h - 1 - y) * s / 2 + at);
-                for sy in 0..*size {
-                    for sx in 0..*size {
-                        let i = (sy * size + sx) * 4;
-                        if sprite[i + 3] < 128 {
-                            continue;
-                        }
-                        // (Its top face only: above the sides' upper edges.)
-                        if under && 4 * sy >= *size + 2 * sx.min(*size - sx) {
-                            continue;
-                        }
-                        let (px, py) = (ox + sx, oy + sy);
-                        if px < iw && py < ih {
-                            let o = (py * iw + px) * 4;
-                            rgba[o..o + 3].copy_from_slice(&sprite[i..i + 3]);
-                            rgba[o + 3] = 255;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    egui::ColorImage::from_rgba_unmultiplied([iw, ih], &rgba)
 }
 
 /// The picture of object `k`, made once.
@@ -1703,10 +1685,19 @@ pub fn object_layer_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Docum
     );
 
     let mut add = false;
+    let mut conquest = false;
     if list {
         section(ui, Icon::Boxes, &tr!("Objects · {n}", n = layer.objects.len()));
         reg.objects = objects;
         crate::object_list::object_list(ui, reg, k);
+        // (Looked for again only when the map changes.)
+        let old_trees = crate::grow_trees::conquest_loaded(blocks.catalogue.as_deref()) && {
+            let (id, now) = (egui::Id::unique("layer of old trees"), (doc.generation, doc.revision, k));
+            let had = ui.data(|d| d.get_temp::<((u64, u64, usize), bool)>(id)).filter(|had| had.0 == now);
+            let old = had.map_or_else(|| crate::populate_ui::old_trees(reg, k), |had| had.1);
+            ui.data_mut(|d| d.insert_temp(id, (now, old)));
+            old
+        };
         let objects = std::mem::take(&mut reg.objects);
         let layer = &mut reg.object_layers[k];
         ui.horizontal(|ui| {
@@ -1715,6 +1706,11 @@ pub fn object_layer_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Docum
                 tools.grow_trees = true;
             }
         });
+        if old_trees {
+            conquest = crate::widgets::button(ui, theme::with_icon(Icon::Trees, tr!("Use Conquest Reforged's blocks")))
+                .on_hover_text(tr!("This layer's trees are of the game's blocks, or as the mod's were laid before: each is grown again in the mod's wood and leaves, where it stands"))
+                .clicked();
+        }
         if layer.objects.is_empty() {
             hint(ui, tr!("Nothing stands yet: add objects."));
         }
@@ -1749,6 +1745,9 @@ pub fn object_layer_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Docum
             massif_core::ops::move_object_layer(&mut doc.history.edit(&mut doc.world, level), n, under);
         }
         doc.history.commit();
+    }
+    if conquest {
+        crate::populate_ui::conquest_layer(doc, k);
     }
     if add {
         let files = pick(tr!("Add objects"));
@@ -1902,7 +1901,13 @@ fn annotation_settings(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document) {
     use massif_core::annotations::PRESETS;
     use massif_core::curve::Interp;
     ui.horizontal(|ui| {
-        if let Some(k) = crate::widgets::button_group(ui, "annotation shape", &[tr!("Brush"), tr!("Curve")], &[!tools.annotation_curve, tools.annotation_curve]) {
+        // The eye's room kept: in a narrow panel the group folds beside it.
+        let room = (ui.available_width() - ui.spacing().interact_size.y - 2.0 * ui.spacing().item_spacing.x).max(40.0);
+        let picked = ui.scope(|ui| {
+            ui.set_max_width(room);
+            crate::widgets::button_group(ui, "annotation shape", &[tr!("Brush"), tr!("Curve")], &[!tools.annotation_curve, tools.annotation_curve])
+        });
+        if let Some(k) = picked.inner {
             tools.annotation_curve = k == 1;
             if !tools.annotation_curve {
                 tools.curve_draft = None;
@@ -2669,8 +2674,8 @@ pub fn cover_editor(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, bloc
     // The names take the room the icon, weight, share and × leave.
     // Too narrow for all: the shares go (each weight says it on hover).
     let shares = ui.available_width() >= 190.0;
-    let name_w = (ui.available_width() - 20.0 - 44.0 - if shares { 32.0 + 6.0 } else { 0.0 } - 18.0 - 3.0 * 6.0).clamp(30.0, 118.0);
-    egui::Grid::new("cover plants").num_columns(if shares { 5 } else { 4 }).spacing([6.0, 3.0]).show(ui, |ui| {
+    let name_w = (ui.available_width() - 20.0 - 44.0 - if shares { 32.0 + 6.0 } else { 0.0 } - ui.spacing().interact_size.y.clamp(22.0, 26.0) - 3.0 * 6.0).clamp(30.0, 118.0);
+    egui::Grid::new("cover plants").num_columns(if shares { 5 } else { 4 }).min_col_width(0.0).spacing([6.0, 3.0]).show(ui, |ui| {
         for (k, (state, weight)) in def.plants.iter_mut().enumerate() {
             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
             let icon = catalogue.as_ref().and_then(|cat| cat.block(state)).and_then(|b| blocks.icon(&ctx, b));
@@ -4644,7 +4649,7 @@ pub fn blocks_panel(ui: &mut Ui, tools: &mut ToolState, doc: &mut Document, bloc
         if blocks.is_loading() {
             crate::loader::loader(ui, 16.0);
         }
-        if ui.add(egui::Button::new(theme::with_icon(Icon::Puzzle, tr!("Game & mods…"))).small().truncate()).on_hover_text(tr!("The version of the game, the mods, the modpack instances and the resource packs whose blocks are read (also File ▸ Game & mods…)")).clicked() {
+        if ui.add(egui::Button::new(theme::with_icon(Icon::Puzzle, tr!("Game & mods…"))).truncate()).on_hover_text(tr!("The version of the game, the mods, the modpack instances and the resource packs whose blocks are read (also File ▸ Game & mods…)")).clicked() {
             blocks.open_setup = true;
         }
     });

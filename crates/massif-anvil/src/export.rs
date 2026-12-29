@@ -7,12 +7,14 @@ use crate::replace::Replacement;
 use crate::version::{Era, Target};
 use massif_core::TilePos;
 use massif_core::compose::TileStack;
-use massif_core::world::World;
+use massif_core::objects::Placement;
+use massif_core::world::{Dimension, World};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A region file covers 4×4 tiles (512×512 blocks).
@@ -48,6 +50,12 @@ pub struct ExportOptions {
     pub game_mode: GameMode,
     pub allow_commands: bool,
     pub surroundings: Surroundings,
+    /// Have the land the game generates around the map rise or sink to the
+    /// map's edge, over about seven chunks, instead of meeting it at a cliff:
+    /// every chunk is marked as one of an older world, which the game blends
+    /// its new chunks with (see [`crate::chunk`]). Only for 1.18 and later,
+    /// with [`Surroundings::Vanilla`]; without effect otherwise.
+    pub blend_surroundings: bool,
     pub generate_structures: bool,
     /// Replace an existing export in the target folder: its region files go,
     /// everything else is left alone. The world there stays as it is until
@@ -73,6 +81,16 @@ pub struct ExportOptions {
     /// Only export these region files, by their coordinates (`r.x.z.mca`),
     /// for testing whole regions.
     pub regions: Option<std::collections::BTreeSet<(i32, i32)>>,
+    /// Only export these tiles: what changed of a map, sent again to the
+    /// game it is linked with. Each is written as an export of the whole
+    /// map writes it, the objects of its neighbours included, when the
+    /// water is not settled.
+    pub tiles: Option<std::collections::BTreeSet<TilePos>>,
+    /// Settle the water so that the game leaves it as it is (see
+    /// [`massif_core::water::steady_of`]): off, it is written as the map
+    /// holds it, and a part of the map is written without reading the
+    /// tiles around it.
+    pub settle_water: bool,
     /// The version of Minecraft the world is written for.
     pub target: Target,
     /// The blocks of the mods read, by id, with the names of their
@@ -95,6 +113,7 @@ impl Default for ExportOptions {
             game_mode: GameMode::Creative,
             allow_commands: true,
             surroundings: Surroundings::Vanilla,
+            blend_surroundings: false,
             generate_structures: true,
             overwrite: false,
             compression: 3,
@@ -107,6 +126,8 @@ impl Default for ExportOptions {
             area: None,
             selection_only: false,
             regions: None,
+            tiles: None,
+            settle_water: true,
             target: Target::default(),
             mod_blocks: Default::default(),
             families: Default::default(),
@@ -142,6 +163,8 @@ pub struct ExportStats {
     pub chunks: usize,
     pub bytes: u64,
     pub elapsed: Duration,
+    /// The tiles written, by row.
+    pub tiles: Vec<TilePos>,
 }
 
 fn dir_is_empty(dir: &Path) -> io::Result<bool> {
@@ -165,7 +188,7 @@ pub fn export(
 ) -> Result<ExportStats, ExportError> {
     let started = Instant::now();
     if dir_is_empty(dir)? {
-        return write_world(world, dir, options, progress, started);
+        return write_world(world, dir, options, progress, started, None);
     }
     if !options.overwrite {
         return Err(ExportError::Exists(dir.to_owned()));
@@ -177,7 +200,7 @@ pub fn export(
     };
     let replacement = Replacement::new(dir)?;
     let new = replacement.new_world();
-    let stats = write_world(world, &new, options, progress, started).map_err(kept)?;
+    let stats = write_world(world, &new, options, progress, started, None).map_err(kept)?;
     // The entities of the export before stood on its land.
     let folders = [options.target.region_dir().into(), entity_dir(&options.target).into()];
     replacement.finish(&folders).map_err(|f| if f.kept { kept(f.error.into()) } else { f.error.into() })?;
@@ -185,8 +208,77 @@ pub fn export(
     Ok(ExportStats { elapsed: started.elapsed(), ..stats })
 }
 
-/// Write the world to `dir`, new or empty.
-fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Progress, started: Instant) -> Result<ExportStats, ExportError> {
+/// The tiles an export of `dim` writes, by region file.
+pub(crate) fn tiles_by_region(dim: &Dimension, options: &ExportOptions) -> HashMap<(i32, i32), Vec<TilePos>> {
+    let mut regions: HashMap<(i32, i32), Vec<TilePos>> = HashMap::new();
+    let in_area = |p: TilePos| options.area.is_none_or(|(lo, hi)| p.x >= lo.x && p.x <= hi.x && p.z >= lo.z && p.z <= hi.z);
+    let selected = options.selection_only.then_some(dim.selection.as_deref()).flatten();
+    let in_selection = |p: TilePos| selected.is_none_or(|s| s.tile(p).is_some());
+    let in_tiles = |p: TilePos| options.tiles.as_ref().is_none_or(|t| t.contains(&p));
+    for pos in dim.ground().positions().filter(|p| in_area(*p) && in_selection(*p) && in_tiles(*p)) {
+        let key = (
+            pos.x.div_euclid(TILES_PER_REGION),
+            pos.z.div_euclid(TILES_PER_REGION),
+        );
+        if options.regions.as_ref().is_none_or(|only| only.contains(&key)) {
+            regions.entry(key).or_default().push(pos);
+        }
+    }
+    regions
+}
+
+/// How many regions still have to read a tile's objects, and these once found.
+type Shared = (usize, Option<Arc<Vec<Placement>>>);
+
+/// The objects standing on the tiles several regions read (each region
+/// reads a ring of tiles around its own): found by the first region to
+/// come, kept for the others, and let go with the last.
+struct SharedPlacements {
+    tiles: HashMap<TilePos, Mutex<Shared>>,
+}
+
+impl SharedPlacements {
+    /// For regions reading the tiles of `reads` each.
+    fn new(reads: impl Iterator<Item = HashSet<TilePos>>) -> Self {
+        let mut times: HashMap<TilePos, usize> = HashMap::new();
+        for t in reads.flatten() {
+            *times.entry(t).or_insert(0) += 1;
+        }
+        Self { tiles: times.into_iter().map(|(t, n)| (t, Mutex::new((n, None)))).collect() }
+    }
+
+    /// The objects of tile `t` for one of the regions that read it.
+    ///
+    /// The lock is never held while they are found: finding them may work
+    /// out the tile's caves, on every thread, and a thread that waits for
+    /// the others there takes up any other job, such as another region's
+    /// that wants this very tile. It would wait for itself, for good. Two
+    /// regions may find the same tile at once instead: they find the same.
+    fn take(&self, t: TilePos, find: impl FnOnce() -> Vec<Placement>) -> Arc<Vec<Placement>> {
+        let Some(slot) = self.tiles.get(&t) else { return Arc::new(find()) };
+        let slot = || slot.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut slot = slot();
+            slot.0 = slot.0.saturating_sub(1);
+            let kept = if slot.0 == 0 { slot.1.take() } else { slot.1.clone() };
+            if let Some(kept) = kept {
+                return kept;
+            }
+        }
+        let found = Arc::new(find());
+        let mut slot = slot();
+        // Kept only for a region still to come, the last of which takes it.
+        if slot.0 > 0 && slot.1.is_none() {
+            slot.1 = Some(found.clone());
+        }
+        found
+    }
+}
+
+/// Write the world to `dir`, new or empty. With a `sample`, only those of its
+/// tiles, their water worked out on its own: to measure the export (see
+/// [`crate::estimate`]), not to play in.
+pub(crate) fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Progress, started: Instant, sample: Option<&HashSet<TilePos>>) -> Result<ExportStats, ExportError> {
     // The streams painted are made into the land, its water and its bed's
     // terrain on a copy: the map keeps only their layer.
     let baked;
@@ -205,23 +297,19 @@ fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Pr
     let mut ctx = ExportContext::with_mods(world, dim, &options.target, &options.mod_blocks, &options.families).map_err(ExportError::Unsupported)?;
     let hooks = !options.hooks.is_empty() && options.target.era() == Era::Modern;
     ctx.round_water_up = hooks && options.hooks.round_water_up();
+    ctx.blended = options.blend_surroundings && options.surroundings == Surroundings::Vanilla;
 
-    // Group the map's tiles by region file.
-    let mut regions: HashMap<(i32, i32), Vec<TilePos>> = HashMap::new();
-    let in_area = |p: TilePos| options.area.is_none_or(|(lo, hi)| p.x >= lo.x && p.x <= hi.x && p.z >= lo.z && p.z <= hi.z);
-    let selected = options.selection_only.then_some(dim.selection.as_deref()).flatten();
-    let in_selection = |p: TilePos| selected.is_none_or(|s| s.tile(p).is_some());
-    for pos in dim.ground().positions().filter(|p| in_area(*p) && in_selection(*p)) {
-        let key = (
-            pos.x.div_euclid(TILES_PER_REGION),
-            pos.z.div_euclid(TILES_PER_REGION),
-        );
-        if options.regions.as_ref().is_none_or(|only| only.contains(&key)) {
-            regions.entry(key).or_default().push(pos);
-        }
+    // The map's tiles by region file.
+    let mut regions = tiles_by_region(dim, options);
+    if let Some(sample) = sample {
+        regions.values_mut().for_each(|tiles| tiles.retain(|p| sample.contains(p)));
+        regions.retain(|_, tiles| !tiles.is_empty());
     }
     if regions.is_empty() {
         return Err(ExportError::Empty);
+    }
+    if ctx.blended {
+        ctx.written = regions.values().flatten().copied().collect();
     }
     let total: usize = regions.values().map(Vec::len).sum();
     // The water of the tiles that need it settled, so that the game leaves
@@ -229,10 +317,13 @@ fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Pr
     // or, for a part of it, of the tiles it writes and those around them
     // that their water depends on (a test of a few tiles of a huge map
     // starts at once, and writes them as the whole map's export would).
-    let steady = !world.meta.lava && std::env::var_os("MASSIF_NO_STEADY").is_none();
-    let part = options.area.is_some() || options.regions.is_some() || selected.is_some();
+    let steady = options.settle_water && !world.meta.lava && std::env::var_os("MASSIF_NO_STEADY").is_none();
+    let selected = options.selection_only && dim.selection.is_some();
+    let part = options.area.is_some() || options.regions.is_some() || selected || options.tiles.is_some() || sample.is_some();
     let around: Vec<TilePos> = if !steady {
         Vec::new()
+    } else if sample.is_some() {
+        regions.values().flatten().copied().collect()
     } else if part {
         let reach = massif_core::water::SEAM_ROUNDS;
         let ground = dim.ground();
@@ -257,6 +348,8 @@ fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Pr
     let bytes = AtomicU64::new(0);
     let level = options.compression.clamp(1, 9);
 
+    let mut written: Vec<TilePos> = regions.values().flatten().copied().collect();
+    written.sort_unstable_by_key(|p| (p.z, p.x));
     let regions: Vec<((i32, i32), Vec<TilePos>)> = regions.into_iter().collect();
     let settled = if steady {
         let planner = if part { massif_core::water::Planner::within(dim, &around) } else { massif_core::water::Planner::new(dim) };
@@ -274,21 +367,20 @@ fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Pr
     } else {
         HashMap::new()
     };
+    // The objects of the tiles within their reach of each tile: those of a
+    // region's edges stand on its neighbours too.
+    let ring = (ctx.reach + 127) / 128;
+    let near = |tiles: &[TilePos]| -> HashSet<TilePos> {
+        if ctx.reach <= 0 {
+            return HashSet::new();
+        }
+        tiles.iter().flat_map(|p| (p.z - ring..=p.z + ring).flat_map(move |tz| (p.x - ring..=p.x + ring).map(move |tx| TilePos::new(tx, tz)))).collect()
+    };
+    let shared = SharedPlacements::new(regions.iter().map(|(_, tiles)| near(tiles)));
     regions
         .par_iter()
         .try_for_each(|((rx, rz), tiles)| -> Result<(), ExportError> {
-            // The objects of the tiles within their reach of each tile:
-            // those of the region's edges stand on its neighbours too.
-            let ring = (ctx.reach + 127) / 128;
-            let placed: HashMap<TilePos, Vec<massif_core::objects::Placement>> = if ctx.reach > 0 {
-                let near: HashSet<TilePos> = tiles
-                    .iter()
-                    .flat_map(|p| (p.z - ring..=p.z + ring).flat_map(move |tz| (p.x - ring..=p.x + ring).map(move |tx| TilePos::new(tx, tz))))
-                    .collect();
-                near.into_par_iter().map(|t| (t, tile_placements(&ctx, world, dim, t))).collect()
-            } else {
-                HashMap::new()
-            };
+            let placed: HashMap<TilePos, Arc<Vec<Placement>>> = near(tiles).into_par_iter().map(|t| (t, shared.take(t, || tile_placements(&ctx, world, dim, t)))).collect();
             // The region's tiles side by side, each its chunks built and
             // compressed: the threads that ran out of regions help with
             // those left, whatever their size.
@@ -379,10 +471,11 @@ fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Pr
     if !options.datapacks.is_empty() {
         let target = dir.join("datapacks");
         std::fs::create_dir_all(&target)?;
-        for pack in &options.datapacks {
-            let Some(name) = pack.file_name() else { continue };
-            copy_recursively(pack, &target.join(name))?;
-            packs.push(format!("file/{}", name.to_string_lossy()));
+        for (k, pack) in options.datapacks.iter().enumerate() {
+            let Some(name) = pack.file_name().filter(|_| !options.datapacks[..k].contains(pack)) else { continue };
+            let name = free_pack_name(&name.to_string_lossy(), &packs);
+            copy_recursively(pack, &target.join(&name))?;
+            packs.push(format!("file/{name}"));
         }
     }
     // Build limits past the game's own: a data pack gives the world that
@@ -430,6 +523,7 @@ fn write_world(world: &World, dir: &Path, options: &ExportOptions, progress: &Pr
         chunks: chunks.load(Ordering::Relaxed),
         bytes: bytes.load(Ordering::Relaxed),
         elapsed: started.elapsed(),
+        tiles: written,
     })
 }
 
@@ -483,6 +577,7 @@ fn height_pack(dir: &Path, target: &Target, min_y: i32, max_y: i32) -> io::Resul
 pub fn overworld_type(target: &Target, bottom: i32, height: i32) -> String {
     // From 1.21.11 and 26.1 on, the game's own file, its limits changed.
     let own = match target.data_version {
+        5136.. => Some(include_str!("dimension_type/overworld-26.4.json")),
         5023.. => Some(include_str!("dimension_type/overworld-26.3.json")),
         4786.. => Some(include_str!("dimension_type/overworld-26.1.json")),
         4671.. => Some(include_str!("dimension_type/overworld-1.21.11.json")),
@@ -564,6 +659,14 @@ pub fn strip_apple_double(dir: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
+/// The name data pack `name` takes beside `packs` (`file/…`): its own, or
+/// `name (2).zip` when a pack of another folder has it already.
+fn free_pack_name(name: &str, packs: &[String]) -> String {
+    let taken = |n: &str| packs.iter().any(|p| p.strip_prefix("file/").is_some_and(|p| p.to_lowercase() == n.to_lowercase()));
+    let (stem, ext) = if name.to_lowercase().ends_with(".zip") { name.split_at(name.len() - 4) } else { (name, "") };
+    std::iter::once(name.to_owned()).chain((2..).map(|k| format!("{stem} ({k}){ext}"))).find(|n| !taken(n)).expect("a name not taken")
+}
+
 /// Copy a file, or a folder and everything in it.
 fn copy_recursively(from: &Path, to: &Path) -> io::Result<()> {
     if from.is_dir() {
@@ -578,15 +681,33 @@ fn copy_recursively(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// The name of a world made one its folder can have on this system: no
+/// separators, and on Windows none of the characters it refuses (`Where?`),
+/// no space or dot at the end, no name it keeps for a device (`Aux`).
+pub fn folder_name(name: &str) -> String {
+    folder_name_on(name, cfg!(windows))
+}
+
+fn folder_name_on(name: &str, windows: bool) -> String {
+    let refused = |c: char| matches!(c, '/' | '\\' | ':' | '\0') || windows && (c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'));
+    let clean: String = name.chars().map(|c| if refused(c) { '_' } else { c }).collect();
+    let mut clean = clean.trim().trim_matches('.');
+    if windows {
+        clean = clean.trim_matches([' ', '.']);
+    }
+    let device = clean.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| c.is_ascii_digit());
+    match clean {
+        "" => "World".into(),
+        _ if windows && device => format!("_{clean}"),
+        _ => clean.into(),
+    }
+}
+
 /// A folder name inside `parent` that does not exist yet: `name`, or
 /// `name (2)`, `name (3)`, ...
 pub fn unique_dir(parent: &Path, name: &str) -> PathBuf {
-    let clean: String = name
-        .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
-        .collect();
-    let clean = clean.trim().trim_matches('.');
-    let base = if clean.is_empty() { "World" } else { clean };
+    let base = &folder_name(name);
     let mut candidate = parent.join(base);
     let mut n = 2;
     while candidate.exists() {
@@ -609,4 +730,96 @@ pub fn default_saves_dir() -> Option<PathBuf> {
         home.join(".minecraft/saves"),
     ];
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `work` on `threads` threads of its own; fails when it has not
+    /// ended after two minutes.
+    fn ends<R: Send + 'static>(threads: usize, work: impl FnOnce() -> R + Send + 'static) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let _ = tx.send(pool.install(work));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(120)).expect("the threads wait for each other")
+    }
+
+    /// A thread that finds a tile's objects with the help of the others may
+    /// take up, while it waits for them, another region that wants the same.
+    #[test]
+    fn regions_wanting_a_tile_at_once_never_wait_for_each_other() {
+        use std::sync::atomic::AtomicBool;
+        let t = TilePos::new(0, 0);
+        let shared = Arc::new(SharedPlacements::new((0..3).map(|_| HashSet::from([t]))));
+        let of = shared.clone();
+        ends(2, move || {
+            let helped = AtomicBool::new(false);
+            // Half of it on the other thread, which takes its time: this one
+            // has nothing left but the other region.
+            let find = || {
+                rayon::join(
+                    || {
+                        while !helped.load(Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
+                    },
+                    || {
+                        helped.store(true, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    },
+                );
+                Vec::new()
+            };
+            rayon::join(|| of.take(t, find), || of.take(t, Vec::new));
+        });
+        let kept = |s: &SharedPlacements| s.tiles[&t].lock().unwrap().1.is_some();
+        assert!(kept(&shared), "one region is still to come");
+        shared.take(t, || panic!("found already"));
+        assert!(!kept(&shared), "let go with the last");
+    }
+
+    /// Two regions finding a tile at once, the last of all: neither leaves it.
+    #[test]
+    fn a_tile_found_twice_is_not_kept() {
+        let t = TilePos::new(0, 0);
+        let shared = SharedPlacements::new((0..2).map(|_| HashSet::from([t])));
+        shared.take(t, || {
+            shared.take(t, Vec::new);
+            Vec::new()
+        });
+        let left = shared.tiles[&t].lock().unwrap();
+        assert!(left.0 == 0 && left.1.is_none(), "{} still to come", left.0);
+    }
+
+    #[test]
+    fn worlds_names_make_folders() {
+        for (name, unix, windows) in [
+            ("Île d'été 日本", "Île d'été 日本", "Île d'été 日本"),
+            ("a/b\\c:d", "a_b_c_d", "a_b_c_d"),
+            ("Where? <here> \"now\"|*", "Where? <here> \"now\"|*", "Where_ _here_ _now___"),
+            (" The end . ", "The end ", "The end"),
+            ("..", "World", "World"),
+            ("", "World", "World"),
+            ("aux", "aux", "_aux"),
+            ("COM1.old", "COM1.old", "_COM1.old"),
+            ("Auxerre", "Auxerre", "Auxerre"),
+            ("Comté", "Comté", "Comté"),
+        ] {
+            assert_eq!(folder_name_on(name, false), unix, "{name:?}");
+            assert_eq!(folder_name_on(name, true), windows, "{name:?} on Windows");
+        }
+        // The system takes them.
+        let dir = std::env::temp_dir().join(format!("massif-folder-names-{}", std::process::id()));
+        for name in ["Where? <here> \"now\"|*", "The end . ", "aux", "a:b"] {
+            let folder = unique_dir(&dir, name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("level.dat"), b"x").unwrap();
+            assert_ne!(unique_dir(&dir, name), folder, "{name:?} is taken");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

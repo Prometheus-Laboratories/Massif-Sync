@@ -482,6 +482,10 @@ pub enum Kernel {
     /// whole terrain, its raster inputs read whole at the simulations'
     /// level, its geometry inputs whole; cached as one value.
     Geometry { cpu: GeometryFn },
+    /// Rivers: found once over the whole terrain, the raster inputs read
+    /// whole at the simulations' level, and cached; then laid tile by tile,
+    /// at any level, from its raster inputs with `halo` samples around.
+    Traced { trace: crate::kernel::TraceFn, lay: crate::kernel::LayFn, halo: u32 },
     /// A field over the volume, one brick of 16³ blocks at a time from the
     /// same bricks of its volume inputs and the columns under them of its
     /// raster inputs (with `halo` samples around), by
@@ -553,6 +557,10 @@ pub struct NodeSpec {
     pub rasterize: Option<crate::kernel::RasterizeFn>,
     /// New and still changing: the node menu says so.
     pub experimental: bool,
+    /// A version that makes another land than those before it: new nodes
+    /// take it, but a graph opened keeps the older one, whose author alone
+    /// can ask for it (see [`crate::update`]).
+    pub redrawn: bool,
 }
 
 impl NodeSpec {
@@ -579,6 +587,7 @@ impl NodeSpec {
         refines: None,
         rasterize: None,
         experimental: false,
+        redrawn: false,
     };
 
     /// Whether this node refines its result window by window over tiles

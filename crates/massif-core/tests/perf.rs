@@ -1,6 +1,9 @@
 //! How long the brushes take on a large map. Run by hand:
 //! `cargo test -p massif-core --release --test perf -- --ignored --nocapture`.
 
+// The processor time is asked the Unix way.
+#![cfg(unix)]
+
 use massif_core::auto::{AutoRules, Classes, Reader};
 use massif_core::generate::{GenParams, Landform, generate};
 use massif_core::history::History;
@@ -118,7 +121,9 @@ fn filtered_brushes() {
     for radius in [200.0, 800.0, 2000.0] {
         for (name, filter) in [
             ("height", massif_core::filter::Filter { above: Some(80.0), ..Default::default() }),
-            ("slope", massif_core::filter::Filter { slope_above: true, slope: 30.0, ..Default::default() }),
+            ("slope over 3 × 3", massif_core::filter::Filter { slope_above: true, slope: 30.0, slope_reach: 1, ..Default::default() }),
+            ("slope over 9 × 9", massif_core::filter::Filter { slope_above: true, slope: 30.0, slope_reach: 4, ..Default::default() }),
+            ("slope over 17 × 17", massif_core::filter::Filter { slope_above: true, slope: 30.0, slope_reach: 8, ..Default::default() }),
             ("hollows", massif_core::filter::Filter { hollows: true, depth: 2.0, radius: 16, ..Default::default() }),
         ] {
             let brush = Brush { filter: Some(std::sync::Arc::new(filter)), ..Brush::symmetric(BrushShape::Circle, Profile::Sine, radius) };

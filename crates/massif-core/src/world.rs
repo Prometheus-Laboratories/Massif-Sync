@@ -38,6 +38,10 @@ pub struct WorldMeta {
     /// The gradients of the Gradient brush kept with the map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gradients: Vec<crate::gradient::Gradient>,
+    /// The user's own styles of path ([`crate::path`]). A path built names
+    /// none: changing one leaves it as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_styles: Vec<crate::path::Style>,
     /// The terrain the map was filled with (a new map of one terrain), or
     /// the one chosen for it since: what Paint terrain's right button puts
     /// back. `None`: the height chose the terrains.
@@ -67,6 +71,9 @@ pub struct WorldMeta {
     /// than the 3D view's quick one (Preview).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub render_traced: bool,
+    /// The style the Render side draws the map in, when not Natural.
+    #[serde(default, skip_serializing_if = "RenderStyle::is_natural")]
+    pub render_style: RenderStyle,
     /// The speed of flight with the keys and Spectator, by view (`3d`, the
     /// 3D views; `render`, the Render Viewport).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -135,6 +142,10 @@ pub struct ExportChoices {
     pub test_regions: Vec<(i32, i32)>,
     /// The data packs (folders or zip files) added to the world.
     pub datapacks: Vec<std::path::PathBuf>,
+    /// The export profile it was exported with, as saved: the next export
+    /// opens with it. `None`: with none, or with one changed since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 /// How a view flies with the keys: blocks a second, and through solid
@@ -144,6 +155,25 @@ pub struct Fly {
     pub speed: f32,
     #[serde(default)]
     pub through: bool,
+}
+
+/// The style of the Render side, by the numbers of `massif_render::style`
+/// (0: Natural; one that is gone, or of a later version, is drawn as
+/// Natural).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RenderStyle {
+    pub style: u32,
+    /// Ukiyo-e in one ink, and which (0: the first). The ink chosen is kept
+    /// while it is off.
+    pub monochrome: bool,
+    pub ink: u32,
+}
+
+impl RenderStyle {
+    fn is_natural(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A view's camera: turning about `target` at `distance`, and for the
@@ -178,6 +208,7 @@ impl Default for WorldMeta {
             area_graphs: Default::default(),
             ores: crate::ores::OreSettings::default(),
             gradients: Vec::new(),
+            path_styles: Vec::new(),
             fill: None,
             paint_rules: None,
             palette: Default::default(),
@@ -185,6 +216,7 @@ impl Default for WorldMeta {
             cover_steep: false,
             animation: None,
             render_traced: false,
+            render_style: Default::default(),
             fly: Default::default(),
             cameras: Default::default(),
             references: Vec::new(),
@@ -198,7 +230,7 @@ impl Default for WorldMeta {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DimensionKind {
     Overworld,
@@ -213,6 +245,34 @@ impl DimensionKind {
             DimensionKind::Nether => "Nether",
             DimensionKind::End => "End",
         }
+    }
+}
+
+/// The numbers this copy of a map gives to what it adds (levels,
+/// structures, villages, areas…) while it is worked on with others (see
+/// [`crate::live`]): each person's are apart from the others'. None, on a
+/// map worked on alone, gives the numbers as ever: one past the last. It is
+/// no part of the map: never saved, never compared.
+#[derive(Debug, Clone, Copy, Default, Eq)]
+pub struct Span(pub(crate) Option<(u32, u32)>);
+
+impl PartialEq for Span {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Span {
+    /// How many numbers one person has.
+    pub(crate) const SIZE: u32 = 1 << 16;
+
+    /// The number after those `used`, within the span; `alone` when there is
+    /// no span. (A span used up to its end takes the first number free.)
+    pub(crate) fn next(self, used: impl Iterator<Item = u32>, alone: impl FnOnce() -> u32) -> u32 {
+        let Some((first, end)) = self.0 else { return alone() };
+        let mine: HashSet<u32> = used.filter(|n| (first..end).contains(n)).collect();
+        let after = mine.iter().max().map_or(first, |m| m + 1);
+        if after < end { after } else { (first..end).find(|n| !mine.contains(n)).unwrap_or_else(alone) }
     }
 }
 
@@ -248,7 +308,11 @@ pub struct Dimension {
     /// The trees terrain graphs' Forest nodes stood on it (see
     /// [`crate::forest`]).
     pub forest: std::sync::Arc<crate::forest::Forest>,
-    next_level_id: u32,
+    /// The rivers made with the River tool, in the order they were made
+    /// (see [`crate::hydro::tool`]).
+    pub rivers: crate::hydro::tool::Rivers,
+    pub(crate) next_level_id: u32,
+    pub(crate) span: Span,
 }
 
 impl Dimension {
@@ -266,7 +330,9 @@ impl Dimension {
             areas: Vec::new(),
             settlements: Default::default(),
             forest: Default::default(),
+            rivers: Vec::new(),
             next_level_id: 1,
+            span: Span::default(),
         }
     }
 
@@ -286,7 +352,9 @@ impl Dimension {
             areas: self.areas.clone(),
             settlements: self.settlements.clone(),
             forest: self.forest.clone(),
+            rivers: self.rivers.clone(),
             next_level_id: self.next_level_id,
+            span: self.span,
         }
     }
 
@@ -309,7 +377,9 @@ impl Dimension {
             areas: Vec::new(),
             settlements: Default::default(),
             forest: Default::default(),
+            rivers: Vec::new(),
             next_level_id,
+            span: Span::default(),
         }
     }
 
@@ -324,8 +394,10 @@ impl Dimension {
     /// Append a slab level on top of the stack and return its index.
     pub fn add_level(&mut self, name: impl Into<String>, kind: LevelKind) -> usize {
         assert!(kind.has_bottom(), "a dimension has exactly one ground level");
-        let id = LevelId(self.next_level_id);
-        self.next_level_id += 1;
+        let next = self.next_level_id;
+        // (Nor the number of a level taken away: others may be painting it.)
+        let id = LevelId(self.span.next(self.levels.iter().map(|l| l.id.0).chain(next.checked_sub(1)), || next));
+        self.next_level_id = next.max(id.0 + 1);
         self.levels.push(Level::new(id, name, kind));
         self.levels.len() - 1
     }
@@ -340,6 +412,22 @@ impl Dimension {
         self.levels.len() - 1
     }
 
+    /// The number the next structure placed takes.
+    pub fn next_structure_id(&self) -> u32 {
+        self.span.next(self.structures.iter().map(|s| s.id), || crate::structures::next_id(&self.structures))
+    }
+
+    /// The number the next graph area takes.
+    pub fn next_area_id(&self) -> u32 {
+        self.span.next(self.areas.iter().map(|a| a.id), || crate::areas::next_id(&self.areas))
+    }
+
+    /// The number the next river made takes.
+    pub fn next_river_id(&self) -> u32 {
+        let used = || self.rivers.iter().map(|r| r.id);
+        self.span.next(used(), || used().max().unwrap_or(0) + 1)
+    }
+
     /// Remove a slab level. The ground cannot be removed.
     pub fn remove_level(&mut self, index: usize) -> Option<Level> {
         if index == 0 || index >= self.levels.len() {
@@ -350,6 +438,12 @@ impl Dimension {
 
     pub fn level_index(&self, id: LevelId) -> Option<usize> {
         self.levels.iter().position(|l| l.id == id)
+    }
+
+    /// Levels were put in the stack by hand: those added next are numbered
+    /// after them.
+    pub(crate) fn levels_changed(&mut self) {
+        self.next_level_id = self.next_level_id.max(self.levels.iter().map(|l| l.id.0 + 1).max().unwrap_or(1));
     }
 
     /// Replace the whole level stack (used by structural undo).
@@ -383,7 +477,9 @@ impl Dimension {
             areas: self.areas.clone(),
             settlements: self.settlements.clone(),
             forest: self.forest.clone(),
+            rivers: self.rivers.clone(),
             next_level_id: self.next_level_id,
+            span: self.span,
         }
     }
 
@@ -401,7 +497,9 @@ impl Dimension {
             areas: self.areas.clone(),
             settlements: self.settlements.clone(),
             forest: self.forest.clone(),
+            rivers: self.rivers.clone(),
             next_level_id: self.next_level_id,
+            span: self.span,
         }
     }
 
@@ -486,6 +584,8 @@ impl Dimension {
         let before = self.structures.len();
         self.structures.retain(|s| touches(&s.columns()));
         dropped |= self.structures.len() < before;
+        // A river cut by the map's new edge is ground and water like any.
+        self.rivers.retain(|r| r.course.iter().all(|p| on_map(p.0.floor() as i32, p.1.floor() as i32)));
         if self.forest.trees().any(|t| !on_map(t.x, t.z)) {
             std::sync::Arc::make_mut(&mut self.forest).retain(|t| on_map(t.x, t.z));
             dropped = true;
@@ -582,6 +682,15 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_render_style_is_kept_with_the_map() {
+        let mut meta = WorldMeta::default();
+        assert!(!serde_json::to_string(&meta).unwrap().contains("render_style"), "nothing written for Natural");
+        meta.render_style = RenderStyle { style: 7, monochrome: true, ink: 3 };
+        let text = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<WorldMeta>(&text).unwrap().render_style, meta.render_style);
+    }
 
     #[test]
     fn level_ids_stay_unique() {

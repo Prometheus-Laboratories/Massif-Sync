@@ -340,6 +340,20 @@ pub fn write_medieval_pack(dir: &Path) -> std::io::Result<PathBuf> {
             }
         },
         "gardens": true,
+        "land": {
+            "fences": { "spruce_fence": 3, "oak_fence": 3, "oak_leaves": 3, "cobblestone_wall": 2, "": 3 },
+            "gardens": { "beds": 7, "flowers": 2, "orchard": 3, "pond": 1, "yard": 2 },
+            "crops": { "carrots": 3, "potatoes": 3, "beetroots": 2, "wheat": 1, "pumpkins": 2, "berries": 1, "herbs": 2 },
+            "flowers": ["poppy", "dandelion", "cornflower", "oxeye_daisy", "azure_bluet", "allium", "red_tulip", "lily_of_the_valley"],
+            "tall_flowers": ["rose_bush", "peony", "lilac"],
+            "fruit": ["oak", "beech"],
+            "trees": ["oak", "birch", "beech", "oak"],
+            "fields": { "wheat": 9, "hay": 3, "fallow": 2, "carrots": 2, "potatoes": 2, "beetroots": 1, "ploughed": 1, "stubble": 1 },
+            "last_fields": { "wheat": 4, "hay": 4, "fallow": 3, "ploughed": 1, "stubble": 1 },
+            "earth": { "dirt_path": 5, "coarse_dirt": 2 },
+            "tracks": { "dirt_path": 7, "coarse_dirt": 2 },
+            "stones": { "cobblestone": 3, "mossy_cobblestone": 3, "andesite": 2, "stone": 1 }
+        },
         "layout": {
             "version": 1,
             "reach": 80,
@@ -474,6 +488,26 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{} panes: {:#?}", bad.len(), &bad[..bad.len().min(12)]);
+    }
+
+    /// A candle stands on the full top of a block: on a bottom slab, as the
+    /// altars were, the game breaks it.
+    #[test]
+    fn no_candle_stands_on_a_bottom_slab() {
+        let dir = std::env::temp_dir().join(format!("massif-candles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = write_medieval_pack(&dir).unwrap();
+        let mut candles = 0;
+        for (path, _) in FILES {
+            let blocks: std::collections::HashMap<[i32; 3], String> = crate::village::pack::plan_of(&root.join(path)).unwrap().blocks.into_iter().map(|b| (b.0, b.1)).collect();
+            for (p, _) in blocks.iter().filter(|(_, s)| s.starts_with("minecraft:candle")) {
+                let under = blocks.get(&[p[0], p[1] - 1, p[2]]).map_or("nothing", String::as_str);
+                assert!(under != "nothing" && !under.contains("type=bottom"), "{path}: a candle at {p:?} over {under}");
+                candles += 1;
+            }
+        }
+        assert!(candles >= 5, "{candles}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

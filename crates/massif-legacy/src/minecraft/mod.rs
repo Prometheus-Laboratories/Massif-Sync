@@ -64,12 +64,16 @@ pub struct Options {
     pub biomes: bool,
     /// Caves and what lies under the ground kept as sculpted chunks.
     pub caves: bool,
+    /// With [`Self::caves`], all that lies under the ground, its ores and
+    /// its patches of granite too, not only the cubes holding caves: for a
+    /// map that goes back into its world.
+    pub whole: bool,
 }
 
 impl Options {
     pub fn new(world: &McWorld, dimension: DimensionKind) -> Self {
         let (min_y, max_y) = world.heights(dimension);
-        Options { dimension, area: None, min_y, max_y, above: Above::Keep, covers: true, mixes: false, biomes: true, caves: false }
+        Options { dimension, area: None, min_y, max_y, above: Above::Keep, covers: true, mixes: false, biomes: true, caves: false, whole: false }
     }
 }
 
@@ -114,14 +118,23 @@ impl McWorld {
     }
 }
 
+/// The most a level.dat, or a file of a zip archive read here, may inflate
+/// to: far more than any world's.
+const MAX_LEVEL_DAT: u64 = 256 << 20;
+
 /// The level.dat of a world, read.
 fn read_level(path: &Path) -> Option<fastnbt::Value> {
     use std::io::Read;
     let raw = std::fs::read(path).ok()?;
     let mut out = Vec::new();
-    if flate2::read::GzDecoder::new(&raw[..]).read_to_end(&mut out).is_err() {
+    let read = flate2::read::GzDecoder::new(&raw[..]).take(MAX_LEVEL_DAT + 1).read_to_end(&mut out);
+    if out.len() as u64 > MAX_LEVEL_DAT {
+        return None;
+    }
+    if read.is_err() {
         out = raw;
     }
+    massif_objects::check_nbt(&out).ok()?;
     fastnbt::from_bytes(&out).ok()
 }
 
@@ -302,8 +315,8 @@ fn zip_entry(zip: &[u8], name: &str) -> Option<Vec<u8>> {
                 0 => Some(data.to_vec()),
                 8 => {
                     let mut out = Vec::new();
-                    flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).ok()?;
-                    Some(out)
+                    flate2::read::DeflateDecoder::new(data).take(MAX_LEVEL_DAT + 1).read_to_end(&mut out).ok()?;
+                    (out.len() as u64 <= MAX_LEVEL_DAT).then_some(out)
                 }
                 _ => None,
             };
@@ -352,6 +365,8 @@ struct Maps {
     dropped: HashMap<String, u64>,
     voxel_blocks: u64,
     cover_stats: HashMap<u16, (BTreeMap<String, u64>, u8, u8)>,
+    /// The covers the registry had before: kept as they are.
+    covers_before: usize,
 }
 
 /// A block's colour on the map and in the 3D view: by its name (woods,
@@ -384,6 +399,25 @@ impl Maps {
                 top_sets.push((id, states));
             }
         }
+        // A map's own registry (imported again in places): its terrains of
+        // sculpted chunks and its covers of plants are taken again, not made
+        // anew each time.
+        let mut voxel = HashMap::new();
+        for (i, t) in reg.terrains.iter().enumerate() {
+            if let [Stratum { blocks, depth: (4096, 4096), .. }] = t.strata.as_slice()
+                && t.group == BLOCKS_GROUP
+                && let [(b, _)] = blocks.as_slice()
+            {
+                voxel.entry(reg.block(*b).state.clone()).or_insert(TerrainId(i as u16));
+            }
+        }
+        let mut covers = HashMap::new();
+        for (i, c) in reg.covers.iter().enumerate().filter(|(_, c)| c.palette == "Imported") {
+            if let Some((state, _)) = c.plants.first() {
+                covers.entry((base(state).to_owned(), 0, c.underwater)).or_insert(i as u16 + 1);
+            }
+        }
+        let covers_before = reg.covers.len();
         Maps {
             reg,
             blocks: HashMap::new(),
@@ -391,10 +425,11 @@ impl Maps {
             top_name,
             top_sets,
             ground: HashMap::new(),
-            voxel: HashMap::new(),
+            voxel,
             mixes: HashMap::new(),
             biomes: HashMap::new(),
-            covers: HashMap::new(),
+            covers,
+            covers_before,
             species: Vec::new(),
             species_index: HashMap::new(),
             created: Vec::new(),
@@ -541,6 +576,9 @@ impl Maps {
     /// found, as high as the plant was found.
     fn finish_covers(&mut self) {
         for (n, (states, lo, hi)) in std::mem::take(&mut self.cover_stats) {
+            if (n as usize) <= self.covers_before {
+                continue;
+            }
             let most = states.values().copied().max().unwrap_or(1).max(1);
             let Some(def) = self.reg.covers.get_mut(n as usize - 1) else { continue };
             def.plants = states.into_iter().map(|(s, c)| (s, ((c * 1000).div_ceil(most)).clamp(1, 1000) as u16)).collect();
@@ -617,6 +655,8 @@ struct RegionOut {
     chunks: usize,
     unfinished: usize,
     damaged: usize,
+    /// Where the first damaged chunk is, and why it could not be read.
+    why: Option<String>,
     /// Chunks whose blocks above the ground were left out, past
     /// [`MAX_SCULPTED`].
     over: usize,
@@ -686,9 +726,13 @@ impl<'a> Access<'a> {
 
 fn region_work(file: &RegionFile, ctx: &Ctx) -> RegionOut {
     let mut out = RegionOut::default();
-    let Ok(region) = region::Region::open(file) else {
-        out.damaged += 1;
-        return out;
+    let region = match region::Region::open(file) {
+        Ok(r) => r,
+        Err(e) => {
+            out.damaged += 1;
+            out.why = Some(format!("region {}, {}: {e}", file.x, file.z));
+            return out;
+        }
     };
     let opts = ctx.opts;
     let (min_y, max_y) = (opts.min_y, opts.max_y);
@@ -720,8 +764,9 @@ fn region_work(file: &RegionFile, ctx: &Ctx) -> RegionOut {
             let nbt = match region.chunk(cx, cz) {
                 Ok(Some(n)) => n,
                 Ok(None) => continue,
-                Err(_) => {
+                Err(e) => {
                     out.damaged += 1;
+                    out.why.get_or_insert_with(|| format!("chunk {wx}, {wz}: {e}"));
                     continue;
                 }
             };
@@ -731,8 +776,9 @@ fn region_work(file: &RegionFile, ctx: &Ctx) -> RegionOut {
                     out.unfinished += 1;
                     continue;
                 }
-                Err(ChunkError::Damaged(_)) => {
+                Err(ChunkError::Damaged(e)) => {
                     out.damaged += 1;
+                    out.why.get_or_insert_with(|| format!("chunk {wx}, {wz}: {e}"));
                     continue;
                 }
             };
@@ -999,9 +1045,21 @@ fn region_work(file: &RegionFile, ctx: &Ctx) -> RegionOut {
                 }
                 let mut cave_cubes: BTreeSet<i32> = BTreeSet::new();
                 if opts.caves {
+                    // Asked whole, the underground block for block, not only
+                    // the cubes holding caves: a cube of solid ground comes
+                    // back as the terrain's plain stone and deepslate,
+                    // without its ores and granite. Past MAX_SCULPTED, the
+                    // caves' cubes only.
+                    let whole = opts.whole && ctx.sculpted.load(Ordering::Relaxed) < MAX_SCULPTED;
                     for z in 0..16usize {
                         for x in 0..16usize {
                             let top = ground_top[z * 16 + x];
+                            if whole {
+                                if top - 1 > min_y {
+                                    cave_cubes.extend(min_y.div_euclid(16)..=(top - 2).div_euclid(16));
+                                }
+                                continue;
+                            }
                             for y in min_y..top - 1 {
                                 if matches!(class(access.at(x, y, z)), Class::Air | Class::Water | Class::Lava) {
                                     cave_cubes.insert(y.div_euclid(16));
@@ -1184,6 +1242,14 @@ fn cut_tree(at: [i32; 3], blocks: &HashMap<[i32; 3], u32>, states: &[String], ki
 
 /// Import a dimension of a Minecraft world.
 pub fn import(world: &McWorld, opts: &Options, progress: Option<&ImportProgress>) -> Result<(World, ImportReport), ImportError> {
+    import_with(world, opts, Registry::vanilla(), progress).map(|(world, report, _)| (world, report))
+}
+
+/// Import a dimension of a Minecraft world with the blocks and layers of
+/// `registry` (a map's own, so that the tiles imported fit into it: a map
+/// kept in sync with the world); also returns how many chunks could not be
+/// read.
+pub fn import_with(world: &McWorld, opts: &Options, registry: Registry, progress: Option<&ImportProgress>) -> Result<(World, ImportReport, usize), ImportError> {
     let local = ImportProgress::default();
     let progress = progress.unwrap_or(&local);
     let dim = world.dimension(opts.dimension).ok_or_else(|| ImportError::Unsupported(format!("the world has no {}", opts.dimension.label())))?;
@@ -1205,7 +1271,7 @@ pub fn import(world: &McWorld, opts: &Options, progress: Option<&ImportProgress>
         })
         .sum();
     progress.total.store(chunks.max(1) as u64, Ordering::Relaxed);
-    let maps = Mutex::new(Maps::new(Registry::vanilla()));
+    let maps = Mutex::new(Maps::new(registry));
     let samples = Mutex::new(HashMap::new());
     let regions_done = AtomicUsize::new(0);
     let sculpted = AtomicUsize::new(0);
@@ -1257,6 +1323,7 @@ pub fn import(world: &McWorld, opts: &Options, progress: Option<&ImportProgress>
     let mut dimension = Dimension::new(opts.dimension, opts.min_y, opts.max_y);
     let mut report = ImportReport { name: world.name.clone(), platform: world.version.as_ref().map(|v| format!("Minecraft {v}")), minecraft: true, ..Default::default() };
     let (mut chunks, mut unfinished, mut damaged, mut voxels, mut over) = (0, 0, 0, 0usize, 0usize);
+    let mut why = None;
     let mut versions: BTreeMap<i32, usize> = BTreeMap::new();
     let mut sculpted = Vec::new();
     let ground = dimension.ground_mut();
@@ -1266,6 +1333,7 @@ pub fn import(world: &McWorld, opts: &Options, progress: Option<&ImportProgress>
         chunks += out.chunks;
         unfinished += out.unfinished;
         damaged += out.damaged;
+        why = why.or(out.why);
         over += out.over;
         for (v, n) in out.versions {
             *versions.entry(v).or_default() += n;
@@ -1327,7 +1395,7 @@ pub fn import(world: &McWorld, opts: &Options, progress: Option<&ImportProgress>
         report.skipped_dimensions.push(format!("what stands above the ground in {over} chunks: a map holds at most {MAX_SCULPTED} sculpted chunks (import a smaller area to keep it all, or its trees as layers)"));
     }
     if damaged > 0 {
-        report.skipped_dimensions.push(format!("{damaged} damaged chunks"));
+        report.skipped_dimensions.push(format!("{damaged} damaged chunks (the first, {})", why.unwrap_or_default()));
     }
     if let Some((&dv, _)) = versions.iter().max_by_key(|v| v.1)
         && report.platform.is_none()
@@ -1352,5 +1420,5 @@ pub fn import(world: &McWorld, opts: &Options, progress: Option<&ImportProgress>
         dims: vec![dimension],
         points: Vec::new(),
     };
-    Ok((world, report))
+    Ok((world, report, damaged))
 }

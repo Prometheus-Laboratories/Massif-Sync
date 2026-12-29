@@ -190,6 +190,49 @@ impl Chord {
     }
 }
 
+/// A text of the interface with its keys as this system writes them: they
+/// are written as on a Mac (`Save (⌘S)`), and read `Save (Ctrl+S)` elsewhere,
+/// where few know the signs and few fonts have them.
+pub fn on_this_system(text: &'static str) -> &'static str {
+    if MAC || !text.contains(['⌃', '⌥', '⇧', '⌘']) {
+        return text;
+    }
+    static SAID: std::sync::Mutex<std::collections::BTreeMap<&str, &str>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    // Each text once: they are the program's own, some thirty of them.
+    said.entry(text).or_insert_with(|| Box::leak(without_signs(text).into_boxed_str()))
+}
+
+/// `text` with the Mac's signs spelled out: `⇧⌘Z` is `Ctrl+Shift+Z`, and
+/// `⌘+wheel` is `Ctrl+wheel`.
+fn without_signs(text: &str) -> String {
+    let mut out = String::new();
+    // Where both are said, the one once.
+    let text = text.replace("⌘ (Ctrl)", "⌘");
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(['⌃', '⌥', '⇧', '⌘']) {
+        out.push_str(&rest[..at]);
+        let keys = &rest[at..];
+        let end = keys.find(|c| !matches!(c, '⌃' | '⌥' | '⇧' | '⌘')).unwrap_or(keys.len());
+        let (signs, after) = keys.split_at(end);
+        let names: Vec<&str> = [(signs.contains(['⌃', '⌘']), "Ctrl"), (signs.contains('⌥'), "Alt"), (signs.contains('⇧'), "Shift")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
+        out.push_str(&names.join("+"));
+        // A key follows, + itself among them, rather than a word.
+        let mut next = after.chars();
+        let key = match next.next() {
+            Some('+') => !next.next().is_some_and(char::is_alphanumeric),
+            Some(c) => c.is_alphanumeric() || matches!(c, ',' | '=' | '−'),
+            None => false,
+        };
+        if key {
+            out.push('+');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A key's name as shown: a sign where it is the usual one.
 fn key_label(key: Key, mac: bool) -> String {
     match key {
@@ -244,7 +287,7 @@ pub enum Scope {
     Map,
     /// Flying over the 3D view.
     Fly,
-    /// In 3D Sculpt's Player.
+    /// As a player in a 3D view.
     Player,
 }
 
@@ -323,6 +366,8 @@ pub enum Action {
     FlyDown,
     FlyUp,
     FlyFaster,
+    /// Player on and off, over any 3D view.
+    Player,
     WalkForward,
     WalkBack,
     WalkLeft,
@@ -356,7 +401,7 @@ impl Action {
         list.extend([BrushSmaller, BrushLarger, TurnLeft, TurnRight, TurnReset, Turn30, Turn45, Turn90]);
         list.extend([Pan, MapZoomIn, MapZoomOut, MapZoomReset, MapFit, ShowWater, LayerUp, LayerDown, LightRight, LightLeft, ObjectTurn, ObjectTurnBack, SelectAll, Deselect, InvertSelection, SelectAdd, SelectSubtract]);
         list.extend([FlyForward, FlyBack, FlyLeft, FlyRight, FlyUp, FlyDown, FlyFaster]);
-        list.extend([WalkForward, WalkBack, WalkLeft, WalkRight, Jump, Sneak, Sprint, LookLeft, LookRight, LookUp, LookDown, ReleaseMouse, Ghost]);
+        list.extend([Player, WalkForward, WalkBack, WalkLeft, WalkRight, Jump, Sneak, Sprint, LookLeft, LookRight, LookUp, LookDown, ReleaseMouse, Ghost]);
         list
     }
 
@@ -415,6 +460,7 @@ impl Action {
             FlyDown => "fly.down",
             FlyUp => "fly.up",
             FlyFaster => "fly.faster",
+            Player => "player.walk",
             WalkForward => "player.forward",
             WalkBack => "player.back",
             WalkLeft => "player.left",
@@ -440,7 +486,7 @@ impl Action {
             Intensity(_) | BrushSmaller | BrushLarger | TurnLeft | TurnRight | TurnReset | Turn30 | Turn45 | Turn90 => Area::Brushes,
             LightRight | LightLeft | ObjectTurn | ObjectTurnBack | Pan | SelectAll | Deselect | InvertSelection | SelectAdd | SelectSubtract | MapZoomIn | MapZoomOut | MapZoomReset | MapFit | ShowWater | LayerUp | LayerDown => Area::Map,
             FlyForward | FlyBack | FlyLeft | FlyRight | FlyDown | FlyUp | FlyFaster => Area::View3d,
-            WalkForward | WalkBack | WalkLeft | WalkRight | Jump | Sneak | Sprint | LookLeft | LookRight | LookUp | LookDown | ReleaseMouse | Ghost => Area::Player,
+            Player | WalkForward | WalkBack | WalkLeft | WalkRight | Jump | Sneak | Sprint | LookLeft | LookRight | LookUp | LookDown | ReleaseMouse | Ghost => Area::Player,
         }
     }
 
@@ -448,12 +494,20 @@ impl Action {
         use Action::*;
         match self {
             Pan | SelectAdd | SelectSubtract | Cancel | LayerUp | LayerDown => Scope::Map,
+            // (Over any 3D view, walking or not.)
+            Player => Scope::Global,
             _ => match self.area() {
                 Area::View3d => Scope::Fly,
                 Area::Player => Scope::Player,
                 _ => Scope::Global,
             },
         }
+    }
+
+    /// Whether it leaves the keys it shares with `to` to it, when that one
+    /// has something to act on: the light, to the structure in hand.
+    fn gives_way(self, to: Action) -> bool {
+        matches!((self, to), (Action::LightRight | Action::LightLeft, Action::ObjectTurn | Action::ObjectTurnBack))
     }
 
     pub fn kind(self) -> Kind {
@@ -527,6 +581,7 @@ impl Action {
             FlyDown => tr!("Down"),
             FlyUp => tr!("Up"),
             FlyFaster => tr!("Faster (hold)"),
+            Player => tr!("Player: walk in a 3D view, on and off"),
             WalkForward => tr!("Walk forward"),
             WalkBack => tr!("Walk back"),
             WalkLeft => tr!("Walk left"),
@@ -627,8 +682,8 @@ impl Action {
             Turn90 => vec![alt(Key::Num9)],
             LightRight => vec![k(Key::R)],
             LightLeft => vec![k(Key::L)],
-            ObjectTurn => vec![Chord::with(Mods::SHIFT, Key::R)],
-            ObjectTurnBack => vec![Chord::with(Mods { alt: true, shift: true, ..Mods::NONE }, Key::R)],
+            ObjectTurn => vec![k(Key::R)],
+            ObjectTurnBack => vec![Chord::with(Mods::SHIFT, Key::R), Chord::with(Mods { alt: true, shift: true, ..Mods::NONE }, Key::R)],
             Pan => vec![k(Key::Space)],
             SelectAll => vec![c(Key::A)],
             Deselect => vec![c(Key::D)],
@@ -642,6 +697,7 @@ impl Action {
             FlyDown => vec![k(Key::Q), k(Key::PageDown)],
             FlyUp => vec![k(Key::E), k(Key::PageUp)],
             FlyFaster => vec![Chord::mods(Mods::SHIFT)],
+            Player => vec![k(Key::P)],
             WalkForward => vec![k(Key::W)],
             WalkBack => vec![k(Key::S)],
             WalkLeft => vec![k(Key::A)],
@@ -796,7 +852,7 @@ impl Keymap {
 
     /// The other actions `chord` is a key of where `action` listens.
     pub fn clashes(&self, action: Action, chord: &Chord) -> Vec<Action> {
-        self.keys.iter().filter(|(a, chords)| *a != action && a.scope().meets(action.scope()) && chords.contains(chord)).map(|(a, _)| *a).collect()
+        self.keys.iter().filter(|(a, chords)| *a != action && a.scope().meets(action.scope()) && !a.gives_way(action) && !action.gives_way(*a) && chords.contains(chord)).map(|(a, _)| *a).collect()
     }
 
     /// The actions a key press does: those bound exactly to it, else to it
@@ -924,6 +980,9 @@ fn resolve(ctx: &egui::Context) -> Vec<(Action, bool)> {
     let typing = ctx.egui_wants_keyboard_input();
     let map = get();
     ctx.input(|i| {
+        // (Whatever has the keyboard: a key may go down before the view that
+        // reads it held is there.)
+        learn(i);
         let mut out = Vec::new();
         for e in &i.events {
             if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e {
@@ -934,6 +993,46 @@ fn resolve(ctx: &egui::Context) -> Vec<(Action, bool)> {
     })
 }
 
+thread_local! {
+    /// The letter the keyboard's layout types at each place pressed so far.
+    static LAYOUT: RefCell<Vec<(Key, Key)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether a held action is read by the keys' places (W A S D are Z Q S D on
+/// an AZERTY keyboard): while its keys are the preset's. Keys the user chose
+/// are the letters they pressed.
+fn by_place(action: Action) -> bool {
+    let map = get();
+    matches!(action.kind(), Kind::Hold) && map.keys(action) == action.defaults(map.preset).as_slice()
+}
+
+/// Learn from this frame's keys the letter each place types: `keys_down`
+/// holds letters only.
+fn learn(i: &egui::InputState) {
+    LAYOUT.with(|l| {
+        let mut l = l.borrow_mut();
+        for e in &i.events {
+            if let egui::Event::Key { key, physical_key: Some(p), .. } = e {
+                l.retain(|(at, letter)| at != p && letter != key);
+                l.push((*p, *key));
+            }
+        }
+    });
+}
+
+/// Whether the key at `place` is down.
+fn place_down(i: &egui::InputState, place: Key) -> bool {
+    learn(i);
+    LAYOUT.with(|l| {
+        let l = l.borrow();
+        match l.iter().find(|(at, _)| *at == place) {
+            Some((_, letter)) => i.key_down(*letter),
+            // Not pressed yet: its own letter, unless another place types it.
+            None => !l.iter().any(|(_, letter)| *letter == place) && i.key_down(place),
+        }
+    })
+}
+
 /// Whether `action`'s keys are held down now: a key (with at least its
 /// modifiers), or its modifiers alone.
 pub fn held(i: &egui::InputState, action: Action) -> bool {
@@ -941,9 +1040,11 @@ pub fn held(i: &egui::InputState, action: Action) -> bool {
         return false;
     }
     let mods = Mods::of(i.modifiers);
+    let placed = by_place(action);
     get().keys(action).iter().any(|c| {
         c.mods.within(mods)
             && match c.key {
+                Some(k) if placed => place_down(i, k),
                 Some(k) => i.key_down(k),
                 None => !c.mods.is_none(),
             }
@@ -957,8 +1058,8 @@ pub fn first_press(i: &egui::InputState, action: Action) -> bool {
         return false;
     }
     let map = get();
-    let keys = map.keys(action);
-    i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if keys.iter().any(|c| c.key == Some(*key))))
+    let (keys, placed) = (map.keys(action), by_place(action));
+    i.events.iter().any(|e| matches!(e, egui::Event::Key { key, physical_key, pressed: true, repeat: false, .. } if keys.iter().any(|c| c.key == Some(if placed { physical_key.unwrap_or(*key) } else { *key }))))
 }
 
 /// Whether the modifiers held, `m`, hold one of `action`'s.
@@ -973,6 +1074,29 @@ mod tests {
 
     fn press(map: &Keymap, mods: Mods, key: Key, typing: bool) -> Vec<(Action, bool)> {
         map.matches(key, None, mods, typing)
+    }
+
+    #[test]
+    fn movement_by_place_on_azerty() {
+        let ctx = egui::Context::default();
+        let down = |key, place| {
+            let event = egui::Event::Key { key, physical_key: Some(place), pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            let mut out = (false, false, false);
+            ctx.run_ui(egui::RawInput { events: vec![event], ..Default::default() }, |ui| {
+                out = ui.input(|i| (held(i, Action::FlyLeft), held(i, Action::FlyDown), first_press(i, Action::WalkLeft)));
+            }).textures_delta.clear();
+            let up = egui::Event::Key { key, physical_key: Some(place), pressed: false, repeat: false, modifiers: Modifiers::NONE };
+            ctx.run_ui(egui::RawInput { events: vec![up], ..Default::default() }, |_| {}).textures_delta.clear();
+            out
+        };
+        // The key marked Q goes left, the one marked A goes down.
+        assert_eq!(down(Key::Q, Key::A), (true, false, true));
+        assert_eq!(down(Key::A, Key::Q), (false, true, false));
+        // An unknown keyboard, and events that name no place: the letters.
+        LAYOUT.with(|l| l.borrow_mut().clear());
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }], ..Default::default() }, |ui| {
+            assert!(ui.input(|i| held(i, Action::FlyLeft) && !held(i, Action::FlyDown) && first_press(i, Action::WalkLeft)));
+        }).textures_delta.clear();
     }
 
     /// The keys are the ones Massif always had (docs/guide.md, Controls).
@@ -991,7 +1115,8 @@ mod tests {
         assert_eq!(ids(Action::Intensity(10)), ["0"]);
         assert_eq!(ids(Action::TurnLeft), ["OpenBracket", "Alt+Minus"]);
         assert_eq!(ids(Action::LightRight), ["R"]);
-        assert_eq!(ids(Action::ObjectTurn), ["Shift+R"]);
+        assert_eq!(ids(Action::ObjectTurn), ["R"]);
+        assert_eq!(ids(Action::ObjectTurnBack), ["Shift+R", "Alt+Shift+R"]);
         assert_eq!(ids(Action::Pan), ["Space"]);
         assert_eq!(ids(Action::SelectAdd), ["Shift", "Cmd"]);
         assert_eq!(ids(Action::FlyUp), ["E", "PageUp"]);
@@ -1049,6 +1174,17 @@ mod tests {
     fn labels_per_system() {
         let redo = Chord::with(Mods::COMMAND_SHIFT, Key::Z);
         assert_eq!(redo.label_for(true), "⇧⌘Z");
+        for (mac, elsewhere) in [
+            ("Redo (⇧⌘Z)", "Redo (Ctrl+Shift+Z)"),
+            ("sounds… (⌘,)", "sounds… (Ctrl+,)"),
+            ("⌘+ and ⌘− change it too, ⌘0 puts it back.", "Ctrl++ and Ctrl+− change it too, Ctrl+0 puts it back."),
+            ("⌘+wheel: size", "Ctrl+wheel: size"),
+            ("Pinch or ⌘-scroll", "Pinch or Ctrl-scroll"),
+            ("Shift or ⌘ + drag", "Shift or Ctrl + drag"),
+            ("but those with ⌘ (Ctrl) that", "but those with Ctrl that"),
+        ] {
+            assert_eq!(super::without_signs(mac), elsewhere);
+        }
         assert_eq!(redo.label_for(false), "Ctrl+Shift+Z");
         assert_eq!(Chord::with(Mods::ALT, Key::H).label_for(true), "⌥H");
         assert_eq!(Chord::with(Mods::ALT, Key::H).label_for(false), "Alt+H");

@@ -3,12 +3,13 @@
 //! land is laid the same, which is what lets the preview show the very
 //! blocks that will be built.
 
-use super::course::{CurveKind, PathPoint, STEP, course, round_trees};
+use super::course::{widths, CurveKind, PathPoint, STEP, course, round_trees};
 use super::style::{LampKind, Mix, Pattern, Prop, PropKind, Style};
 use crate::codec::snap_height;
 use crate::compose::{Materializer, TileStack, block_top, hash2, hash3};
 use crate::coords::{BlockRect, TilePos, local_index};
 use crate::history::History;
+use crate::objects::{ObjectDef, Placement};
 use crate::registry::{TerrainId, is_soil};
 use crate::river::Ground;
 use crate::road::{RoadPlan, RoadSpec, plan_course};
@@ -183,7 +184,7 @@ fn kept(state: &str) -> String {
 }
 
 fn slab_state(slab: &str, top: bool) -> String {
-    format!("{slab}[type={},waterlogged=false]", if top { "top" } else { "bottom" })
+    format!("{}[type={},waterlogged=false]", name_of(slab), if top { "top" } else { "bottom" })
 }
 
 fn facing(d: (i32, i32)) -> &'static str {
@@ -231,6 +232,29 @@ impl Near {
             }
         }
         Self { tiles }
+    }
+
+    /// Where the way of `plan` is not as wide all along: each column to the
+    /// stretch whose edge it is the least past, so that a wide stretch is
+    /// whole beside a narrow one whose middle is nearer.
+    fn widened(&mut self, plan: &RoadPlan, reach: f32) {
+        for (k, &(cx, cz)) in plan.course.iter().enumerate() {
+            let hw = plan.half(k, 1.0);
+            for z in (cz - reach).floor() as i32..(cz + reach).ceil() as i32 {
+                for x in (cx - reach).floor() as i32..(cx + reach).ceil() as i32 {
+                    let p = (x as f32 + 0.5, z as f32 + 0.5);
+                    if !plan.beside(k, p) {
+                        continue;
+                    }
+                    let d = (p.0 - cx).hypot(p.1 - cz);
+                    let Some(t) = self.tiles.get_mut(&TilePos::containing(x, z)) else { continue };
+                    let slot = &mut t[local_index(x, z)];
+                    if slot.0 < 1e4 && d - hw < slot.0 - plan.half(slot.1 as usize, 1.0) {
+                        *slot = (d, k as u32);
+                    }
+                }
+            }
+        }
     }
 
     /// Every column it reaches, in order.
@@ -288,17 +312,23 @@ fn standing(dim: &Dimension, near: &Near) -> Standing {
         if !near.tiles.keys().any(|t| !t.rect().intersect(&r).is_empty()) {
             continue;
         }
-        let path = s.pieces.iter().any(|p| p.template == WAY);
+        let path = s.is_path();
         let mut boxes: HashSet<Cell> = HashSet::new();
         for (i, p) in s.pieces.iter().enumerate().filter(|(_, p)| p.template == BESIDE) {
             out.beside.push((n, i));
             boxes.extend((p.min[2]..=p.max[2]).flat_map(|z| (p.min[0]..=p.max[0]).map(move |x| (x, z))));
         }
+        let (wild, sown) = (s.wild_in(r), s.sown());
         for sec in &s.sections {
             for &(i, k) in &sec.blocks {
                 let [x, y, z] = sec.block(i);
                 let Some(t) = near.tiles.get(&TilePos::containing(x, z)) else { continue };
                 if t[local_index(x, z)].0 > 1e4 || s.is_air(k) {
+                    continue;
+                }
+                // (What a village sows on the ground it leaves wild makes
+                // way for the path: see `build_path`.)
+                if sown.get(k as usize) == Some(&true) && wild.get((z - r.z0) as usize * r.width() as usize + (x - r.x0) as usize) == Some(&true) {
                     continue;
                 }
                 if path {
@@ -347,7 +377,10 @@ pub fn plan_path(world: &World, dim: usize, points: &[PathPoint], spec: &PathSpe
     }
     if spec.avoid_trees {
         let trees = trunks(world, dim, &line, 26.0);
-        let round = round_trees(&line, &trees, spec.width / 2.0 + 1.3);
+        let round = {
+            let wide = widths(points, &stops, line.len(), spec.width);
+            round_trees(&line, &trees, &|k| wide.get(k).copied().unwrap_or(spec.width) / 2.0 + 1.3)
+        };
         if round.len() != line.len() || round != line {
             let mut from = 0;
             stops = stops
@@ -376,7 +409,8 @@ pub fn plan_path(world: &World, dim: usize, points: &[PathPoint], spec: &PathSpe
         })
         .collect();
     let road = RoadSpec { width: spec.width, banks: spec.banks, grade: spec.grade, bridges: spec.bridges, deck: None };
-    let mut road = plan_course(d, line, &road, &held);
+    let wide = widths(points, &stops, line.len(), spec.width);
+    let mut road = plan_course(d, line, wide, &road, &held);
     // A bridge rises in its middle, the longer the more.
     let n = road.course.len();
     let mut k = 0;
@@ -419,7 +453,8 @@ struct Layer<'a> {
 impl Layer<'_> {
     fn put(&mut self, x: i32, y: i32, z: i32, state: impl Into<String>) {
         let state = state.into();
-        if !state.is_empty() && y > self.dim.min_y && y < self.dim.max_y - 1 {
+        // (A shape written after no block is none either.)
+        if !state.is_empty() && !state.starts_with('[') && y > self.dim.min_y && y < self.dim.max_y - 1 {
             self.blocks.insert([x, y, z], state);
         }
     }
@@ -467,7 +502,7 @@ impl Layer<'_> {
         let Some(tile) = self.dim.ground().view(TilePos::containing(c.0, c.1)) else { return false };
         let t = TerrainId(tile.terrain.get(local_index(c.0, c.1)));
         let reg = &self.world.registry;
-        crate::shapes::surface_block(reg, t, c.0, y - 1, c.1, self.world.meta.seed as u64).is_some_and(|b| is_soil(&reg.block(b).state))
+        crate::shapes::surface_block(reg, t, (c.0, y - 1, c.1), tile.top.get(local_index(c.0, c.1)), self.world.meta.seed as u64).is_some_and(|b| is_soil(&reg.block(b).state))
     }
 
     /// `state`'s slab or stairs (`form`), where the map's version has them.
@@ -498,6 +533,20 @@ impl Layer<'_> {
     }
 }
 
+/// Columns in rows along x: the first one's x and z, and how many.
+fn rows(cells: impl Iterator<Item = Cell>) -> Vec<[i32; 3]> {
+    let mut cells: Vec<Cell> = cells.collect();
+    cells.sort_unstable_by_key(|c| (c.1, c.0));
+    let mut out: Vec<[i32; 3]> = Vec::new();
+    for (x, z) in cells {
+        match out.last_mut() {
+            Some(r) if r[1] == z && r[0] + r[2] == x => r[2] += 1,
+            _ => out.push([x, z, 1]),
+        }
+    }
+    out
+}
+
 fn piece(template: &str, min: [i32; 3], max: [i32; 3]) -> Piece {
     Piece { min, max, template: template.into(), origin: min, turn: 0, depth: 0, ground_delta: 1, rigid: true, processors: String::new(), key: None }
 }
@@ -512,12 +561,17 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
         return PathReport::default();
     }
     let style = &spec.style;
-    let hw = spec.width.max(1.0) / 2.0;
+    // Half its width at each point of its course.
+    let hw = |k: usize| plan.road.half(k, spec.width);
+    let widest = plan.road.widest(spec.width);
     let banks = spec.banks.max(0.0);
     let edges = spec.edges.clamp(0.0, 1.0);
     let decoration = spec.decoration.clamp(0.0, 1.0);
-    let reach = hw + 2.0 + banks.max(9.0);
-    let near = Near::new(course, reach);
+    let reach = widest + 2.0 + banks.max(9.0);
+    let mut near = Near::new(course, reach);
+    if !plan.road.widths.is_empty() {
+        near.widened(&plan.road, reach);
+    }
     let columns = near.columns();
     let mut report = PathReport::default();
 
@@ -539,11 +593,12 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
             let s = k as f32 * STEP;
             let salt = seed ^ if right { 0x11 } else { 0x22 };
             let sway = (noise(s, 0.0, 9.0, salt) - 0.5) * 2.0 + (noise(s, 0.0, 3.5, salt ^ 5) - 0.5) * 1.1;
+            let hw = hw(k);
             hw + edges * sway * (hw / 1.8).clamp(0.6, 1.5)
         };
         let mut way: HashMap<Cell, (usize, f32)> = HashMap::new();
         for &(c, k, dist) in &columns {
-            if dist > hw * 2.2 + 2.0 {
+            if dist > hw(k) * 2.2 + 2.0 {
                 continue;
             }
             let ragged = edges * (unit(hash2(c.0, c.1, seed ^ 0x77)) - 0.5) * 0.9;
@@ -563,12 +618,12 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
         }
         // No block out by itself, no hole of one.
         let count = |way: &HashMap<Cell, (usize, f32)>, c: Cell| SIDES.iter().filter(|s| way.contains_key(&(c.0 + s.0, c.1 + s.1))).count();
-        if hw > 0.8 {
-            let lone: Vec<Cell> = way.keys().copied().filter(|&c| count(&way, c) <= 1).collect();
+        if widest > 0.8 {
+            let lone: Vec<Cell> = way.iter().filter(|(c, (k, _))| hw(*k) > 0.8 && count(&way, **c) <= 1).map(|(c, _)| *c).collect();
             for c in lone {
                 way.remove(&c);
             }
-            let holes: Vec<(Cell, usize, f32)> = columns.iter().copied().filter(|&(c, _, dist)| dist < hw * 2.2 + 2.0 && !way.contains_key(&c) && count(&way, c) >= 3).collect();
+            let holes: Vec<(Cell, usize, f32)> = columns.iter().copied().filter(|&(c, k, dist)| hw(k) > 0.8 && dist < hw(k) * 2.2 + 2.0 && !way.contains_key(&c) && count(&way, c) >= 3).collect();
             way.extend(holes.into_iter().map(|(c, k, dist)| (c, (k, dist))));
         }
         way.retain(|c, _| lets(weight(*c), c.0, c.1) && !there.built.contains(c) && l.ground.at(c.0, c.1).is_some());
@@ -605,7 +660,7 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
             if way.contains_key(&c) || l.taken.contains(&c) || there.built.contains(&c) || there.ways.contains(&c) {
                 continue;
             }
-            let over = (dist - hw).max(0.0);
+            let over = (dist - hw(k)).max(0.0);
             if over > banks || banks <= 0.0 {
                 continue;
             }
@@ -629,7 +684,7 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
             let mut m = 0;
             while ((s / STEP) as usize) < n {
                 let k = (s / STEP) as usize;
-                let h = heading(course, k);
+                let (h, hw) = (heading(course, k), hw(k));
                 let aside = (if left { 0.5 } else { -0.5 }) * (hw * 0.55).max(0.4);
                 let p = (course[k].0 - h.1 * aside, course[k].1 + h.0 * aside);
                 let c = (p.0.floor() as i32, p.1.floor() as i32);
@@ -692,11 +747,17 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
         let patchy = matches!(style.pattern, Pattern::Patches | Pattern::Stepping);
         let mut borders: Vec<(Cell, usize)> = Vec::new();
         for (&c, &(k, dist)) in &laid {
-            let y = level[k];
+            let (y, hw) = (level[k], hw(k));
             let salt = seed ^ 0xb10c;
             let rim = SIDES.iter().any(|s| !l.taken.contains(&(c.0 + s.0, c.1 + s.1)));
             let border = style.border.as_ref().filter(|_| rim && hw >= 1.4 && unit(hash2(c.0, c.1, seed ^ 0xed6e)) >= edges * 0.7);
-            let worn = (dist / hw - 0.55) / 0.45 + (unit(hash2(c.0, c.1, seed ^ 0x51de)) - 0.5) * 0.5;
+            let ragged = (unit(hash2(c.0, c.1, seed ^ 0x51de)) - 0.5) * 0.5;
+            let worn = match style.wear {
+                None => (dist / hw - 0.55) / 0.45 + ragged,
+                // (0 leaves none of it worn, 1 wears it all.)
+                Some(w) if w <= 0.0 => 0.0,
+                Some(w) => (dist / hw - (1.0 - 1.15 * w)) / 0.45 + 0.5 + ragged,
+            };
             let state = if let Some(b) = border {
                 borders.push((c, k));
                 choose(&b.blocks, c.0, c.1, salt ^ 1, false)
@@ -718,8 +779,9 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
             let mut state = state.to_owned();
             let to = higher(c, &l);
             if up[k].is_some() || to.is_some() {
-                let slab = l.form(&state, "slab").or_else(|| Some(style.slab.clone()).filter(|s| !s.is_empty()));
-                let stairs = to.filter(|_| up[k] == Some(true)).and_then(|to| Some((to, l.form(&state, "stairs").or_else(|| Some(style.stairs.clone()).filter(|s| !s.is_empty()))?)));
+                let form = |form: &str| if style.own_steps { None } else { l.form(&state, form) };
+                let slab = form("slab").or_else(|| Some(style.slab.clone()).filter(|s| !s.is_empty()));
+                let stairs = to.filter(|_| up[k] == Some(true)).and_then(|to| Some((to, form("stairs").or_else(|| Some(style.stairs.clone()).filter(|s| !s.is_empty()))?)));
                 let step = match (stairs, slab) {
                     (Some((to, stairs)), _) => format!("{stairs}[facing={},half=bottom,shape=straight,waterlogged=false]", facing(to)),
                     (None, Some(slab)) => slab_state(&slab, false),
@@ -748,7 +810,7 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
                 let step = (b.every as f32 / STEP) as usize;
                 for k in (step / 2..n).step_by(step.max(1)) {
                     for right in [false, true] {
-                        let h = heading(course, k);
+                        let (h, hw) = (heading(course, k), hw(k));
                         let o = if right { hw - 0.5 } else { 0.5 - hw };
                         let p = (course[k].0 - h.1 * o, course[k].1 + h.0 * o);
                         let Some(&(c, _)) = borders.iter().min_by(|a, b| {
@@ -835,6 +897,19 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
         tops.keys().filter_map(|c| g.at(c.0, c.1).map(|h| (c.0, c.1, h.0))).collect()
     };
     ground.sort_by_key(|g| (g.0, g.1));
+    // Where what a village sows on the ground it leaves wild makes way, and
+    // up to what height: over the land the path moves, and where it sets a
+    // block of its own.
+    let mut cleared: HashMap<Cell, i32> = HashMap::new();
+    for &(x, z, was) in &ground {
+        let (was, now) = (block_top(was), block_top(tops[&(x, z)]));
+        if was != now {
+            cleared.insert((x, z), was.max(now) + 3);
+        }
+    }
+    for p in blocks.keys() {
+        cleared.entry((p[0], p[2])).or_insert(p[1] + 4);
+    }
     let forest = {
         let f = &world.dims[dim].forest;
         f.trees().any(|t| trees.contains(&(t.x, t.z))).then(|| {
@@ -880,6 +955,7 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
     let mut s = structure(id, &format!("{} path", if spec.style.name.is_empty() { "Custom" } else { &spec.style.name }), spec.seed, blocks);
     s.pieces = pieces;
     s.ground = ground;
+    s.way = rows(way.into_keys());
     dress(&mut s);
     let list = edit.structures_mut();
     let mut gone: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -899,6 +975,11 @@ pub fn build_path(history: &mut History, world: &mut World, dim: usize, plan: &P
         old.pieces.retain(|p| !boxes.contains(p));
         old.finish();
         list[n] = Arc::new(old);
+    }
+    for old in list.iter_mut().filter(|o| !o.wild.is_empty()) {
+        if let Some(kept) = old.without_sown(&cleared) {
+            *old = Arc::new(kept);
+        }
     }
     list.push(Arc::new(s));
     report.id = id;
@@ -944,6 +1025,8 @@ fn structure(id: u32, name: &str, seed: u64, blocks: BTreeMap<[i32; 3], String>)
         recipe: None,
         ground: Vec::new(),
         owner: None,
+        wild: Vec::new(),
+        way: Vec::new(),
     };
     s.finish();
     s
@@ -1094,7 +1177,7 @@ fn props(l: &mut Layer, spec: &PathSpec, course: &[(f32, f32)], half: Half, much
 
 /// Set `prop` down at `c`, the way lying towards `to`: whether it fits.
 fn set(l: &mut Layer, prop: &Prop, c: Cell, to: (i32, i32), along_x: bool, r: &mut Rng) -> bool {
-    if prop.of.iter().all(String::is_empty) {
+    if prop.kind != PropKind::Object && prop.of.iter().all(String::is_empty) {
         return false;
     }
     let ax = if along_x { (1, 0) } else { (0, 1) };
@@ -1255,7 +1338,64 @@ fn set(l: &mut Layer, prop: &Prop, c: Cell, to: (i32, i32), along_x: bool, r: &m
             }
             l.beside(&[c]);
         }
+        PropKind::Object => {
+            let Some(o) = &prop.object else { return false };
+            return object(l, o, c, to);
+        }
     }
+    true
+}
+
+/// Set an object of the user's down by the way at `c`: its south, the front
+/// of what is built in the game, turned to the way (`to`).
+fn object(l: &mut Layer, def: &ObjectDef, c: Cell, to: (i32, i32)) -> bool {
+    let turn = match to {
+        (0, 1) => 0,
+        (-1, 0) => 1,
+        (0, -1) => 2,
+        _ => 3,
+    };
+    let [w, h, d] = def.size.map(|s| s as i32);
+    let mut at = Placement { layer: 0, object: 0, x: c.0, y: 0, z: c.1, turn, mirror: false, under: false };
+    let blocks: Vec<((i32, i32, i32), u16)> = (0..h)
+        .flat_map(|y| (0..d).flat_map(move |z| (0..w).map(move |x| (x, y, z))))
+        .filter_map(|(x, y, z)| Some((at.world(def, x, y, z), def.at(x as usize, y as usize, z as usize))).filter(|b| b.1 != 0))
+        .collect();
+    // Moved back so that its nearest column stands at `c`, whatever its
+    // depth.
+    let near = blocks.iter().map(|b| (b.0.0 - c.0) * to.0 + (b.0.2 - c.1) * to.1).max().unwrap_or(0);
+    let (dx, dz) = (-to.0 * near, -to.1 * near);
+    // Its lowest block over the ground in each column.
+    let mut feet: BTreeMap<Cell, i32> = BTreeMap::new();
+    for &((x, y, z), _) in blocks.iter().filter(|b| b.0.1 >= 0) {
+        let f = feet.entry((x + dx, z + dz)).or_insert(y);
+        *f = (*f).min(y);
+    }
+    if feet.is_empty() {
+        return false;
+    }
+    let stands: Vec<Cell> = feet.iter().filter(|f| *f.1 == 0).map(|f| *f.0).collect();
+    let stands = if stands.is_empty() { feet.keys().copied().collect() } else { stands };
+    let Some(floors) = l.free_all(&stands, 1) else { return false };
+    let base = *floors.iter().min().expect("a column");
+    // What it holds over the land clears it.
+    for (&q, &over) in &feet {
+        if !l.open(q).is_some_and(|f| f <= base + over.max(1)) {
+            return false;
+        }
+    }
+    at.y = base;
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for &((x, y, z), k) in &blocks {
+        let p = [x + dx, base + y, z + dz];
+        l.put(p[0], p[1], p[2], at.state(&def.palette[k as usize]));
+        (lo, hi) = (std::array::from_fn(|a| lo[a].min(p[a])), std::array::from_fn(|a| hi[a].max(p[a])));
+    }
+    for &q in feet.keys() {
+        l.taken.insert(q);
+        l.bare.insert(q);
+    }
+    l.pieces.push(piece(BESIDE, lo, hi));
     true
 }
 
@@ -1336,8 +1476,11 @@ mod tests {
     }
 
     fn lay(world: &mut World, points: &[(f32, f32)], spec: &PathSpec) -> (PathPlan, PathReport) {
-        let p: Vec<PathPoint> = points.iter().map(|&p| PathPoint::new(p)).collect();
-        let plan = plan_path(world, 0, &p, spec);
+        lay_points(world, &points.iter().map(|&p| PathPoint::new(p)).collect::<Vec<_>>(), spec)
+    }
+
+    fn lay_points(world: &mut World, points: &[PathPoint], spec: &PathSpec) -> (PathPlan, PathReport) {
+        let plan = plan_path(world, 0, points, spec);
         let mut history = History::new(10);
         history.begin("Path", 0);
         let report = build_path(&mut history, world, 0, &plan, spec, &|_| true, &|_| {});
@@ -1357,11 +1500,53 @@ mod tests {
         out
     }
 
+    /// A path crosses a river of the River tool on a bridge: the river still
+    /// runs under it, and the way over it has a deck.
+    #[test]
+    fn a_path_bridges_a_river_of_the_tool() {
+        use crate::hydro::tool;
+        let mut world = land();
+        let found: Vec<(f32, f32)> = (0..216).map(|k| (90.0 + (k as f32 / 30.0).sin() * 6.0, 20.0 + k as f32)).collect();
+        let course = tool::Course { pins: vec![0, 215], found: found.clone(), pond: true, ..Default::default() };
+        let net = tool::plan(world.dims[0].ground(), &course, 40.0, &tool::Settings { source: 8.0, width: 14.0, ..Default::default() }, &|| false).expect("a river");
+        let mut history = History::new(10);
+        history.begin("River", 0);
+        tool::build(&mut history.edit(&mut world, 0), &net, vec![found[0], found[215]], false, serde_json::Value::Null, &tool::Paint { water: true, ..Default::default() }).expect("dug");
+        history.commit();
+        let water = |w: &World| -> Vec<(i32, i32, i16)> {
+            let l = w.dims[0].ground();
+            (0..256)
+                .flat_map(|z| (40..140).map(move |x| (x, z)))
+                .filter_map(|(x, z)| {
+                    let f = l.view(TilePos::containing(x, z)).unwrap().fluid.get(local_index(x, z));
+                    (f != NO_FLUID).then_some((x, z, f))
+                })
+                .collect()
+        };
+        let before = water(&world);
+        assert!(before.len() > 800, "{} columns of water", before.len());
+        let (_, report) = lay(&mut world, &[(30.0, 130.0), (150.0, 130.0)], &spec("country"));
+        // Its water is as it was, but at the very edge, where the bridge sets
+        // foot on the bank: it still runs under it, no narrower than half.
+        let after = water(&world);
+        assert!(after.iter().all(|c| before.contains(c)), "no water where there was none, nor higher");
+        let lost: Vec<_> = before.iter().filter(|c| !after.contains(c)).collect();
+        assert!(lost.len() < 60 && lost.iter().all(|c| (118..=142).contains(&c.1)), "{} columns filled: {lost:?}", lost.len());
+        let across = |w: &[(i32, i32, i16)], z: i32| w.iter().filter(|c| c.1 == z).count();
+        for z in 110..150 {
+            assert!(across(&after, z) * 2 > across(&before, z), "{} of {} left at {z}", across(&after, z), across(&before, z));
+        }
+        assert!(report.deck >= 12, "{report:?}");
+        let blocks = blocks(&world);
+        let over = before.iter().filter(|(x, z, f)| (*f as i32..*f as i32 + 5).any(|y| blocks.contains_key(&[*x, y, *z]))).count();
+        assert!(over >= 12, "{over} columns of water bridged");
+    }
+
     const ROUTE: [(f32, f32); 4] = [(20.0, 60.0), (120.0, 90.0), (230.0, 50.0), (370.0, 100.0)];
 
     /// Every style is laid over a hill and a lake; no block floats, nothing
     /// stands on the way nor in the water, and it is walked end to end
-    /// without a jump.
+    /// without a jump. It keeps which columns are its way.
     #[test]
     fn every_style_sits_on_the_land() {
         for st in styles() {
@@ -1371,6 +1556,7 @@ mod tests {
             sp.width = st.width;
             let (plan, r) = lay(&mut w, &ROUTE, &sp);
             assert!(r.columns > 700 && r.deck > 60 && r.beside > 5, "{}: {r:?}", st.id);
+            assert_eq!(w.dims[0].structures[0].way.iter().map(|row| row[2] as usize).sum::<usize>(), r.columns, "{}: its way", st.id);
             let b = blocks(&w);
             let mut g = Ground::new(w.dims[0].ground());
             for (p, s) in &b {
@@ -1429,6 +1615,96 @@ mod tests {
         }
     }
 
+    /// Points as wide as each says.
+    fn wide(points: &[((f32, f32), f32)]) -> Vec<PathPoint> {
+        points.iter().map(|&(p, w)| PathPoint { width: Some(w), ..PathPoint::new(p) }).collect()
+    }
+
+    /// From any width to any other, on the straight: as wide as each point
+    /// says at both ends, wider or narrower all the way between, without a
+    /// hole, and neither side ever steps back.
+    #[test]
+    fn a_path_goes_from_one_width_to_another() {
+        for curve in CurveKind::ALL {
+            for (from, to) in (1..=9).flat_map(|a| (1..=9).map(move |b| (a, b))) {
+                let mut w = land();
+                let mut s = PathSpec { edges: 0.0, decoration: 0.0, lamps: 0, width: 3.0, curve, ..spec("town") };
+                s.style.border = None;
+                lay_points(&mut w, &wide(&[((10.0, 60.2), from as f32), ((60.0, 60.2), to as f32)]), &s);
+                let mut rows: BTreeMap<i32, BTreeSet<i32>> = BTreeMap::new();
+                for p in blocks(&w).keys() {
+                    rows.entry(p[0]).or_default().insert(p[2]);
+                }
+                let sides: Vec<(i32, i32)> = (12..58).map(|x| (*rows[&x].first().unwrap(), *rows[&x].last().unwrap())).collect();
+                for (x, &(a, b)) in (12..58).zip(&sides) {
+                    assert_eq!(rows[&x].len() as i32, b - a + 1, "{curve:?}, {from} to {to}: a hole at {x}");
+                }
+                let width = |k: usize| sides[k].1 - sides[k].0 + 1;
+                assert_eq!((width(0), width(45)), (from, to), "{curve:?}");
+                let way = (to - from).signum();
+                for (k, w) in sides.windows(2).enumerate() {
+                    let (a, b) = ((w[0].0 - w[1].0) * way, (w[1].1 - w[0].1) * way);
+                    assert!(a >= 0 && b >= 0 && (way != 0 || w[0] == w[1]), "{curve:?}, {from} to {to}: aside at {}", 12 + k);
+                }
+            }
+        }
+    }
+
+    /// Points given the width the path has anyway change nothing.
+    #[test]
+    fn the_same_width_said_twice_is_the_same_path() {
+        for id in ["country", "town", "royal"] {
+            let (mut a, mut b) = (land(), land());
+            lay(&mut a, &ROUTE, &spec(id));
+            lay_points(&mut b, &wide(&ROUTE.map(|p| (p, 3.0))), &spec(id));
+            assert_eq!(a.dims[0].structures, b.dims[0].structures, "{id}");
+        }
+    }
+
+    /// Every block of the way is there, over the hill, the bridge and round
+    /// a sharp bend, however its width changes; the bridge has its rails.
+    #[test]
+    fn a_path_of_many_widths_is_whole() {
+        let bend = [((30.0, 30.0), 2.0), ((90.0, 40.0), 9.0), ((40.0, 70.0), 3.0)];
+        let over = [(ROUTE[0], 2.0), (ROUTE[1], 9.0), (ROUTE[2], 3.0), ((315.0, 80.0), 9.0), (ROUTE[3], 2.0)];
+        for points in [&bend[..], &over[..]] {
+            for (id, curve) in [("town", CurveKind::Smooth), ("town", CurveKind::Straight), ("royal", CurveKind::RightAngles), ("country", CurveKind::Smooth)] {
+                let mut w = land();
+                let s = PathSpec { edges: 0.0, curve, avoid_trees: false, ..spec(id) };
+                let (plan, r) = lay_points(&mut w, &wide(points), &s);
+                // (A column whose middle is on the way is on it: one is at
+                // most 0.71 blocks from any place of its own.)
+                assert_eq!(r.deck > 0, points.len() == 5);
+                let road = &plan.road;
+                assert_eq!(road.widths.len(), road.course.len());
+                assert!(road.widths.windows(2).all(|w| (w[1] - w[0]).abs() < 0.5), "no jump");
+                for (p, &k) in points.iter().zip(&plan.stops) {
+                    assert_eq!(road.widths[k], p.1);
+                }
+                let b = blocks(&w);
+                let columns: HashSet<Cell> = b.keys().map(|p| (p[0], p[2])).collect();
+                let mut ground = Ground::new(w.dims[0].ground());
+                for (k, &(x, z)) in road.course.iter().enumerate() {
+                    let (h, hw) = (heading(&road.course, k), road.half(k, 3.0) - 0.72);
+                    for i in -10..=10 {
+                        let o = hw * i as f32 / 10.0;
+                        let c = ((x - h.1 * o).floor() as i32, (z + h.0 * o).floor() as i32);
+                        if k < 2 || k + 2 >= road.course.len() {
+                            continue;
+                        }
+                        assert!(columns.contains(&c), "{id} {curve:?}: a hole at {c:?}, {o} aside of {k}");
+                        if ground.at(c.0, c.1).is_some_and(|g| g.1.is_some()) {
+                            for d in SIDES {
+                                let o = (c.0 + d.0, c.1 + d.1);
+                                assert!(columns.contains(&o) || ground.at(o.0, o.1).is_some_and(|g| g.1.is_none()), "{id} {curve:?}: no rail by {c:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A path over another joins it: the older one's way stays whole, and
     /// what stood beside it in the way goes.
     #[test]
@@ -1443,6 +1719,95 @@ mod tests {
         let (a, b): (HashSet<Cell>, HashSet<Cell>) = (a.tops().into_keys().collect(), b.tops().into_keys().collect());
         assert!(a.is_disjoint(&b), "{:?}", a.intersection(&b).take(5).collect::<Vec<_>>());
         assert!(way(&w) + 40 > before);
+    }
+
+    /// A path runs through what a village sows on the ground it leaves wild
+    /// as it would over bare land, and leaves none of it on the way; a lane
+    /// of the village still stops it.
+    #[test]
+    fn a_path_runs_through_what_a_village_sows() {
+        use crate::settlements::{Item, structure_of};
+        let (mut bare, mut sown) = (land(), land());
+        let mut blocks: Vec<([i32; 3], &str)> = Vec::new();
+        {
+            let mut g = Ground::new(sown.dims[0].ground());
+            for z in 30..90 {
+                for x in 20..50 {
+                    let y = block_top(g.at(x, z).expect("land").0);
+                    blocks.push(([x, y - 1, z], if x == 45 { "minecraft:gravel" } else { "minecraft:coarse_dirt" }));
+                    if x != 45 {
+                        blocks.push(([x, y, z], "minecraft:tall_grass[half=lower]"));
+                        blocks.push(([x, y + 1, z], "minecraft:tall_grass[half=upper]"));
+                    }
+                }
+            }
+        }
+        let mut village = structure_of(1, "Village", Item::Village(1), &blocks);
+        village.wild = (30..90).flat_map(|z| [[20, z, 25], [46, z, 4]]).collect();
+        sown.dims[0].structures.push(Arc::new(village));
+        let s = PathSpec { edges: 0.0, decoration: 0.0, lamps: 0, ..spec("town") };
+        let route = [(10.0, 60.0), (60.0, 60.0)];
+        lay(&mut bare, &route, &s);
+        lay(&mut sown, &route, &s);
+        let ways = |w: &World| -> HashSet<Cell> { w.dims[0].structures.last().expect("the path").tops().into_keys().collect() };
+        let (over, through) = (ways(&bare), ways(&sown));
+        assert!(over.len() > 100, "{} columns of path", over.len());
+        assert_eq!(over.iter().filter(|c| c.0 != 45).collect::<HashSet<_>>(), through.iter().collect::<HashSet<_>>());
+        // The rest of the village stays: its lane whole, its grass beside.
+        let left = sown.dims[0].structures[0].tops();
+        assert!(through.iter().all(|c| !left.contains_key(c)), "something of the village's on the way");
+        assert_eq!(left.keys().filter(|c| c.0 == 45).count(), 60);
+        assert!(left.len() > 1000, "{} columns of the village left", left.len());
+    }
+
+    /// A village that levelled its land, taken away from under a path laid
+    /// over it since: the path stays as it is, and the land it lies on; the
+    /// rest of that land is given back. Both gone, whichever went first, the
+    /// land is as it was before them.
+    #[test]
+    fn a_path_keeps_the_land_it_lies_on() {
+        use crate::settlements::{Item, structure_of};
+        use crate::structures::{heights_before, set_heights, take_away};
+        let all = |w: &World| -> HashMap<Cell, f32> {
+            let tile = w.dims[0].ground().view(TilePos::new(0, 0)).expect("land");
+            (0..128).flat_map(|z| (0..128).map(move |x| (x, z))).map(|c| (c, tile.top.get(local_index(c.0, c.1)))).collect()
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let was = all(&land());
+        let levelled: HashMap<Cell, i32> = (30..90).flat_map(|z| (40..80).map(move |x| ((x, z), 75))).collect();
+        for first in [0, 1] {
+            let mut w = land();
+            let mut history = History::new(10);
+            history.begin("Village", 0);
+            {
+                let mut edit = history.edit(&mut w, 0);
+                let mut village = structure_of(1, "Village", Item::Village(1), &[([41, 75, 31], "minecraft:oak_planks")]);
+                village.ground = heights_before(edit.dim(), &levelled);
+                set_heights(&mut edit, &levelled);
+                edit.structures_mut().push(Arc::new(village));
+            }
+            history.commit();
+            lay(&mut w, &[(10.0, 60.0), (110.0, 60.0)], &spec("town"));
+            let (path, lain) = (w.dims[0].structures[1].clone(), all(&w));
+            let own: HashSet<Cell> = path.ground.iter().map(|g| (g.0, g.1)).chain(path.tops().into_keys()).collect();
+            assert!(own.iter().filter(|c| levelled.contains_key(*c)).count() > 100, "the path crosses the village's land");
+            history.begin("Taken away", 0);
+            take_away(&mut history.edit(&mut w, 0), first);
+            if first == 0 {
+                let left = &w.dims[0].structures[0];
+                assert!(left.sections == path.sections && left.palette == path.palette, "the path's blocks");
+                for (c, h) in all(&w) {
+                    let to = if own.contains(&c) { lain[&c] } else { was[&c] };
+                    assert!(near(h, to), "{h} at {c:?}, where {to} was to be");
+                }
+            }
+            take_away(&mut history.edit(&mut w, 0), 0);
+            history.commit();
+            assert!(w.dims[0].structures.is_empty());
+            for (c, h) in all(&w) {
+                assert!(near(h, was[&c]), "structure {first} gone first: {h} at {c:?}, {} before them", was[&c]);
+            }
+        }
     }
 
     fn heights(w: &World) -> Vec<f32> {
@@ -1489,5 +1854,145 @@ mod tests {
         assert_eq!(history.undo(&mut w).as_deref(), Some("Path"));
         assert_eq!(heights(&w), before);
         assert!(w.dims[0].structures.is_empty());
+    }
+
+    /// A number for what a path laid: its blocks, its pieces, the land.
+    #[cfg(target_os = "linux")]
+    fn print(w: &World) -> u64 {
+        let mut n = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |s: &str| {
+            for b in s.bytes() {
+                n = (n ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mut all: Vec<_> = blocks(w).into_iter().collect();
+        all.sort();
+        for (p, s) in all {
+            eat(&format!("{p:?}{s}"));
+        }
+        for p in &w.dims[0].structures[0].pieces {
+            eat(&format!("{}{:?}{:?}", p.template, p.min, p.max));
+        }
+        for tx in 0..3 {
+            let t = w.dims[0].ground().view(TilePos::new(tx, 0)).unwrap();
+            eat(&(0..128 * 128).map(|i| format!("{:.2} ", t.top.get(i))).collect::<String>());
+        }
+        n
+    }
+
+    /// What each style Massif comes with laid when styles of the user's own
+    /// came, to the block: as the version before did (the same test, run on
+    /// commit 4f090a11).
+    #[cfg(target_os = "linux")]
+    const LAID: &[(&str, u64)] = &[
+        ("country", 0xe8a2550ecc490061),
+        ("town", 0xcdcd486e08965169),
+        ("royal", 0x49348d8b59f68678),
+        ("boardwalk", 0xb3a8e569e3fa55ad),
+        ("forest", 0xb7f80d21599fb4b2),
+        ("flower", 0x73c4a69fb0062a7e),
+        ("desert", 0xd9a57cc16306caf4),
+        ("snow", 0x9e21262d21d6ae36),
+        ("japanese", 0x9943546ad192fc05),
+        ("stone", 0xae0b79c35c9d2fda),
+        ("mountain", 0x24074c77f3e29a6e),
+        ("swamp", 0x42cae3a64ba23e41),
+        ("seaside", 0xefbb2eb5fee3d161),
+        ("cherry", 0xaed14a984f01afa0),
+        ("nether", 0x73e91fa2aaa412dd),
+        ("mossy", 0x9be0bab7009a927d),
+        ("gravel", 0xd2fb7ecf16a243b0),
+        ("stones", 0x331a43dc29f8840c),
+        ("farm", 0x95eddda1582fdef6),
+        ("badlands", 0xccc7cab57b135403),
+        ("jungle", 0x24bd77d5459a325a),
+        ("roman", 0xe2f4090d8c42ce20),
+        ("brick", 0x46e10845b65ba033),
+        ("deepslate", 0x98a38b436c04c4d7),
+        ("end", 0x75edc0a9367fd958),
+        ("autumn", 0x6fe10495667a8e3e),
+    ];
+
+    /// (On Linux, where changes are checked: the last bit of a logarithm
+    /// is each system's own.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_built_in_styles_are_laid_as_before() {
+        let mut now = Vec::new();
+        for st in super::super::style::all() {
+            let mut w = land();
+            let mut sp = spec(&st.id);
+            (sp.edges, sp.width) = (st.edges, st.width);
+            lay(&mut w, &ROUTE, &sp);
+            now.push((st.id.as_str(), print(&w)));
+        }
+        for (id, n) in &now {
+            eprintln!("LAID (\"{id}\", 0x{n:016x}),");
+        }
+        assert_eq!(now, LAID);
+    }
+
+    /// Wear: none of it, some, all of it.
+    #[test]
+    fn a_path_wears_as_much_as_it_says() {
+        let share = |wear: Option<f32>| {
+            let mut w = land();
+            let mut s = PathSpec { edges: 0.0, decoration: 0.0, lamps: 0, width: 9.0, curve: CurveKind::Straight, ..spec("country") };
+            (s.style.surface, s.style.sides, s.style.border) = (vec![("minecraft:stone".into(), 1)], vec![("minecraft:gravel".into(), 1)], None);
+            (s.style.middle, s.style.pattern, s.style.wear) = (Vec::new(), Pattern::Set, wear);
+            lay(&mut w, &[(10.0, 60.0), (90.0, 60.0)], &s);
+            let b = blocks(&w);
+            b.values().filter(|s| s.ends_with("gravel")).count() as f32 / b.values().filter(|s| s.ends_with("gravel") || s.ends_with(":stone")).count() as f32
+        };
+        let all = [Some(0.0), Some(0.1), None, Some(0.5), Some(1.0)].map(share);
+        assert_eq!((all[0], all[4]), (0.0, 1.0), "{all:?}");
+        assert!(all.windows(2).all(|w| w[0] < w[1]), "{all:?}");
+    }
+
+    /// An object of the user's stands on the land beside the way, whole,
+    /// its front (south) to it, on both sides.
+    #[test]
+    fn an_object_stands_beside_the_way() {
+        let mut w = land();
+        let mut s = PathSpec { lamps: 0, edges: 0.0, curve: CurveKind::Straight, ..spec("country") };
+        // Two deep, three wide: a chest before a wall.
+        let states = ["minecraft:air", "minecraft:bricks", "minecraft:chest[facing=south,type=single,waterlogged=false]"].map(String::from).to_vec();
+        let mut o = ObjectDef::new("Stall", [3, 2, 2], states, vec![1, 1, 1, 0, 2, 0, 1, 1, 1, 0, 0, 0]);
+        o.anchor = [1, 0, 0];
+        (s.style.plants, s.style.spill) = (Vec::new(), Vec::new());
+        s.style.props = vec![Prop { kind: PropKind::Object, weight: 1, object: Some(Box::new(o)), ..Prop::default() }];
+        let (_, r) = lay(&mut w, &[(10.0, 60.0), (100.0, 60.0)], &s);
+        let b = blocks(&w);
+        let chests: Vec<_> = b.iter().filter(|b| b.1.contains("chest")).collect();
+        assert!(chests.len() == r.beside && chests.len() > 3, "{r:?}");
+        assert!(chests.iter().any(|c| c.0[2] < 60) && chests.iter().any(|c| c.0[2] > 60));
+        assert_eq!(b.values().filter(|s| s.ends_with("bricks")).count(), chests.len() * 6);
+        for (p, state) in chests {
+            let front = if p[2] < 60 { "facing=south" } else { "facing=north" };
+            assert!(state.contains(front), "{state} at {p:?}");
+            // The wall behind it, away from the way.
+            assert!(b[&[p[0], p[1], p[2] + if p[2] < 60 { -1 } else { 1 }]].ends_with("bricks"));
+        }
+    }
+
+    /// A style of nothing at all, or of blocks no version has, is laid
+    /// without a word.
+    #[test]
+    fn an_empty_or_unknown_style_is_laid() {
+        for pattern in [Pattern::Patches, Pattern::Set, Pattern::Boards, Pattern::Tiles, Pattern::Stepping] {
+            let mut w = land();
+            let mut s = spec("country");
+            s.style = Style { pattern, ..Style::default() }.checked();
+            lay(&mut w, &ROUTE, &s);
+            let mut w = land();
+            let mut mine = style("town").unwrap().copy("own-1", "Mine");
+            mine.pattern = pattern;
+            for t in mine.texts_mut().into_iter().filter(|t| !t.is_empty()) {
+                *t = "nomod:gone".into();
+            }
+            s.style = mine.checked().resolved(&|_| false);
+            let (_, r) = lay(&mut w, &ROUTE, &s);
+            assert!(r.id > 0 && blocks(&w).values().any(|b| b.starts_with("nomod:gone")));
+        }
     }
 }

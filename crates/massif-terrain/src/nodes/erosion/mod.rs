@@ -4,6 +4,7 @@
 //! ([`crate::kernel::GlobalGpuFn`]); its WGSL lives in this folder.
 
 mod common;
+mod drain;
 pub(crate) use water::hold_water;
 mod fine;
 mod flow;
@@ -21,7 +22,7 @@ use crate::registry::{Family, Kernel, NodeSpec, ParamSpec, PortKind, PortSpec, S
 use rayon::prelude::*;
 
 /// The node types of this family, in the library's order.
-pub static NODES: &[&NodeSpec] = &[&STREAM_6, &STREAM_5, &STREAM_4, &STREAM_3, &STREAM_2, &MICRO_3, &MICRO_2, &MICRO, &ROCKSLIDE_3, &ROCKSLIDE_2, &ROCKSLIDE, &VALLEYS_2, &VALLEYS, &STREAM, &PARTICLE, &THERMAL, &DEPOSIT, &GLACIER, &WIND, &FLOW, &RIVERS, &LAKES, &SEA];
+pub static NODES: &[&NodeSpec] = &[&STREAM_6, &STREAM_5, &STREAM_4, &STREAM_3, &STREAM_2, &MICRO_3, &MICRO_2, &MICRO, &ROCKSLIDE_3, &ROCKSLIDE_2, &ROCKSLIDE, &VALLEYS_2, &VALLEYS, &STREAM, &PARTICLE, &THERMAL, &DEPOSIT, &GLACIER, &WIND, &FLOW, &RIVERS_2, &RIVERS, &LAKES, &SEA];
 
 /// The masks every erosion node gives beside its height, named as the Map
 /// Output's inputs are.
@@ -474,8 +475,12 @@ pub(super) fn thermal_uniform(g: &Gpu, n: u32, strength: f32, drop: [f32; 2], ha
 pub(super) fn thermal_pass(h: &[f32], next: &mut [f32], shed: &mut [f32], total: &mut [f32], n: usize, drop: [f32; 2], strength: f32, hard: Option<&[f32]>, strata: &Strata) {
     const NB: [(i32, i32, usize); 8] = [(-1, -1, 1), (0, -1, 0), (1, -1, 1), (-1, 0, 0), (1, 0, 0), (-1, 1, 1), (0, 1, 0), (1, 1, 1)];
     let inside = |x: i32, z: i32| x >= 0 && z >= 0 && x < n as i32 && z < n as i32;
+    // The samples on the grid's edge look for each neighbour; those within
+    // have all eight, and are done several at a time.
+    let edge = |z: usize| (0..n).step_by(if z == 0 || z + 1 == n || n < 3 { 1 } else { n - 1 });
+    let within = |z: usize| if z == 0 || z + 1 == n || n < 3 { 0 } else { n - 2 };
     shed.par_chunks_mut(n).zip(total.par_chunks_mut(n)).enumerate().for_each(|(z, (srow, trow))| {
-        for x in 0..n {
+        for x in edge(z) {
             let c = h[z * n + x];
             let (mut sum, mut most) = (0.0f32, 0.0f32);
             for (dx, dz, d) in NB {
@@ -489,14 +494,36 @@ pub(super) fn thermal_pass(h: &[f32], next: &mut [f32], shed: &mut [f32], total:
                     most = most.max(e);
                 }
             }
-            let hk = hard.map_or(0.0, |m| m[z * n + x].clamp(0.0, 1.0)).max(strata.at(c, x, z));
-            let s = strength * (1.0 - hk);
-            srow[x] = s * 0.5 * most;
-            trow[x] = sum;
+            (srow[x], trow[x]) = (most, sum);
+        }
+        let m = within(z);
+        if m > 0 {
+            let of = around(h, n, z, m);
+            let (srow, trow) = (&mut srow[1..=m], &mut trow[1..=m]);
+            for i in 0..m {
+                let c = of[8][i];
+                let (mut sum, mut most) = (0.0f32, 0.0f32);
+                for d in 0..8 {
+                    // Nothing for a neighbour not far enough below: adding
+                    // 0 leaves the sum as it is.
+                    let e = c - of[d][i] - drop[NB[d].2];
+                    let e = if e > 0.0 { e } else { 0.0 };
+                    sum += e;
+                    most = if e > most { e } else { most };
+                }
+                (srow[i], trow[i]) = (most, sum);
+            }
+        }
+        for (x, s) in srow.iter_mut().enumerate() {
+            if *s > 0.0 {
+                let hk = hard.map_or(0.0, |m| m[z * n + x].clamp(0.0, 1.0)).max(strata.at(h[z * n + x], x, z));
+                *s *= strength * (1.0 - hk) * 0.5;
+            }
         }
     });
+    let (shed, total) = (&*shed, &*total);
     next.par_chunks_mut(n).enumerate().for_each(|(z, row)| {
-        for (x, out) in row.iter_mut().enumerate() {
+        for x in edge(z) {
             let c = h[z * n + x];
             let mut v = c - shed[z * n + x];
             for (dx, dz, d) in NB {
@@ -511,9 +538,43 @@ pub(super) fn thermal_pass(h: &[f32], next: &mut [f32], shed: &mut [f32], total:
                     v += shed[k] * e / total[k];
                 }
             }
-            *out = v;
+            row[x] = v;
+        }
+        let m = within(z);
+        if m == 0 {
+            return;
+        }
+        // By runs: where nothing around sheds, the relief stays as it is.
+        const RUN: usize = 64;
+        for from in (0..m).step_by(RUN) {
+            let to = (from + RUN).min(m);
+            let still = (z - 1..=z + 1).all(|z| total[z * n + from..z * n + to + 2].iter().fold(0.0f32, |a, &b| if b > a { b } else { a }) == 0.0);
+            let row = &mut row[1 + from..1 + to];
+            if still {
+                row.copy_from_slice(&h[z * n + 1 + from..z * n + 1 + to]);
+                continue;
+            }
+            let len = to - from;
+            let [hs, ss, ts] = [h, shed, total].map(|v| around(v, n, z, m).map(|r| &r[from..to]));
+            for (i, out) in row.iter_mut().enumerate().take(len) {
+                let c = hs[8][i];
+                let mut v = c - ss[8][i];
+                for d in 0..8 {
+                    let e = hs[d][i] - c - drop[NB[d].2];
+                    let more = v + ss[d][i] * e / ts[d][i];
+                    v = if e > 0.0 && ts[d][i] > 0.0 { more } else { v };
+                }
+                *out = v;
+            }
         }
     });
+}
+
+/// Row `z` of `v` (`n` a side), its `m` samples from the second on, last;
+/// before it the same samples' eight neighbours, in the order of NB.
+#[inline(always)]
+fn around(v: &[f32], n: usize, z: usize, m: usize) -> [&[f32]; 9] {
+    [(0usize, 0usize), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2), (1, 1)].map(|(x, dz)| &v[(z + dz - 1) * n + x..][..m])
 }
 
 fn thermal_cpu(ctx: &Ctx, inputs: &[Option<&Grid>], cancel: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Vec<f32>>> {
@@ -673,6 +734,43 @@ pub static RIVERS: NodeSpec = NodeSpec {
     ],
     kernel: Kernel::Global { cpu: water::rivers_cpu, gpu: Some(water::rivers_gpu), carry: &[Some(0), None, None] },
     refine: Some(water::water_refine),
+    ..NodeSpec::BASE
+};
+
+/// Version 2: rivers traced as lines that wind and join as rivers do, on
+/// the River tool's engine, and laid at every sample at any detail; the
+/// first carved from the drainage's own cells.
+pub static RIVERS_2: NodeSpec = NodeSpec {
+    id: "water.rivers",
+    version: 2,
+    label: "Rivers",
+    family: Family::Simulate,
+    summary: "Rivers where enough of the land drains: winding down their valleys, joined by their tributaries, their beds, banks and lakes shaped into the relief.",
+    help: "Follows the rain down to the sea or the terrain's edge, and lays a river wherever enough land drains: a thread at its source, wider and deeper as water joins it. On gentle land it winds, deep under its outer bank and shallow inside its bends; on steep land it runs straight, falling from pool to pool. Its water only ever goes down, a whole block at a time, and never stands over its banks. Threshold sets how many rivers there are; Width and Depth those of the largest; Bends, Valley, Braids and Delta what they do to the land. Gravel, Sand, Mud and Rock are masks to paint the beds with. It is the engine of the River tool: the terrain applied gives what the viewer shows.",
+    keywords: &["river", "stream", "channel", "riverbed", "drainage", "water", "lakes", "meander", "delta", "tributary"],
+    inputs: &[PortSpec::new("height", "Height", PortKind::Height, "The relief the rivers run over."), PortSpec::new("water", "Water", PortKind::Height, "Water already there (a map's rivers and lakes): kept, and rivers run into it.").or("no water yet")],
+    outputs: &[
+        height_out("The relief with the rivers' beds and banks shaped in."),
+        PortSpec::new("rivers", "Rivers", PortKind::Mask, "1 in the rivers and lakes, fading out over the floor of their valleys."),
+        WATER_OUT,
+        PortSpec::new("gravel", "Gravel", PortKind::Mask, "Where beds and banks are gravel."),
+        PortSpec::new("sand", "Sand", PortKind::Mask, "Where they are sand: inside bends, on gentle land."),
+        PortSpec::new("mud", "Mud", PortKind::Mask, "Where they are clay and mud, under slow water."),
+        PortSpec::new("rock", "Rock", PortKind::Mask, "Where rock or earth is bare: boulders, gorges, cut banks."),
+    ],
+    params: &[
+        ParamSpec::float("threshold", "Threshold", Unit::Ratio, 0.55, 0.0, 1.0, "How much land must drain to a place for a river to run there: higher, fewer and larger rivers."),
+        ParamSpec::float("width", "Width", Unit::Blocks, 18.0, 2.0, 256.0, "The width of the largest river where it ends; the others by the water they carry.").soft(4.0, 64.0),
+        ParamSpec::float("depth", "Depth", Unit::Blocks, 5.0, 1.0, 64.0, "The depth of the largest river.").soft(2.0, 16.0),
+        ParamSpec::float("bends", "Bends", Unit::Ratio, 0.6, 0.0, 1.0, "How much rivers wind where the land lets them."),
+        ParamSpec::float("valley", "Valley", Unit::Ratio, 0.5, 0.0, 1.0, "How wide a floor rivers wear beside them on gentle land."),
+        ParamSpec::float("lakes", "Lakes", Unit::Ratio, 0.5, 0.0, 1.0, "Which hollows hold lakes rather than being cut through: 0 none, 1 nearly all."),
+        ParamSpec::float("braids", "Braids", Unit::Ratio, 0.25, 0.0, 1.0, "How much wide rivers part round bars of gravel.").section(Section::Detail),
+        ParamSpec::float("delta", "Delta", Unit::Ratio, 0.4, 0.0, 1.0, "How far up rivers part into arms before a low coast.").section(Section::Detail),
+        ParamSpec::float("sea", "Sea level", Unit::Blocks, 62.0, -64.0, 320.0, "Rivers end where the ground goes under it.").section(Section::Detail),
+        ParamSpec::seed(),
+    ],
+    kernel: Kernel::Traced { trace: water::rivers_trace, lay: water::rivers_lay, halo: water::RIVERS_HALO },
     ..NodeSpec::BASE
 };
 

@@ -70,6 +70,59 @@ Two environment variables enable the heavier tests:
   a map of as many blocks; `MASSIF_GRAPH_TEMPLATE=<word>` times a template
   instead (`floating`, `karst`…).
 
+### Shaders on Windows
+
+On Windows, DirectX 12 compiles the shaders on the user's computer, with
+Microsoft's DXC (`dxcompiler.dll`, put beside the app by `tools/dxc.sh`) or, on
+cards without shader model 6, with FXC, which Windows comes with. What one of
+them refuses, or never finishes, is seen neither on a Mac nor on Linux. So
+GitHub's "check shaders" compiles with both every shader the tests made
+(`tools/shaders.py`; the Render side's with DXC alone):
+
+- the code that makes a shader module passes its text through
+  `massif_core::shader_texts::made`, which keeps it when `MASSIF_SHADERS_DIR`
+  names a folder;
+- FXC refuses to write a vector at an index known only as it runs
+  (`n[axis] = …`): use `select`. It takes minutes over long loops it unrolls,
+  and may call itself without end on a test the caller has made already.
+
+A release's Windows build is also started, with each compiler, before it is
+published (`tools/windows-start.ps1`).
+
+## Massif Preview
+
+`tools/task.sh preview [<branch>…]` merges branches on `main` and makes an app of them to look at before any check, `Massif Preview.app`, next to Massif. `.github/workflows/preview.yml` compiles it on Linux for Apple silicon (`tools/macos/cross.sh`: Zig for the C code, Rust's own `lld` for the link) with the `preview` profile, `release` without link-time optimisation; the Mac fetches it, checks its commit and SHA-256, and signs it ad hoc. `--local` compiles it on the Mac.
+
+- Built with `MASSIF_PREVIEW`, the app keeps everything in folders of its own (`crates/massif-app/src/preview.rs`): code that keeps a file takes its folder from `preview::storage_dir()`, never from `eframe::storage_dir`.
+- Its renderer reads the WGSL of `crates/massif-render/src` in the worktree it was made from, and starts the image over when one is saved. A shader with a mistake is reported on the standard error, and the one built in draws.
+
+## Updates
+
+Massif replaces itself by its next release (`crates/massif-update`, and
+`update.rs`, `update_install.rs` in the app; what the user sees is in the
+[guide](guide.md#new-versions)). The versions people have go on asking as they
+were built to: **what 1.6.0 expects stays true for good**, and tests read
+`release.yml` to hold it.
+
+- The latest release is `/repos/M-U-C-K-A/Massif/releases/latest` on GitHub's
+  API; a beta asks for the last ten releases, betas among them. A repository
+  renamed is followed by GitHub's own redirection.
+- The files keep the names `release.yml` gives them, in one folder each
+  (`Massif.app`, `Massif`, `massif-X.Y.Z`), with the program where it is, and
+  GitHub's SHA-256 beside them.
+- The program answers `Massif X.Y.Z` to `--version`, and removes the
+  update's journal once its window is up.
+- If one of these has to change, `https://m-u-c-k-a.github.io/Massif/update.json`
+  is asked when GitHub gives nothing usable. Nothing is there today. It is
+  written as GitHub's answer for a release, or a list of them, and may say
+  `files`: an https address the tag and the file's name follow.
+- No signature is asked for yet, so none can be lost: a later version can
+  start to ask for one.
+
+`tools/update_check.py` makes whole updates with real builds, and breaks them
+in each way; `update-check.yml` does it from one published release to the next
+(`gh workflow run update-check.yml -f from=1.6.0-beta.1 -f to=1.6.0-beta.2`).
+
 ## Performance
 
 The performance recorder (`crates/massif-app/src/perf.rs`) takes the scopes
@@ -105,6 +158,43 @@ Two tests drive the whole app offscreen with the recorder on (run them with
 The machine is shared: compare processor time, best of several runs, and
 run the binaries before and after a change one after the other.
 
+### The terrain graph
+
+`crates/massif-terrain/examples/speed.rs` times every node type and every
+graph Massif ships on the processor, one a process so that its memory can
+be told: wall and processor time (best of three), peak memory, the slowest
+nodes, and a sum of all the values. Two builds with the same sums give the
+same terrain bit for bit.
+
+```bash
+tools/task.sh cargo build --release -p massif-terrain --example speed
+tools/terrain_speed.sh target/release/examples/speed 1024
+target/release/examples/speed apply graph:alpine-massif 9088
+```
+
+The second line runs the whole list at 1,024 samples a side (two numbers
+after it, as in `4096 0 3`, take the first of three shares); the last one
+writes a graph over a map 9,088 blocks wide, as Apply does.
+On a Mac each line also gives the billions of instructions run, the one figure
+other programs do not move; `MASSIF_TILES_MB=2048` before the last line keeps
+that much of tiles in memory at most, as Apply does on a computer of 16 GB or
+less.
+`MASSIF_PERF=1 cargo test --release -p massif-app the_interface_waits` tells
+how long a frame's work waits while the viewer's terrain is made.
+
+### A map from end to end
+
+`crates/massif-anvil/tests/generation.rs` makes a map as somebody would: the
+land, its ground, Populate, the export, with caves and without. Each step
+gives its time, instructions and memory, and a digest of what it made: two
+builds with the same digests make the same map and the same region files.
+
+```bash
+cargo test --release -p massif-anvil --test generation -- --ignored --nocapture
+```
+
+`MASSIF_WP_WORLD=<a .world>` imports and exports a WorldPainter map as well.
+
 ## In the game itself
 
 `tools/minecraft_check.py` checks an export in Minecraft: it exports a
@@ -125,7 +215,7 @@ tools/minecraft_check.py --world my.massif --version 1.21.11 --minecraft "<game 
 From 1.18.2 on, every chunk carries the data version of the version
 exported for, and holds only blocks and biomes that version has, under its
 names (`massif_anvil::version`: `blocks.txt` dates every block from 1.18.2
-to 26.3, read from the client jars' `assets/minecraft/blockstates` and the
+to 26.4, read from the client jars' `assets/minecraft/blockstates` and the
 wiki's version pages; renames come from the game's data fixers). The game
 then loads the chunks without upgrading them. To list the blocks or biomes
 of an installed version:
@@ -136,7 +226,7 @@ unzip -Z1 "<versions folder>/1.21.11/1.21.11.jar" 'assets/minecraft/blockstates/
 
 `chunks_are_each_versions_own` (in `crates/massif-anvil/tests/export.rs`)
 exports a map of blocks and biomes added or renamed since 1.18.2 for every
-release from 1.18.2 to 26.3, reads each chunk back with `fastnbt` and
+release from 1.18.2 to 26.4, reads each chunk back with `fastnbt` and
 `fastanvil`, and checks its data version, status, keys, and that each block
 and biome is one the version has, as it names it.
 

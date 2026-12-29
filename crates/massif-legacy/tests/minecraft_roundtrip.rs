@@ -129,7 +129,7 @@ fn round_trip_keeps_everything_on_1_21() {
 
 #[test]
 fn round_trip_of_every_era() {
-    for target in ["26.3", "1.18.2", "1.16.5", "1.14.4"] {
+    for target in ["26.4", "26.3", "1.18.2", "1.16.5", "1.14.4"] {
         assert_eq!(round_trip(target, Above::Keep).2, 0, "{target}: what stands on the ground the same");
     }
     // Before 1.13 the export writes blocks by number without their states:
@@ -151,6 +151,27 @@ fn trees_become_object_layers() {
     assert!(!imported.registry.object_layers.is_empty(), "{report:?}");
     assert!(imported.registry.object_layers.iter().any(|l| l.name.contains("Oak")), "{:?}", imported.registry.object_layers.iter().map(|l| &l.name).collect::<Vec<_>>());
     assert!(imported.dims[0].voxels.is_empty(), "nothing sculpted");
+}
+
+/// Imported with its underground (as the game's link imports), a world
+/// comes back with every cube under the ground kept block for block, not
+/// only those holding caves: a cube of solid ground keeps its ores and
+/// granite rather than turning to plain stone.
+#[test]
+fn the_underground_comes_back_whole() {
+    let mut w = map();
+    let a = tmp("underground");
+    export(&w.snapshot(), &a, &ExportOptions { target: Target::release("1.21.11").unwrap(), ..ExportOptions::default() }, &Progress::default()).unwrap();
+    let world = scan(std::slice::from_ref(&a)).unwrap();
+    let mut opts = Options::new(&world, DimensionKind::Overworld);
+    (opts.caves, opts.whole) = (true, true);
+    let (imported, _) = massif_legacy::minecraft::import(&world, &opts, None).unwrap();
+    std::fs::remove_dir_all(&a).ok();
+    let dim = &imported.dims[0];
+    let deep = dim.min_y.div_euclid(16) + 1;
+    let chunks: Vec<(i32, i32)> = dim.ground().positions().flat_map(|t| (0..64).map(move |k| (t.x * 8 + k % 8, t.z * 8 + k / 8))).collect();
+    let missing = chunks.iter().filter(|&&(x, z)| dim.voxels.get_shared(massif_core::voxel::ChunkPos::new(x, deep, z)).is_none()).count();
+    assert_eq!(missing, 0, "of {} chunks, those without their deep underground", chunks.len());
 }
 
 /// A world taller and deeper than the game's (its data pack's dimension

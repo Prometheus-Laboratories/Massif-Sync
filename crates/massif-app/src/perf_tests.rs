@@ -310,3 +310,202 @@ fn replay_a_recording() {
         }
     });
 }
+
+/// What the frames wait for around the big moments of a map (MASSIF_PERF, on
+/// MASSIF_MOVE_WORLD or a map of MASSIF_PROFILE_TILES²): opening it, one
+/// dab, its undo and redo, the copies a save and a backup take, and a map
+/// opened over it. The longest frame, the processor's time until every view
+/// is up to date again, and the memory held.
+#[test]
+fn moments_of_a_map() {
+    if std::env::var_os("MASSIF_PERF").is_none() {
+        return;
+    }
+    let tiles = std::env::var("MASSIF_PROFILE_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    let path = std::env::var_os("MASSIF_MOVE_WORLD").map(PathBuf::from);
+    let mut h = harness(vec2(1440.0, 900.0), 1.0);
+    h.run_steps(5);
+    fn settle(h: &mut H, name: &str, first: impl FnOnce(&mut H)) {
+        let (wall, cpu) = (std::time::Instant::now(), crate::devtools::cpu_time().unwrap_or_default());
+        let mut longest = std::time::Duration::ZERO;
+        let mut first = Some(first);
+        let mut quiet = 0;
+        while quiet < 5 && wall.elapsed().as_secs() < 300 {
+            let t = std::time::Instant::now();
+            if let Some(f) = first.take() {
+                f(h);
+            }
+            h.step();
+            longest = longest.max(t.elapsed());
+            let s = h.state();
+            quiet = if s.map_cache.busy() || s.view3d.is_building() || !s.jobs.is_empty() { 0 } else { quiet + 1 };
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let cpu = crate::devtools::cpu_time().unwrap_or_default().saturating_sub(cpu);
+        eprintln!(
+            "{name:<24} longest frame {:7.1} ms, CPU {:6.2} s, up to date in {:6.2} s, memory {:5.0} MB",
+            longest.as_secs_f32() * 1e3,
+            cpu.as_secs_f32(),
+            wall.elapsed().as_secs_f32(),
+            crate::devtools::memory_in_use().unwrap_or(0) as f64 / 1048576.0
+        );
+    }
+    let start = |h: &mut H| match &path {
+        Some(p) => {
+            let ctx = h.ctx.clone();
+            h.state_mut().jobs.push(Job::open(&ctx, p.clone()));
+        }
+        None => open(h, None, tiles),
+    };
+    settle(&mut h, "open", start);
+    h.state_mut().dialog = None;
+    h.state_mut().layout.activate(0);
+    settle(&mut h, "the workspace shown", |_| {});
+    {
+        let world = &h.state().doc.world;
+        let t = std::time::Instant::now();
+        let copy = world.copy_unfrozen();
+        let copied = t.elapsed();
+        let t = std::time::Instant::now();
+        drop(copy);
+        eprintln!("a copy for a save        {:7.1} ms, let go in {:.1} ms", copied.as_secs_f32() * 1e3, t.elapsed().as_secs_f32() * 1e3);
+    }
+    {
+        // Its parts, and what the frames read over and over: the best of five.
+        let doc = &h.state().doc;
+        let (dim, reg) = (doc.dimension(), &doc.world.registry);
+        let best = |name: &str, f: &mut dyn FnMut()| {
+            let least = (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed()
+                })
+                .min()
+                .unwrap();
+            eprintln!("    {name:<28} {:9.3} ms", least.as_secs_f32() * 1e3);
+        };
+        eprintln!("    {} levels, {} tiles of ground, {} sculpted chunks, {} save points", dim.levels.len(), dim.ground().len(), dim.voxels.len(), doc.world.points.len());
+        best("the levels copied", &mut || drop(std::hint::black_box(dim.levels.iter().map(|l| l.copy_unfrozen()).collect::<Vec<_>>())));
+        best("the sculpture copied", &mut || drop(std::hint::black_box(dim.voxels.clone())));
+        best("the save points copied", &mut || drop(std::hint::black_box(doc.world.points.clone())));
+        best("the settings copied", &mut || drop(std::hint::black_box(doc.world.meta.clone())));
+        best("the other dimensions copied", &mut || drop(std::hint::black_box(doc.world.dims.iter().skip(1).map(|d| d.copy_unfrozen()).collect::<Vec<_>>())));
+        best("all of it copied", &mut || drop(std::hint::black_box(doc.world.copy_unfrozen())));
+        best("the registry copied", &mut || drop(std::hint::black_box(reg.clone())));
+        best("its own terrain", &mut || { std::hint::black_box(massif_core::auto::base_terrain(dim, reg)); });
+        best("the covers' key", &mut || { std::hint::black_box(covers_key(reg)); });
+        for (name, side) in [("the legend, 1000 blocks", 1000.0), ("the legend, 4000 blocks", 4000.0), ("the legend, 30000 blocks", 30000.0)] {
+            best(name, &mut || drop(std::hint::black_box(crate::inspect::legend(doc, crate::map_render::MapMode::Terrain, [0.0, 0.0, side, side]))));
+        }
+    }
+    h.state_mut().tools.select(Tool::Raise);
+    h.state_mut().tools.brush.radius = 30.0;
+    h.run_steps(3);
+    let c = map_rect(&h).center();
+    for _ in 0..2 {
+        settle(&mut h, "a dab of 30 blocks", |h| {
+            let mut each = circling(c, 12.0, 20);
+            for k in 0..20 {
+                each(h, k);
+                h.step();
+            }
+        });
+        assert!(h.state().doc.history.can_undo(), "the dab is a step");
+        settle(&mut h, "its undo", |h| {
+            let ctx = h.ctx.clone();
+            h.state_mut().map_history(&ctx, false);
+        });
+        settle(&mut h, "its redo", |h| {
+            let ctx = h.ctx.clone();
+            h.state_mut().map_history(&ctx, true);
+        });
+    }
+    if let Some(p) = &path {
+        // What the interface does itself as a map opens, part by part.
+        let world = massif_format::load(p).unwrap();
+        let mut last = std::time::Instant::now();
+        let mut said = |name: &str| {
+            eprintln!("    {name:<28} {:9.3} ms", last.elapsed().as_secs_f32() * 1e3);
+            last = std::time::Instant::now();
+        };
+        let held = massif_format::Held::of(p, &world);
+        said("what its file holds");
+        let doc = Document::new(world, None, 1);
+        said("the map's check");
+        drop(doc);
+        said("the map let go");
+        drop(held);
+        said("what its file held let go");
+    }
+    let again = |h: &mut H| match &path {
+        Some(p) => {
+            let ctx = h.ctx.clone();
+            h.state_mut().jobs.push(Job::open(&ctx, p.clone()));
+        }
+        None => open(h, None, tiles),
+    };
+    settle(&mut h, "another map opened", again);
+}
+
+/// Black flashes in the 3D View while it zooms (MASSIF_PERF, on
+/// MASSIF_MOVE_WORLD or a map of MASSIF_PROFILE_TILES²): the wheel in and
+/// out over the view, at both densities of pixels, each frame's image read
+/// back; a frame with far more black than the ones on either side is a
+/// flash, said and, with MASSIF_SNAPSHOT_DIR, saved.
+#[test]
+fn black_flashes_as_the_3d_view_zooms() {
+    if std::env::var_os("MASSIF_PERF").is_none() {
+        return;
+    }
+    let tiles = std::env::var("MASSIF_PROFILE_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    let mut flashes = Vec::new();
+    for ppp in [1.0, 2.0] {
+        let mut h = harness(vec2(1100.0, 700.0), ppp);
+        open(&mut h, std::env::var_os("MASSIF_MOVE_WORLD").map(PathBuf::from), tiles);
+        h.state_mut().layout.activate(0);
+        h.run_steps(3);
+        let mut areas = Vec::new();
+        h.state().layout.current().root.areas(&mut areas);
+        let id = areas.iter().find(|(_, e)| *e == EditorKind::View3d).expect("a 3D View").0;
+        let rects: Vec<(AreaId, Rect)> = h.ctx.data(|d| d.get_temp(Id::unique("massif areas"))).unwrap_or_default();
+        let c = rects.iter().find(|a| a.0 == id).expect("its place").1.center();
+        let started = std::time::Instant::now();
+        while h.state().view3d.is_building() && started.elapsed().as_secs() < 120 {
+            h.step();
+        }
+        // Black, of the pixels drawn (a smaller part of the image while the
+        // view moves).
+        let black = |h: &H| {
+            let (w, _, rgba) = h.state().view3d.read_back().expect("an image");
+            let [rw, rh] = h.state().view3d.last_region();
+            let n = (0..rh as usize).flat_map(|y| (0..rw as usize).map(move |x| (y * w as usize + x) * 4)).filter(|&k| rgba[k..k + 3].iter().all(|v| *v < 6)).count();
+            n as f32 / (rw * rh).max(1) as f32
+        };
+        let mut seen = Vec::new();
+        for k in 0..360 {
+            h.event(egui::Event::PointerMoved(c));
+            // In, out, in again, with pauses in which it builds what is near.
+            let dir = match k % 180 {
+                0..60 => 1.0,
+                90..150 => -1.0,
+                _ => 0.0,
+            };
+            if dir != 0.0 {
+                h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, dir), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
+            }
+            h.step();
+            seen.push(black(&h));
+            if k >= 2 && seen[k - 1] > seen[k - 2].max(seen[k]) + 0.02 {
+                flashes.push((ppp, k - 1, seen[k - 1]));
+            }
+            if seen[k] > 0.02
+                && let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(PathBuf::from)
+            {
+                h.render().unwrap().save(dir.join(format!("black-{ppp}x-{k:03}.png"))).unwrap();
+            }
+        }
+        eprintln!("at {ppp}x: {} frames, black at most {:.2} % of the image", seen.len(), seen.iter().fold(0.0f32, |a, b| a.max(*b)) * 100.0);
+    }
+    assert!(flashes.is_empty(), "flashes (density, frame, part of the image): {flashes:?}");
+}

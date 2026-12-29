@@ -299,7 +299,7 @@ fn doc_captures_files() {
     let script = dir.join("land-above.lua");
     std::fs::write(&script, "-- script.name=Land above\n-- script.param.above.type=integer\n-- script.param.above.default=90\n-- script.param.above.description=Height to count from\nlocal map, above = massif.map, massif.params.above\nlocal high, all = 0, 0\nfor x0, z0, x1, z1 in map:tiles() do\n    local h = map:get(\"height\", x0, z0, x1, z1)\n    for i = 1, #h do\n        if h[i] then\n            all += 1\n            if h[i] > above then high += 1 end\n        end\n    end\nend\nprint(string.format(\"%.1f %% of the land is above y %d\", 100 * high / all, above))\n").unwrap();
     let mut form = crate::run_script::ScriptForm::new(script);
-    form.start(h.state().doc.world.copy_unfrozen(), 0, None);
+    form.start(h.state().doc.world.copy_unfrozen(), 0, None, None);
     h.state_mut().dialog = Some(Dialog::Script(Box::new(form)));
     wait(&mut h, "the script's run", |a| matches!(&a.dialog, Some(Dialog::Script(f)) if !f.running()));
     h.run_steps(10);
@@ -644,6 +644,47 @@ fn doc_captures_import() {
     }
 }
 
+/// The page of a height map with an OpenEXR of fractions, then one of
+/// heights: what its two heights stand for, the first stretched on request.
+#[test]
+fn an_exr_is_laid_by_its_own_values() {
+    let mut h = harness(world(Landform::Flat, 1), vec2(1280.0, 720.0));
+    let dir = std::env::temp_dir().join(format!("massif-exr-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = 128usize;
+    let relief: Vec<f32> = (0..n * n).map(|k| 0.2 + 0.5 * (k % n) as f32 / (n - 1) as f32 * ((k / n) as f32 * 0.05).sin().abs()).collect();
+    let [lo, hi] = massif_core::heightmap::lowest_highest(&relief);
+    let (fractions, blocks) = (dir.join("Gaea relief.exr"), dir.join("Heights.exr"));
+    massif_core::heightmap::write_exr(&fractions, n, n, &relief).unwrap();
+    massif_core::heightmap::write_exr(&blocks, n, n, &relief.iter().map(|v| 300.0 * v).collect::<Vec<_>>()).unwrap();
+    let ctx = h.ctx.clone();
+    let mut page = |path: &std::path::Path, stretch: bool, name: &str| {
+        let mut pick = crate::home::HeightmapPick::read(&ctx, path.to_owned()).expect("the height map read");
+        pick.stretch = stretch;
+        let how = pick.how();
+        let made = |v: f32| how.low + (how.high - how.low) * v;
+        let ends = massif_core::heightmap::lowest_highest(&pick.map.data).map(made);
+        h.state_mut().open_home(Page::FromHeightmap);
+        h.state_mut().home.as_mut().unwrap().heightmap = Some(pick);
+        h.run_steps(15);
+        let labels = ["Create map", "Stretch"].map(|l| h.query_all_by_label(l).next().is_some());
+        if let Some(to) = std::env::var_os("MASSIF_SNAPSHOT_DIR") {
+            h.render().unwrap().save(std::path::Path::new(&to).join(name)).unwrap();
+        }
+        (ends, labels)
+    };
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+    let (ends, labels) = page(&fractions, false, "exr-fractions.png");
+    assert!(labels[1], "{labels:?}");
+    assert!(near(ends, [20.0 + 210.0 * lo, 20.0 + 210.0 * hi]), "as a PNG: {ends:?}");
+    let (ends, _) = page(&fractions, true, "exr-stretched.png");
+    assert!(near(ends, [20.0, 230.0]), "stretched: {ends:?}");
+    let (ends, labels) = page(&blocks, false, "exr-heights.png");
+    assert!(near(ends, [300.0 * lo, 300.0 * hi]), "its own heights: {ends:?}");
+    assert!(!labels[1], "a file of heights has nothing to stretch");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn press(h: &mut Harness<'_, MassifApp>, at: Pos2, pressed: bool) {
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
     h.step();
@@ -805,7 +846,7 @@ fn doc_captures_3d() {
     save(&mut h, "flood-lake", Some(r));
     // 3D Sculpt's Player mode, in Ghost, among the hills.
     activate(&mut h, "3D Sculpt");
-    h.state_mut().tools.sculpt.player = true;
+    h.state_mut().sculpt3d.play = true;
     h.run_steps(10);
     let view = area(&h, EditorKind::Sculpt3d);
     hover(&mut h, view.center());
@@ -814,7 +855,7 @@ fn doc_captures_3d() {
     hover(&mut h, view.center());
     h.run_steps(10);
     save(&mut h, "player-ghost", Some(view));
-    h.state_mut().tools.sculpt.player = false;
+    h.state_mut().sculpt3d.play = false;
     h.run_steps(5);
 }
 

@@ -6,12 +6,14 @@
 //! (`.r32`) samples, or OpenEXR (`.exr`, half or full floats, its `Y`
 //! channel or its colours' luminance). Written: 16-bit greyscale PNG, or
 //! OpenEXR of one float channel `Y`. Values are fractions, 0 for black and
-//! 1 for white; what heights they stand for is the caller's. An EXR's own
-//! values (heights in metres or blocks most often) are fitted to 0–1, its
-//! lowest and highest kept in [`Heightmap::range`].
+//! 1 for white; what heights they stand for is the caller's. An EXR of
+//! fractions (see [`fractions`]) is read as it is, like a PNG; one of
+//! heights, in metres or blocks, is fitted to 0–1, its lowest and highest
+//! kept in [`Heightmap::range`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -22,7 +24,7 @@ pub struct Heightmap {
     pub height: usize,
     pub data: Vec<f32>,
     /// The file's own lowest and highest values, which 0 and 1 stand for,
-    /// when they were not fractions already (OpenEXR).
+    /// when they were not fractions already (an OpenEXR of heights).
     pub range: Option<[f32; 2]>,
 }
 
@@ -42,8 +44,59 @@ impl Heightmap {
     }
 }
 
-/// Read a height map from a file.
+impl Heightmap {
+    /// The file's own lowest and highest values.
+    pub fn lowest_highest(&self) -> [f32; 2] {
+        self.range.unwrap_or_else(|| lowest_highest(&self.data))
+    }
+}
+
+/// How far under 0 and over 1 the values of a map of fractions may go: a
+/// tool that rounds, sharpens or erodes leaves some a little outside.
+const FRACTION_MARGIN: f32 = 0.5;
+
+/// Whether a file of floats whose lowest and highest values are these holds
+/// fractions, 0 for black and 1 for white, rather than heights. Values a
+/// little outside 0–1 are left there: they go below black or above white in
+/// proportion, nothing cut.
+pub fn fractions([lo, hi]: [f32; 2]) -> bool {
+    lo >= -FRACTION_MARGIN && hi <= 1.0 + FRACTION_MARGIN
+}
+
+/// The lowest and highest of `data`, what is not a number or is infinite
+/// left out; 0 and 0 when nothing is left.
+pub fn lowest_highest(data: &[f32]) -> [f32; 2] {
+    let (lo, hi) = data.iter().filter(|v| v.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    if lo <= hi { [lo, hi] } else { [0.0, 0.0] }
+}
+
+/// Read a height map from a file. An OpenEXR of [`fractions`] keeps its
+/// values; one of heights is fitted to 0–1 (see [`Heightmap::range`]). In
+/// both, what is not a number or is infinite counts as the lowest value.
 pub fn read(path: &Path) -> Result<Heightmap, String> {
+    if !is_exr(path) {
+        return read_stretched(path);
+    }
+    let mut grey = read_exr(path)?;
+    let range = lowest_highest(&grey.data);
+    if !fractions(range) {
+        return Ok(fitted(grey.width, grey.height, grey.data));
+    }
+    for v in grey.data.iter_mut().filter(|v| !v.is_finite()) {
+        *v = range[0];
+    }
+    Ok(Heightmap { width: grey.width, height: grey.height, data: grey.data, range: None })
+}
+
+fn is_exr(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+}
+
+/// [`read`] as it was at first: every OpenEXR fitted from its lowest value
+/// to its highest, fractions too. Graphs saved then keep their relief
+/// by it, and a caller that wants the file's own values has them back from
+/// [`Heightmap::range`], always set for an OpenEXR.
+pub fn read_stretched(path: &Path) -> Result<Heightmap, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let raw = |bytes: usize| -> Result<Heightmap, String> {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -83,20 +136,42 @@ pub fn read(path: &Path) -> Result<Heightmap, String> {
     }
 }
 
-/// [`read`], kept while the file stays as it is: graphs read their height
-/// maps at every preview.
+/// What the height maps kept by [`cached`] may hold together, in bytes, the
+/// last one read always kept: two of 8,192 × 8,192.
+const CACHED_BYTES: usize = 512 << 20;
+
+/// Lets the entries read the longest ago go until those left hold `most`
+/// bytes together; the one read last stays.
+pub(crate) fn let_go<K: Clone + Eq + std::hash::Hash, V>(kept: &mut HashMap<K, (V, u64)>, bytes: impl Fn(&V) -> usize, most: usize) {
+    let mut held: usize = kept.values().map(|(v, _)| bytes(v)).sum();
+    while held > most && kept.len() > 1 {
+        let Some(oldest) = kept.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) else { break };
+        if let Some((gone, _)) = kept.remove(&oldest) {
+            held -= bytes(&gone);
+        }
+    }
+}
+
+/// [`read_stretched`], kept while the file stays as it is: graphs read their height
+/// maps at every preview. The least lately read go past [`CACHED_BYTES`].
 pub fn cached(path: &Path) -> Result<Arc<Heightmap>, String> {
-    type Cache = Mutex<HashMap<PathBuf, (Option<SystemTime>, Arc<Heightmap>)>>;
+    type Cache = Mutex<HashMap<PathBuf, ((Option<SystemTime>, Arc<Heightmap>), u64)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
+    static CLOCK: AtomicU64 = AtomicU64::new(0);
+    let clock = CLOCK.fetch_add(1, Ordering::Relaxed);
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((when, map)) = cache.lock().expect("not poisoned").get(path)
+    if let Some(((when, map), at)) = cache.lock().expect("not poisoned").get_mut(path)
         && *when == modified
     {
+        *at = clock;
         return Ok(map.clone());
     }
-    let map = Arc::new(read(path)?);
-    cache.lock().expect("not poisoned").insert(path.to_path_buf(), (modified, map.clone()));
+    let map = Arc::new(read_stretched(path)?);
+    let mut kept = cache.lock().expect("not poisoned");
+    kept.insert(path.to_path_buf(), ((modified, map.clone()), clock));
+    let_go(&mut kept, |(_, m)| m.data.len() * 4, CACHED_BYTES);
+    drop(kept);
     Ok(map)
 }
 
@@ -110,10 +185,9 @@ pub fn write_png16(path: &Path, width: usize, height: usize, samples: &[f32]) ->
 }
 
 /// Values of any range made 0 to 1, their lowest and highest kept; a flat
-/// map all 0. What is not a number counts as the lowest.
+/// map all 0. What is not a number or is infinite counts as the lowest.
 fn fitted(width: usize, height: usize, mut data: Vec<f32>) -> Heightmap {
-    let (lo, hi) = data.iter().filter(|v| v.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-    let (lo, hi) = if lo <= hi { (lo, hi) } else { (0.0, 0.0) };
+    let [lo, hi] = lowest_highest(&data);
     let span = hi - lo;
     for v in &mut data {
         *v = if v.is_finite() && span > 0.0 { (*v - lo) / span } else { 0.0 };
@@ -188,6 +262,19 @@ pub fn write_exr(path: &Path, width: usize, height: usize, samples: &[f32]) -> R
 mod tests {
     use super::*;
 
+    /// Many files read one after the other: only the last ones are kept.
+    #[test]
+    fn what_is_kept_has_a_limit() {
+        let mut kept: HashMap<i32, (Vec<u8>, u64)> = (0..10).map(|k| (k, (vec![0; 100], k as u64))).collect();
+        kept.get_mut(&0).unwrap().1 = 20;
+        let_go(&mut kept, Vec::len, 350);
+        let mut left: Vec<i32> = kept.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, [0, 8, 9], "those read last");
+        let_go(&mut kept, Vec::len, 10);
+        assert_eq!(kept.keys().copied().collect::<Vec<_>>(), [0], "the last one stays, whatever its size");
+    }
+
     #[test]
     fn height_maps_go_out_and_back() {
         let dir = std::env::temp_dir().join(format!("massif-heightmap-{}", std::process::id()));
@@ -229,6 +316,37 @@ mod tests {
         assert_eq!(lo, heights.iter().cloned().fold(f32::INFINITY, f32::min));
         assert_eq!(hi, heights.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
         assert!(map.data.iter().zip(&heights).all(|(v, b)| (lo + (hi - lo) * v - b).abs() < 1e-4));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An EXR of fractions is read as the same relief in a PNG is: nothing
+    /// stretched, values a little outside 0–1 left there, what is not a
+    /// number or is infinite at the lowest value.
+    #[test]
+    fn an_exr_of_fractions_is_read_as_a_png_is() {
+        let dir = std::env::temp_dir().join(format!("massif-heightmap-exr-fractions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (40, 30);
+        let relief: Vec<f32> = (0..w * h).map(|k| 0.2 + 0.5 * k as f32 / (w * h - 1) as f32).collect();
+        let (png, exr) = (dir.join("relief.png"), dir.join("relief.exr"));
+        write_png16(&png, w, h, &relief).unwrap();
+        write_exr(&exr, w, h, &relief).unwrap();
+        let (a, b) = (read(&png).unwrap(), read(&exr).unwrap());
+        assert_eq!((a.range, b.range), (None, None));
+        assert!(a.data.iter().zip(&b.data).all(|(a, b)| (a - b).abs() < 1.0 / 60000.0));
+        assert_eq!(b.lowest_highest(), [0.2, 0.7]);
+        // As it was read before, for the graphs saved then.
+        let old = read_stretched(&exr).unwrap();
+        assert_eq!((old.data[0], old.data[w * h - 1], old.range), (0.0, 1.0, Some([0.2, 0.7])));
+        // A little outside, and no numbers.
+        write_exr(&exr, 3, 2, &[-0.01, 0.5, 1.02, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]).unwrap();
+        let odd = read(&exr).unwrap();
+        assert_eq!((odd.data, odd.range), (vec![-0.01, 0.5, 1.02, -0.01, -0.01, -0.01], None));
+        // Heights: fitted, no numbers at the lowest too.
+        write_exr(&exr, 2, 2, &[-20.0, 180.0, f32::NAN, f32::INFINITY]).unwrap();
+        let heights = read(&exr).unwrap();
+        assert_eq!((heights.data, heights.range), (vec![0.0, 1.0, 0.0, 0.0], Some([-20.0, 180.0])));
+        assert!(fractions([0.0, 0.0]) && fractions([-0.1, 1.3]) && !fractions([0.0, 2.5]) && !fractions([63.0, 64.0]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -155,7 +155,7 @@ a resource pack.
 
 > [!TIP]
 > Use **Test export…** to try a single valley in Minecraft before exporting the whole map.
-> Massif offers [Java Edition export targets from 1.7.10 to 26.3](docs/guide.md#versions-of-the-game).
+> Massif offers [Java Edition export targets from 1.7.10 to 26.4](docs/guide.md#versions-of-the-game).
 > For versions before 1.18, the export keeps only blocks between Y 0 and 255.
 
 ### Start from existing work
@@ -257,3 +257,5 @@ Thank you to **Chonky cow cat** for supporting Massif’s development.
 ## License
 
 Massif is licensed under the [GNU General Public License v3.0 or later](https://www.gnu.org/licenses/gpl-3.0.html), as declared in [Cargo.toml](Cargo.toml).
+
+NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.

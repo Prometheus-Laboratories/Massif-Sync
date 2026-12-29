@@ -247,6 +247,72 @@ impl Tile {
         self.compact();
     }
 
+    /// Whether the cell of 4 × 4 columns `(cx, cz)` (0 to 32) holds the
+    /// same in both tiles, everything a column holds as
+    /// [`Tile::copy_columns`] takes it: the unit a live merge works by (see
+    /// [`crate::live`]). Every plane is named, so that one added later
+    /// cannot be left out.
+    pub fn cell_eq(&self, other: &Tile, cx: usize, cz: usize) -> bool {
+        let Tile {
+            top,
+            bottom,
+            terrain,
+            fluid,
+            biome,
+            cover,
+            objects,
+            annotations,
+            understory,
+            sizes,
+            pockets,
+            slabs,
+            caves,
+            cave_biomes,
+            stacked,
+            fluid_eighths,
+            streams,
+            stream_cut,
+            stream_was,
+            stream_marks,
+            unknown: _,
+        } = other;
+        let columns = || (cz * 4..cz * 4 + 4).flat_map(move |z| (cx * 4..cx * 4 + 4).map(move |x| z * TILE_SIZE as usize + x));
+        fn same<T: Copy + PartialEq>(a: &Plane<T>, b: &Plane<T>, mut at: impl Iterator<Item = usize>) -> bool {
+            (a.uniform_value().is_some() && a == b) || at.all(|i| a.get(i) == b.get(i))
+        }
+        let bottoms = match (&self.bottom, bottom) {
+            (Some(a), Some(b)) => same(a, b, columns()),
+            (a, b) => a.is_none() == b.is_none(),
+        };
+        let (mut ca, mut cb) = (Vec::new(), Vec::new());
+        self.cave_biomes.column(cx, cz, &mut ca);
+        cave_biomes.column(cx, cz, &mut cb);
+        bottoms
+            && same(&self.top, top, columns())
+            && same(&self.fluid, fluid, columns())
+            && [
+                (&self.terrain, terrain),
+                (&self.biome, biome),
+                (&self.cover, cover),
+                (&self.objects, objects),
+                (&self.annotations, annotations),
+                (&self.understory, understory),
+                (&self.sizes, sizes),
+                (&self.pockets, pockets),
+                (&self.slabs, slabs),
+                (&self.caves, caves),
+                (&self.fluid_eighths, fluid_eighths),
+                (&self.streams, streams),
+                (&self.stream_cut, stream_cut),
+                (&self.stream_was, stream_was),
+                (&self.stream_marks, stream_marks),
+            ]
+            .into_iter()
+            .all(|(a, b)| same(a, b, columns()))
+            && columns().all(|i| self.stacked.entries(i).eq(stacked.entries(i)))
+            && ca == cb
+    }
+
     /// An empty tile of a slab (solid or carve) level: no column exists yet.
     pub fn empty_slab() -> Self {
         Self {
@@ -314,6 +380,33 @@ impl Tile {
         }
         if self.stacked.has(i) {
             self.stacked.remove(i, crate::layer_stack::Kind::Note, n);
+        }
+    }
+
+    /// Column `i` as `from` has it, but for what only the map holds: its
+    /// annotations and the cave biomes painted (see `game_sync`, where a
+    /// chunk the game wrote comes into the map).
+    pub fn take_column(&mut self, from: &Tile, i: usize) {
+        // Only where it differs: a plane written unpacks, and the tile taken as it was would no longer compare equal.
+        fn take<T: Copy + PartialEq>(to: &mut Plane<T>, from: &Plane<T>, i: usize) {
+            let v = from.get(i);
+            if to.get(i) != v {
+                to.set(i, v);
+            }
+        }
+        take(&mut self.top, &from.top, i);
+        if let (Some(b), Some(f)) = (&mut self.bottom, &from.bottom) {
+            take(b, f, i);
+        }
+        for (to, from) in [(&mut self.terrain, &from.terrain), (&mut self.biome, &from.biome), (&mut self.cover, &from.cover), (&mut self.objects, &from.objects), (&mut self.understory, &from.understory), (&mut self.sizes, &from.sizes), (&mut self.pockets, &from.pockets), (&mut self.slabs, &from.slabs), (&mut self.caves, &from.caves), (&mut self.fluid_eighths, &from.fluid_eighths), (&mut self.streams, &from.streams), (&mut self.stream_cut, &from.stream_cut), (&mut self.stream_was, &from.stream_was), (&mut self.stream_marks, &from.stream_marks)] {
+            take(to, from, i);
+        }
+        take(&mut self.fluid, &from.fluid, i);
+        if self.stacked.has(i) || from.stacked.has(i) {
+            use crate::layer_stack::Kind;
+            let notes: Vec<_> = self.stacked.entries(i).filter(|e| e.kind == Kind::Note).collect();
+            let entries: Vec<_> = from.stacked.entries(i).filter(|e| e.kind != Kind::Note).chain(notes).collect();
+            self.stacked.set(i, &entries);
         }
     }
 
@@ -451,6 +544,28 @@ impl Tile {
         }
         raw.push(TAG_END);
         codec::zstd_compress(&raw)
+    }
+
+    /// Whether the tile `blob` holds anything a stream left in its land (as
+    /// Massif 1.4 and 1.5 did, see [`crate::streams::migrate`]), without
+    /// decoding a plane.
+    pub(crate) fn holds_cut_streams(blob: &[u8]) -> Result<bool> {
+        let raw = codec::zstd_decompress(blob)?;
+        let mut r = Reader::new(&raw);
+        let version = r.u8()?;
+        if version != VERSION {
+            return Err(CodecError::Version(version));
+        }
+        loop {
+            match r.u8()? {
+                TAG_END => return Ok(false),
+                TAG_STREAM_CUT | TAG_STREAM_WAS | TAG_STREAM_MARKS | TAG_FLUID_EIGHTHS => return Ok(true),
+                _ => {
+                    let len = r.varu()? as usize;
+                    r.bytes(len)?;
+                }
+            }
+        }
     }
 
     /// Decode a cold blob produced by [`Tile::encode`].

@@ -1,6 +1,6 @@
 //! Cut into a relief along a line: canyons, glacial valleys, faults.
 
-use super::{Warp, bounds, finest, samples, smoothstep};
+use super::{Warp, bounds, finest, samples, smoothstep, warped};
 use crate::geom::{Curve, Segment};
 use crate::kernel::Ctx;
 use crate::nodes::height_out;
@@ -11,7 +11,7 @@ use crate::registry::{Choice, Family, Field, Kernel, NodeSpec, ParamSpec, PortKi
 
 const HEIGHT_IN: PortSpec = PortSpec::new("height", "Height", PortKind::Height, "The relief to cut into (a ground at Base when unconnected).").optional();
 const BASE: ParamSpec = ParamSpec::float("base", "Base", Unit::Blocks, 140.0, -2048.0, 4096.0, "The height of the ground cut into when Height is unconnected, in blocks.").soft(-64.0, 320.0);
-const WIDTH_FIELDS: &[Field] = &[Field { name: "width", label: "Width", unit: Unit::Ratio, default: 1.0, min: 0.1, max: 3.0, help: "How wide it is here, as a share of Width." }];
+pub(super) const WIDTH_FIELDS: &[Field] = &[Field { name: "width", label: "Width", unit: Unit::Ratio, default: 1.0, min: 0.1, max: 3.0, help: "How wide it is here, as a share of Width." }];
 const PATH_FIELDS: &[Field] = &[
     Field { name: "depth", label: "Depth", unit: Unit::Ratio, default: 1.0, min: 0.0, max: 3.0, help: "How deep it is here, as a share of Depth." },
     Field { name: "width", label: "Width", unit: Unit::Ratio, default: 1.0, min: 0.1, max: 3.0, help: "How wide it is here, as a share of Width." },
@@ -387,20 +387,29 @@ fn fault_cpu(ctx: &Ctx, inputs: &[Option<&[f32]>], out: &mut [Vec<f32>]) {
     let near = Near::new(ctx, &path, false, width.max(16.0), width * 4.0, wander);
     let coarse = Curve::new(&path, size, false, size / 64.0);
     let all = coarse.as_ref().map(|c| c.segments_near(-size, -size, 2.0 * size, 2.0 * size, 0.0)).unwrap_or_default();
-    for (k, x, z) in samples(ctx) {
-        let ground = inputs[0].map_or(base, |h| h[k]);
-        let (wx, wz) = warp.at(x, z);
-        let (step, face) = match near.as_ref().and_then(|n| n.at(ctx, k, wx, wz)) {
-            Some(n) => {
-                let signed = (n.side * n.dist / (width * 0.5)) as f32;
-                (smoothstep(-1.0, 1.0, signed), 1.0 - signed.abs().min(1.0))
-            }
-            None => match coarse.as_ref().and_then(|c| c.nearest(&all, wx, wz, f64::MAX)) {
-                Some(n) if n.side > 0.0 => (1.0, 0.0),
-                _ => (0.0, 0.0),
-            },
-        };
-        out[0][k] = ground + ctx.num_at("throw", k) * step;
-        out[1][k] = face;
-    }
+    // By cells of 16 samples, the segments of that copy that can be the
+    // nearest (a sample is moved by less than twice `wander`).
+    const CELL: usize = 16;
+    let (x0, z0, _, _) = bounds(ctx);
+    let (w, nx) = (ctx.rect.w as usize, (ctx.rect.w as usize).div_ceil(CELL));
+    let cells = coarse.as_ref().map(|c| c.cells(&all, x0, z0, ctx.spacing() * CELL as f64, nx, (ctx.rect.h as usize).div_ceil(CELL), f64::MAX, 4.0 * wander + 1.0));
+    let throw = ctx.num("throw");
+    warped(ctx, &warp, |from, _, _, xs, zs| {
+        for i in 0..xs.len() {
+            let (k, wx, wz) = (from + i, xs[i], zs[i]);
+            let ground = inputs[0].map_or(base, |h| h[k]);
+            let (step, face) = match near.as_ref().and_then(|n| n.at(ctx, k, wx, wz)) {
+                Some(n) => {
+                    let signed = (n.side * n.dist / (width * 0.5)) as f32;
+                    (smoothstep(-1.0, 1.0, signed), 1.0 - signed.abs().min(1.0))
+                }
+                None => match coarse.as_ref().zip(cells.as_ref()).and_then(|(c, cells)| c.nearest(&cells[k / w / CELL * nx + k % w / CELL], wx, wz, f64::MAX)) {
+                    Some(n) if n.side > 0.0 => (1.0, 0.0),
+                    _ => (0.0, 0.0),
+                },
+            };
+            out[0][k] = ground + throw.at(k) * step;
+            out[1][k] = face;
+        }
+    });
 }

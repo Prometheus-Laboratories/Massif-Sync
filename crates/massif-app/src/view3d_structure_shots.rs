@@ -75,8 +75,7 @@ pub(super) fn shot_over(h: &mut Harness<'_, MassifApp>, dir: &std::path::Path, n
 /// upside-down stairs under its eaves and slabs along its ridge, windows of
 /// panes with open trapdoors for shutters, a door, a wall torch, a fence
 /// with a gate and a lantern, a low stone wall and a path to the door.
-fn shapes_house(dim: &massif_core::Dimension, x0: i32, z0: i32) -> massif_core::structures::Structure {
-    use massif_core::structures::{Section, Structure};
+pub(super) fn shapes_house(dim: &massif_core::Dimension, x0: i32, z0: i32) -> massif_core::structures::Structure {
     let ground = |x: i32, z: i32| dim.ground().view(TilePos::containing(x, z)).map_or(64, |v| v.top.get(massif_core::coords::local_index(x, z)).floor() as i32);
     let mut blocks: std::collections::BTreeMap<(i32, i32, i32), &str> = std::collections::BTreeMap::new();
     let (w, d) = (9, 7);
@@ -168,9 +167,15 @@ fn shapes_house(dim: &massif_core::Dimension, x0: i32, z0: i32) -> massif_core::
         }
         put(x, base + 1, d + 1, "minecraft:oak_slab[type=top,waterlogged=false]");
     }
+    structure_of(&blocks)
+}
+
+/// A structure of `blocks`, each one's state by its place.
+fn structure_of(blocks: &std::collections::BTreeMap<(i32, i32, i32), &str>) -> massif_core::structures::Structure {
+    use massif_core::structures::{Section, Structure};
     let mut palette: Vec<String> = Vec::new();
     let mut sections: std::collections::BTreeMap<[i32; 3], Vec<(u16, u16)>> = std::collections::BTreeMap::new();
-    for (&(x, y, z), &state) in &blocks {
+    for (&(x, y, z), &state) in blocks {
         let k = palette.iter().position(|p| p == state).unwrap_or_else(|| {
             palette.push(state.to_owned());
             palette.len() - 1
@@ -203,6 +208,8 @@ fn shapes_house(dim: &massif_core::Dimension, x0: i32, z0: i32) -> massif_core::
         recipe: None,
         ground: Vec::new(),
         owner: None,
+        wild: Vec::new(),
+        way: Vec::new(),
     };
     st.finish();
     st
@@ -342,11 +349,7 @@ fn a_village_up_close_in_true_colour() {
 
 /// The CPU time of this process, in seconds.
 fn cpu_time() -> f64 {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: getrusage only fills the struct it is given.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
-    t(usage.ru_utime) + t(usage.ru_stime)
+    crate::devtools::cpu_time().map_or(0.0, |t| t.as_secs_f64())
 }
 
 /// Builds `tiles` of `world` in True Colour five times: the best wall
@@ -406,6 +409,121 @@ fn structure_shapes_and_plants_are_meshed() {
         (x0..x0 + 9).contains(&x) && (z0..z0 + 7).contains(&z)
     });
     assert_eq!(under.count(), 0, "no plant on the house's floor");
+}
+
+/// A structure's crop, where the blocks' models are read: its model near the
+/// eyes, a crossed plant from afar as the covers' are, never a whole block;
+/// a flower, the game's plain cross, needs no model. Both give the ground
+/// under them some of their colour.
+#[test]
+fn a_structures_crop_is_its_model_near_and_a_plant_from_afar() {
+    let png = |c: [u8; 3]| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([c[0], c[1], c[2], 255])).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    };
+    let (green, gold, red) = ([60, 140, 40], [200, 170, 60], [210, 40, 40]);
+    // A game of these two plants, their models made as its own are.
+    let crop = br##"{"elements":[
+        {"from":[4,-1,0],"to":[4,15,16],"faces":{"west":{"uv":[0,0,16,16],"texture":"#crop"},"east":{"uv":[0,0,16,16],"texture":"#crop"}}},
+        {"from":[12,-1,0],"to":[12,15,16],"faces":{"west":{"uv":[0,0,16,16],"texture":"#crop"},"east":{"uv":[0,0,16,16],"texture":"#crop"}}},
+        {"from":[0,-1,4],"to":[16,15,4],"faces":{"north":{"uv":[0,0,16,16],"texture":"#crop"},"south":{"uv":[0,0,16,16],"texture":"#crop"}}},
+        {"from":[0,-1,12],"to":[16,15,12],"faces":{"north":{"uv":[0,0,16,16],"texture":"#crop"},"south":{"uv":[0,0,16,16],"texture":"#crop"}}}]}"##;
+    let cross = br##"{"elements":[
+        {"from":[0.8,0,8],"to":[15.2,16,8],"rotation":{"origin":[8,8,8],"axis":"y","angle":45,"rescale":true},"faces":{"north":{"uv":[0,0,16,16],"texture":"#cross"},"south":{"uv":[0,0,16,16],"texture":"#cross"}}},
+        {"from":[8,0,0.8],"to":[8,16,15.2],"rotation":{"origin":[8,8,8],"axis":"y","angle":45,"rescale":true},"faces":{"west":{"uv":[0,0,16,16],"texture":"#cross"},"east":{"uv":[0,0,16,16],"texture":"#cross"}}}]}"##;
+    let mut jar = massif_core::zip::Writer::default();
+    for (name, data) in [
+        ("blockstates/wheat.json", br#"{"variants":{"age=0":{"model":"minecraft:block/wheat_stage0"},"age=7":{"model":"minecraft:block/wheat_stage7"}}}"#.to_vec()),
+        ("blockstates/poppy.json", br#"{"variants":{"":{"model":"minecraft:block/poppy"}}}"#.to_vec()),
+        ("models/block/crop.json", crop.to_vec()),
+        ("models/block/cross.json", cross.to_vec()),
+        ("models/block/wheat_stage0.json", br#"{"parent":"minecraft:block/crop","textures":{"crop":"minecraft:block/wheat_stage0"}}"#.to_vec()),
+        ("models/block/wheat_stage7.json", br#"{"parent":"minecraft:block/crop","textures":{"crop":"minecraft:block/wheat_stage7"}}"#.to_vec()),
+        ("models/block/poppy.json", br#"{"parent":"minecraft:block/cross","textures":{"cross":"minecraft:block/poppy"}}"#.to_vec()),
+        ("textures/block/wheat_stage0.png", png(green)),
+        ("textures/block/wheat_stage7.png", png(gold)),
+        ("textures/block/poppy.png", png(red)),
+    ] {
+        jar.add(&format!("assets/minecraft/{name}"), &data);
+    }
+    let dir = std::env::temp_dir().join(format!("massif-crop-models-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("game.jar");
+    std::fs::write(&path, jar.finish()).unwrap();
+    let cat = std::sync::Arc::new(massif_assets::load(&path, "1.21").unwrap());
+
+    let mut world = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Flat, ..GenParams::default() });
+    let pos = world.dims[0].ground().positions().next().unwrap();
+    let (x, z) = (pos.x * 128 + 40, pos.z * 128 + 40);
+    let top = massif_core::compose::block_top(world.dims[0].ground().view(pos).unwrap().top.get(massif_core::coords::local_index(x, z)));
+    let field = structure_of(&[((x, top - 1, z), "minecraft:dirt"), ((x, top, z), "minecraft:wheat[age=7]"), ((x + 2, top - 1, z), "minecraft:dirt"), ((x + 2, top, z), "minecraft:poppy")].into());
+    world.dims[0].structures.push(std::sync::Arc::new(field));
+    let style = crate::view3d::Style { mode: crate::map_render::MapMode::Terrain, water: true, lava: false, notes: None, caves: massif_core::compose::Caves::Openings, xray: false, objects: true, density: false };
+    // (Another test's frames note the blocks that it reads: built again then.)
+    let faces = loop {
+        crate::true_color::note_catalogue(Some(&cat));
+        crate::view3d_models::read(&cat, None);
+        let noted = crate::true_color::noted();
+        let b = crate::view3d::build_tile(&world.dims[0], &world.registry, world.meta.sea_level as f32, world.meta.seed, pos, style);
+        if crate::true_color::noted() == noted && crate::view3d_models::current().is_some() {
+            break b.faces;
+        }
+    };
+    crate::true_color::note_catalogue(None);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let at = |f: &crate::view3d::Face, dx: u8| (f.x, f.y as i32, f.z) == (40 + dx, top, 40);
+    assert!(matches!(&faces.models[..], [f] if at(f, 0) && f.len == 4), "the wheat's four planes: {:?}", faces.models);
+    assert!(matches!(&faces.modelled_plants[..], [f] if at(f, 0) && f.dir == crate::view3d::CROSS && f.color[..3] == gold), "the wheat from afar, ripe: {:?}", faces.modelled_plants);
+    assert!(faces.cubes.is_empty(), "no whole block: {:?}", faces.cubes);
+    assert!(faces.plants.iter().any(|f| at(f, 2)) && !faces.plants.iter().any(|f| at(f, 0)), "the poppy crossed, the wheat once only");
+    let ground = |dx: u8| faces.solid.iter().find(|f| f.dir == crate::view3d::UP && at(f, dx)).expect("the dirt's top").color;
+    assert_ne!(ground(0), ground(2), "each plant's colour on its ground");
+}
+
+/// The view shows a cover's plants where the export keeps them: on a
+/// village's lawn and the earth it leaves wild, not on its street nor
+/// under its roof; and a path under a solid block as dirt.
+#[test]
+fn wild_plants_and_paths_show_as_exported() {
+    let mut world = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Flat, ..GenParams::default() });
+    let pos = world.dims[0].ground().positions().next().unwrap();
+    let grass = world.registry.add_cover(massif_core::registry::CoverDef::new("Thick grass", [0; 3], &[("minecraft:short_grass", 1)], 1.0));
+    let terrain = world.registry.terrain_by_name("Grass").unwrap();
+    {
+        let tile = world.dims[0].ground_mut().tile_mut(pos).unwrap();
+        for i in 0..massif_core::TILE_AREA {
+            tile.top.set(i, 70.0);
+            tile.fluid.set(i, massif_core::NO_FLUID);
+            tile.terrain.set(i, terrain.0);
+            tile.cover.set(i, grass);
+            tile.objects.set(i, 0);
+        }
+    }
+    let (x, z) = (pos.x * 128 + 40, pos.z * 128 + 40);
+    let trapdoor = "minecraft:spruce_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]";
+    let mut village = structure_of(
+        &[
+            ((x, 69, z), "minecraft:coarse_dirt"),
+            ((x + 1, 69, z), "minecraft:grass_block[snowy=false]"),
+            ((x + 2, 69, z), "minecraft:coarse_dirt"),
+            ((x + 3, 74, z), "minecraft:oak_planks"),
+            ((x + 5, 69, z), "minecraft:dirt_path"),
+            ((x + 5, 70, z), trapdoor),
+            ((x + 7, 69, z), "minecraft:dirt_path"),
+        ]
+        .into(),
+    );
+    village.wild = vec![[x + 2, z, 1]];
+    world.dims[0].structures.push(std::sync::Arc::new(village));
+    let style = crate::view3d::Style { mode: crate::map_render::MapMode::Terrain, water: true, lava: false, notes: None, caves: massif_core::compose::Caves::Openings, xray: false, objects: true, density: false };
+    let faces = crate::view3d::build_tile(&world.dims[0], &world.registry, world.meta.sea_level as f32, world.meta.seed, pos, style).faces;
+    let plant = |dx: u8| faces.plants.iter().any(|f| (f.x, f.y, f.z) == (40 + dx, 70, 40));
+    assert_eq!([0, 1, 2, 3, 4, 5, 7].map(plant), [false, true, true, false, true, false, false], "{:?}", faces.plants.len());
+    // The dirt is a whole block; the path, a little lower, is not.
+    let whole = |dx: u8| faces.solid.iter().chain(&faces.cubes).any(|f| f.dir == crate::view3d::UP && f.y == 70 && f.z == 40 && (f.x..f.x + f.len).contains(&(40 + dx)));
+    assert!(whole(5) && !whole(7), "{} {}", whole(5), whole(7));
 }
 
 /// Waits for the game's blocks to be read (again).
@@ -1059,11 +1177,11 @@ fn the_camera_never_ends_in_the_ground_or_a_cliff() {
     check(&mut h, "found in the cliff");
 }
 
-/// The speed of flight set in the corner moves the camera by the mouse as
-/// by the keys: a right drag pans, a turn of the wheel comes closer and a
-/// glide to a double-clicked point goes, much farther at 320 blocks a second than at 20.
+/// The mouse moves the camera as far whatever the speed of flight: a right
+/// drag keeps the land under the pointer, a turn of the wheel goes the same
+/// share of the way.
 #[test]
-fn the_speed_of_flight_scales_the_mouse() {
+fn the_mouse_goes_the_same_at_every_speed_of_flight() {
     use egui::Modifiers;
     let mut h = harness_with(ThemeChoice::Dark, 1.0);
     h.set_size(egui::vec2(1600.0, 900.0));
@@ -1100,7 +1218,6 @@ fn the_speed_of_flight_scales_the_mouse() {
     let gone = |a: crate::view3d::Camera, b: crate::view3d::Camera| (a.target[0] - b.target[0]).hypot(a.target[2] - b.target[2]);
     let mut pan = [0.0; 2];
     let mut wheel = [0.0; 2];
-    let mut glide = [0.0; 2];
     for (k, speed) in [20.0, 320.0].into_iter().enumerate() {
         // A right drag of 40 points.
         put(&mut h, speed);
@@ -1121,17 +1238,11 @@ fn the_speed_of_flight_scales_the_mouse() {
         put(&mut h, speed);
         h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 12.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE });
         h.run_steps(20);
-        wheel[k] = (start.distance / at(&mut h).distance).ln() as f64;
-        // A glide to a point beside, as a double click starts: a few frames.
-        put(&mut h, speed);
-        h.state_mut().slot3d(vid).glide_to([mx + 2000.0, g, mz]);
-        h.step();
-        glide[k] = gone(start, at(&mut h));
+        wheel[k] = start.eye()[1] - at(&mut h).eye()[1];
     }
-    eprintln!("pan {pan:?}, wheel {wheel:?}, glide {glide:?}");
-    assert!(pan[0] > 0.1 && pan[1] > pan[0] * 8.0, "a drag much farther: {pan:?}");
-    assert!(wheel[0] > 0.0 && wheel[1] > wheel[0] * 4.0, "the wheel much farther: {wheel:?}");
-    assert!(glide[0] > 0.1 && glide[1] > glide[0] * 1.3, "the glide faster: {glide:?}");
+    eprintln!("pan {pan:?}, wheel {wheel:?}");
+    assert!(pan[0] > 0.5 && (pan[1] - pan[0]).abs() < 1e-3, "a drag as far: {pan:?}");
+    assert!(wheel[0] > 1.0 && (wheel[1] - wheel[0]).abs() < 1e-3, "the wheel as close: {wheel:?}");
 }
 
 /// Bands of moss, of a mossy stone (stone with moss in it) and of grass on a
@@ -1432,4 +1543,33 @@ fn the_camera_slides_along_a_village_s_walls_and_roofs() {
             assert!((w[1][0] - w[0][0]).abs() < 0.05 && (w[1][2] - w[0][2]).abs() < 0.05, "{speed} b/s: jumped on the roof: {:?} then {:?}", w[0], w[1]);
         }
     }
+}
+
+/// A house is seen, and met by the wheel, before the land behind it, and
+/// its shutters left open stop nothing.
+#[test]
+fn a_house_hides_the_land_behind_it() {
+    use crate::nav::Land;
+    let mut world = generate(&GenParams { tiles_x: 1, tiles_z: 1, landform: Landform::Flat, ..GenParams::default() });
+    let (lo, _) = world.dims[0].bounds().unwrap();
+    let (x, z) = (lo.x * 128 + 64, lo.z * 128 + 50);
+    let house = shapes_house(&world.dims[0], x, z);
+    let base = (house.min[1]..house.max[1]).find(|&y| block_of(&house, x, y, z).starts_with("minecraft:cobblestone")).expect("its floor");
+    let o = [x as f64 + 1.5, base as f64 + 1.5, z as f64 + 9.5];
+    let d = [0.0, 0.0, -1.0];
+    let bare = crate::nav_land::MapLand::new(&world.dims[0], None, false, false).cast(o, d, 200.0);
+    world.dims[0].structures.push(std::sync::Arc::new(house));
+    let hit = crate::nav_land::MapLand::new(&world.dims[0], None, false, false).cast(o, d, 200.0).expect("the house");
+    assert!((hit - 2.5).abs() < 1e-6 && bare.is_none_or(|b| b > hit), "its south wall two blocks and a half off: {hit}, {bare:?} without it");
+    let s = &world.dims[0].structures[0];
+    assert!(block_of(s, x + 1, base + 2, z + 7).contains("open=true"));
+    let hit = crate::nav_land::MapLand::new(&world.dims[0], None, false, false).cast([o[0], base as f64 + 2.5, o[2]], d, 200.0).unwrap();
+    assert!((hit - 2.5).abs() < 1e-6, "through the shutter, up to the wall: {hit}");
+}
+
+/// The block of `s` at a place, empty where it has none.
+fn block_of(s: &massif_core::structures::Structure, x: i32, y: i32, z: i32) -> String {
+    let mut blocks = Vec::new();
+    s.column(x, z, &mut blocks);
+    blocks.iter().find(|b| b.0 == y).and_then(|&(_, k)| s.palette.get(k as usize).cloned()).unwrap_or_default()
 }

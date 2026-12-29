@@ -20,7 +20,7 @@ USAGE
   massif-cli new <out.massif> [--size WxD] [--landform NAME] [--seed N] [--name TEXT] [--limits MIN..MAX] [--relief BLOCKS]
   massif-cli info <world.massif>
   massif-cli verify <world.massif>
-  massif-cli export <world.massif> <folder> [--version V] [--void] [--survival] [--no-ores] [--overwrite] [--rules frozen|survival-safe|vanilla|map] [--regions x,z:x,z]
+  massif-cli export <world.massif> <folder> [--version V] [--void | --blend] [--survival] [--no-ores] [--overwrite] [--rules frozen|survival-safe|vanilla|map] [--regions x,z:x,z]
   massif-cli rules <frozen|survival-safe|vanilla> [--version V]
   massif-cli import <old.world> <out.massif>
   massif-cli import-minecraft <world folder> <out.massif> [--above keep|trees|drop] [--area X0,Z0,X1,Z1 (chunks)] [--nether|--end] [--mixes] [--caves] [--no-covers]
@@ -64,9 +64,11 @@ USAGE
 
   --size      map size in tiles of 128 blocks (default 8x8 = 1024x1024 blocks)
   --landform  flat | plains | hills | mountains | islands (default hills)
-  --version   the Minecraft version to export for, 1.7.10 to 26.3 (default 1.18.2,
+  --version   the Minecraft version to export for, 1.7.10 to 26.4 (default 1.18.2,
               which every later version opens)
   --void      nothing generates around the exported map (default: vanilla terrain)
+  --blend     the terrain generated around the map rises or sinks to its edge
+              (1.18 and later)
   --no-ores   lay no ores in the rock (default: the map's own, see Edit ▸ Ores)
 
   probe prints, for each column, what the export writes there, one JSON object a
@@ -314,6 +316,7 @@ fn cmd_export(mut args: Args) -> Res<()> {
         } else {
             Surroundings::Vanilla
         },
+        blend_surroundings: args.flag("--blend"),
         game_mode: if args.flag("--survival") {
             GameMode::Survival
         } else {
@@ -1117,6 +1120,7 @@ fn cmd_script(args: Vec<String>) -> ExitCode {
         allow,
         world,
         world_path: world_file.clone(),
+        trees: None,
         out: Arc::new(|line| match line {
             Line::Out(s) => println!("{s}"),
             Line::Warn(s) => eprintln!("warning: {s}"),
@@ -1189,7 +1193,7 @@ fn cmd_structure(mut args: Args) -> Res<()> {
         _ => 0,
     };
     let started = Instant::now();
-    let id = massif_core::structures::next_id(&world.dims[0].structures);
+    let id = world.dims[0].next_structure_id();
     let req = massif_structures::vanilla::Request { kind, at: [x, y, z], turn, seed, flatten: kind.flattens && !keep, id };
     let built = {
         let ground = massif_structures::ground::MapGround::new(&world, 0);
@@ -1302,7 +1306,7 @@ fn cmd_village(mut args: Args) -> Res<()> {
     let rect = massif_core::BlockRect::new(x0.min(x1), z0.min(z1), x0.max(x1), z0.max(z1));
     let inside = |x: i32, z: i32| rect.contains(x, z);
     let started = Instant::now();
-    let id = massif_core::structures::next_id(&world.dims[0].structures);
+    let id = world.dims[0].next_structure_id();
     let built = {
         let ground = massif_structures::ground::MapGround::new(&world, 0);
         let req = massif_structures::village::Request { theme: &theme, rect, inside: &inside, seed, params, id };

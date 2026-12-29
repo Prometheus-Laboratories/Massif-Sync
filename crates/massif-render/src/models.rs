@@ -43,6 +43,9 @@ pub struct Quad {
     /// diagonal: a triangle.
     pub triangle: bool,
     pub tinted: bool,
+    /// Lit alike whichever way it looks, as the game does the elements with
+    /// `"shade": false` (a mod's leaves, plants).
+    pub unshaded: bool,
 }
 
 impl Quad {
@@ -166,12 +169,68 @@ impl Library {
     /// space; empty when it has no model with elements (an entity's block:
     /// a chest, a sign, a bed).
     pub fn quads(&self, name: &str, properties: &[(&str, &str)]) -> Vec<Quad> {
-        let Some(state) = self.json(&format!("state {name}"), self.states.get(name)) else { return Vec::new() };
+        let Some(state) = self.state(name) else { return Vec::new() };
         let mut out = Vec::new();
         for (model, x, y) in models_of(&state, properties) {
             self.model_quads(&model, x, y, &mut out);
         }
         out
+    }
+
+    /// The states' file of block `name`; short grass by its name of before
+    /// 1.20.3 (`grass`) in a game of then.
+    fn state(&self, name: &str) -> Option<Arc<Value>> {
+        let file = self.states.get(name).or_else(|| self.states.get(massif_assets::other_name(name)?));
+        self.json(&format!("state {name}"), file)
+    }
+
+    /// The faces of the block state for each of the models the game picks
+    /// among by the block's place (a mod's leaves turned every way, grass in
+    /// a few shapes), at most `most` of them, turned by any angle, as a mod
+    /// may ask (about x, y and z; the game's own turn by quarters).
+    pub fn variants(&self, name: &str, properties: &[(&str, &str)], most: usize) -> Vec<Vec<Quad>> {
+        let Some(state) = self.state(name) else { return Vec::new() };
+        let picked = variant_of(&state, properties).and_then(Value::as_array).filter(|a| a.len() > 1);
+        let Some(models) = picked else { return vec![self.quads(name, properties)] };
+        models
+            .iter()
+            .take(most)
+            .filter_map(|m| {
+                let mut out = Vec::new();
+                self.model_quads(m.get("model")?.as_str()?, 0, 0, &mut out);
+                let angle = |k: &str| m.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let turns = [(2, angle("z")), (0, angle("x")), (1, angle("y"))];
+                for q in &mut out {
+                    for (axis, degrees) in turns.into_iter().filter(|t| t.1 != 0.0) {
+                        turn_any(q, axis, degrees);
+                    }
+                }
+                Some(out)
+            })
+            .collect()
+    }
+
+    /// [`Self::variants`], each with the texture it takes of those `cat` picks
+    /// among by place too (OptiFine's random ones, which Conquest Reforged's
+    /// leaves have), named `key#which`: what a block shows at each place, the
+    /// one [`look_of_place`] tells. At most [`MOST_LOOKS`].
+    pub fn looks(&self, cat: Option<&Catalogue>, name: &str, properties: &[(&str, &str)]) -> Vec<Vec<Quad>> {
+        let mut looks = self.variants(name, properties, MOST_LOOKS);
+        let tiles = |q: &Quad| cat.and_then(|c| random_tiles(c, &q.texture)).map_or(1, <[_]>::len);
+        let most = looks.iter().flatten().map(tiles).max().unwrap_or(1).min(MOST_LOOKS);
+        let own = looks.len();
+        for k in own..most * (own > 0) as usize {
+            looks.push(looks[k % own].clone());
+        }
+        for (k, quads) in looks.iter_mut().enumerate() {
+            for q in quads {
+                let n = tiles(q);
+                if n > 1 {
+                    q.texture = Arc::from(format!("{}#{}", q.texture, k % n));
+                }
+            }
+        }
+        looks
     }
 
     fn model_quads(&self, model: &str, x: i32, y: i32, out: &mut Vec<Quad>) {
@@ -227,7 +286,7 @@ impl Library {
                 let st = f.st.map(|[s, t]| [s, if flip { 1.0 - t } else { t }]);
                 // The block's units to pixels, as the elements'.
                 let px = |p: [f32; 3]| p.map(|c| c * 16.0);
-                let mut q = Quad { origin: px(f.p[0]), u: px(sub(f.p[1], f.p[0])), v: px(sub(f.p[2], f.p[0])), texture: Arc::from(texture), st, triangle: f.triangle, tinted: f.tinted };
+                let mut q = Quad { origin: px(f.p[0]), u: px(sub(f.p[1], f.p[0])), v: px(sub(f.p[2], f.p[0])), texture: Arc::from(texture), st, triangle: f.triangle, tinted: f.tinted, unshaded: false };
                 turn_state(&mut q, x, y);
                 q.origin = q.origin.map(|c| c / 16.0);
                 q.u = q.u.map(|c| c / 16.0);
@@ -245,12 +304,13 @@ impl Library {
             let (Some(from), Some(to)) = (corner("from"), corner("to")) else { continue };
             let Some(faces) = el.get("faces").and_then(Value::as_object) else { continue };
             let rotation = el.get("rotation").and_then(ElementRotation::of);
+            let unshaded = el.get("shade").and_then(Value::as_bool) == Some(false);
             for (dir, face) in faces {
                 let Some(texture) = face.get("texture").and_then(Value::as_str).and_then(resolve) else { continue };
                 let Some((origin, u, v, default_uv)) = face_frame(dir, from, to) else { continue };
                 let uv = face.get("uv").and_then(Value::as_array).and_then(|a| Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32, a.get(3)?.as_f64()? as f32])).unwrap_or(default_uv);
                 let turn = (face.get("rotation").and_then(Value::as_i64).unwrap_or(0).rem_euclid(360) / 90) as u8;
-                let mut q = Quad { origin, u, v, texture: Arc::from(texture), st: face_st(uv, turn), triangle: false, tinted: face.get("tintindex").is_some() };
+                let mut q = Quad { origin, u, v, texture: Arc::from(texture), st: face_st(uv, turn), triangle: false, tinted: face.get("tintindex").is_some(), unshaded };
                 if let Some(r) = &rotation {
                     r.apply(&mut q);
                 }
@@ -402,6 +462,73 @@ fn face_st(uv: [f32; 4], turn: u8) -> [[f32; 2]; 3] {
     [at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0)]
 }
 
+/// `q` (its block 0 to 1) turned `degrees` about `axis` through the
+/// block's middle, the way a state's file turns its model (see
+/// [`turn_state`]).
+fn turn_any(q: &mut Quad, axis: usize, degrees: f32) {
+    let (sin, cos) = (-degrees).to_radians().sin_cos();
+    let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+    let turn = |p: [f32; 3], c: f32| {
+        let mut out = p;
+        let (u, v) = (p[a] - c, p[b] - c);
+        out[a] = u * cos - v * sin + c;
+        out[b] = u * sin + v * cos + c;
+        out
+    };
+    q.origin = turn(q.origin, 0.5);
+    q.u = turn(q.u, 0.0);
+    q.v = turn(q.v, 0.0);
+}
+
+/// The most looks a state is picked among by the block's place.
+pub const MOST_LOOKS: usize = 8;
+
+/// Which of its `n` looks a block at `(x, y, z)` takes: the same in the 3D
+/// View, the Render (`model_at` in trace.wgsl) and Grow trees.
+pub fn look_of_place(x: i32, y: i32, z: i32, n: usize) -> usize {
+    let mut h = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663) ^ (z as u32).wrapping_mul(83_492_791);
+    h = (h ^ (h >> 13)).wrapping_mul(0x5bd1_e995);
+    ((h ^ (h >> 15)) % n.max(1) as u32) as usize
+}
+
+/// The tiles texture `key` is picked among by place, if it is.
+fn random_tiles<'a>(cat: &'a Catalogue, key: &str) -> Option<&'a [(Arc<Texture>, u32)]> {
+    match &cat.connected.get(key)?.kind {
+        massif_assets::connected::Kind::Random(t) if !t.is_empty() => Some(t),
+        _ => None,
+    }
+}
+
+/// The texture a face of a look names in `cat`: its own, or the one of those
+/// picked among by place (see [`Library::looks`]).
+pub fn texture_of<'a>(cat: &'a Catalogue, key: &str) -> Option<&'a Arc<Texture>> {
+    match key.split_once('#') {
+        Some((key, tile)) => random_tiles(cat, key)?.get(tile.parse::<usize>().ok()?).map(|t| &t.0),
+        None => cat.texture(key),
+    }
+}
+
+/// The variant a state's file has for `properties`, if it has variants.
+fn variant_of<'a>(state: &'a Value, properties: &[(&str, &str)]) -> Option<&'a Value> {
+    let prop = |k: &str| properties.iter().find(|(p, _)| *p == k).map(|(_, v)| *v);
+    let variants = state.get("variants").and_then(Value::as_object)?;
+    // A property the state leaves out takes the game's default where
+    // it has a usual one (stairs straight, not waterlogged…): a
+    // structure that writes `facing=east,half=bottom` has straight
+    // stairs, not the first corner listed. Others match any value.
+    let matches = |k: &str, defaults: bool| {
+        k.is_empty()
+            || k.split(',').all(|pair| match pair.split_once('=') {
+                Some((p, want)) => match prop(p) {
+                    Some(have) => have == want,
+                    None => !defaults || default_value(p).is_none_or(|d| d == want),
+                },
+                None => true,
+            })
+    };
+    [true, false].into_iter().find_map(|defaults| variants.iter().find(|(k, _)| matches(k, defaults)).map(|(_, v)| v))
+}
+
 /// The models a state's file picks for `properties`: the first variant
 /// that matches, or every part of a multipart that applies, each with its
 /// turns around x and y (degrees).
@@ -415,27 +542,8 @@ fn models_of(state: &Value, properties: &[(&str, &str)]) -> Vec<(String, i32, i3
             _ => one(v).into_iter().collect(),
         }
     };
-    if let Some(variants) = state.get("variants").and_then(Value::as_object) {
-        // A property the state leaves out takes the game's default where
-        // it has a usual one (stairs straight, not waterlogged…): a
-        // structure that writes `facing=east,half=bottom` has straight
-        // stairs, not the first corner listed. Others match any value.
-        let matches = |k: &str, defaults: bool| {
-            k.is_empty()
-                || k.split(',').all(|pair| match pair.split_once('=') {
-                    Some((p, want)) => match prop(p) {
-                        Some(have) => have == want,
-                        None => !defaults || default_value(p).is_none_or(|d| d == want),
-                    },
-                    None => true,
-                })
-        };
-        for defaults in [true, false] {
-            if let Some((_, v)) = variants.iter().find(|(k, _)| matches(k, defaults)) {
-                return refs(v);
-            }
-        }
-        return Vec::new();
+    if state.get("variants").is_some_and(Value::is_object) {
+        return variant_of(state, properties).map(refs).unwrap_or_default();
     }
     let Some(parts) = state.get("multipart").and_then(Value::as_array) else { return Vec::new() };
     let mut out = Vec::new();
@@ -593,11 +701,47 @@ mod tests {
         assert_eq!(models_of(&stairs, props(&[("facing", "east"), ("half", "bottom"), ("shape", "inner_left")])), vec![("block/stairs_inner".to_owned(), 0, 270)]);
     }
 
+    /// The blocks of a wood take each of their state's looks about as often.
+    #[test]
+    fn places_share_the_looks_of_a_state() {
+        let mut got = [0; 6];
+        for y in 60..84 {
+            for z in -20..20 {
+                for x in -20..20 {
+                    got[look_of_place(x, y, z, 6)] += 1;
+                }
+            }
+        }
+        let all: usize = got.iter().sum();
+        assert!(got.iter().all(|&n| n * 8 > all && n * 5 < all), "{got:?}");
+    }
+
+    /// A model turned by any angle turns as the game's by quarters.
+    #[test]
+    fn any_angle_turns_as_quarters_do() {
+        let (origin, u, v, _) = face_frame("north", [0.0, 2.0, 1.0], [16.0, 8.0, 16.0]).unwrap();
+        let q = Quad { origin, u, v, texture: Arc::from("x"), st: [[0.0; 2]; 3], triangle: false, tinted: false, unshaded: false };
+        let block = |mut q: Quad| {
+            (q.origin, q.u, q.v) = (q.origin.map(|c| c / 16.0), q.u.map(|c| c / 16.0), q.v.map(|c| c / 16.0));
+            q
+        };
+        for (x, y) in [(90, 0), (0, 90), (270, 180), (0, 270), (180, 90)] {
+            let mut a = q.clone();
+            turn_state(&mut a, x, y);
+            let mut b = block(q.clone());
+            turn_any(&mut b, 0, x as f32);
+            turn_any(&mut b, 1, y as f32);
+            for (a, b) in block(a).corners().iter().zip(b.corners()) {
+                assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-4), "{x} {y}: {a:?} {b:?}");
+            }
+        }
+    }
+
     #[test]
     fn faces_turn_with_the_state() {
         // The north face of a slab, turned 90° about y: the east face.
         let (origin, u, v, _) = face_frame("north", [0.0, 0.0, 0.0], [16.0, 8.0, 16.0]).unwrap();
-        let mut q = Quad { origin, u, v, texture: Arc::from("x"), st: [[0.0; 2]; 3], triangle: false, tinted: false };
+        let mut q = Quad { origin, u, v, texture: Arc::from("x"), st: [[0.0; 2]; 3], triangle: false, tinted: false, unshaded: false };
         turn_state(&mut q, 0, 90);
         let n = [q.u[1] * q.v[2] - q.u[2] * q.v[1], q.u[2] * q.v[0] - q.u[0] * q.v[2], q.u[0] * q.v[1] - q.u[1] * q.v[0]];
         // (Faces are seen from both sides: their normal's sign does not matter.)
@@ -605,7 +749,7 @@ mod tests {
         assert!((q.origin[0] - 16.0).abs() < 1e-4, "on the east side: {:?}", q.origin);
         // Upside down (x 180): the top face at the bottom.
         let (origin, u, v, _) = face_frame("up", [0.0, 0.0, 0.0], [16.0, 8.0, 16.0]).unwrap();
-        let mut q = Quad { origin, u, v, texture: Arc::from("x"), st: [[0.0; 2]; 3], triangle: false, tinted: false };
+        let mut q = Quad { origin, u, v, texture: Arc::from("x"), st: [[0.0; 2]; 3], triangle: false, tinted: false, unshaded: false };
         turn_state(&mut q, 180, 0);
         assert!((q.origin[1] - 8.0).abs() < 1e-4, "{:?}", q.origin);
     }
@@ -658,7 +802,7 @@ mod tests {
     fn a_cross_is_two_planes_across_the_block() {
         let r = ElementRotation { origin: [8.0, 8.0, 8.0], axis: 1, angle: 45f32.to_radians(), rescale: true };
         let (origin, u, v, _) = face_frame("north", [0.8, 0.0, 8.0], [15.2, 16.0, 8.0]).unwrap();
-        let mut q = Quad { origin, u, v, texture: Arc::from("x"), st: [[0.0; 2]; 3], triangle: false, tinted: true };
+        let mut q = Quad { origin, u, v, texture: Arc::from("x"), st: [[0.0; 2]; 3], triangle: false, tinted: true, unshaded: false };
         r.apply(&mut q);
         let end = [q.origin[0] + q.u[0], q.origin[2] + q.u[2]];
         // From corner to corner of the block, diagonally (0.8 to 15.2, as

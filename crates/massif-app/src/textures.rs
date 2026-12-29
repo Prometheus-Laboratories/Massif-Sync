@@ -143,6 +143,9 @@ type States = (Vec<String>, Option<HashMap<String, u32>>);
 /// The colour a structure's block is drawn in: the game's own, a plant
 /// crossed over its block (grass, ferns) tinted as its faces are.
 pub fn structure_color(cat: &Catalogue, state: &str) -> [u8; 3] {
+    if let Some(c) = crop_color(cat, state) {
+        return c;
+    }
     match cat.block(state.split('[').next().unwrap_or(state)) {
         Some(b) if (crate::block_shapes::is_cross(state) || b.cross) && b.top_tint == Tint::None && b.side_tint != Tint::None => {
             let t = b.side_tint.color();
@@ -230,7 +233,7 @@ pub fn atlas_after(reg: &Registry, cat: &Catalogue, most: usize, held: Option<&H
     for state in states {
         let name = state.split('[').next().unwrap_or(state);
         let mut faces = [0u16; 4];
-        if let Some(block) = cat.block(name) {
+        if let Some(block) = cat.drawn(name) {
             // Leaves and glass dark between their leaves and panes: what
             // is behind them shows dark through them, as rooms do through
             // windows.
@@ -238,6 +241,8 @@ pub fn atlas_after(reg: &Registry, cat: &Catalogue, most: usize, held: Option<&H
                 Kind::Cutout
             } else if name.ends_with("lantern") {
                 Kind::Lantern
+            } else if !name.starts_with("minecraft:") && ["leaves", "needles", "leaf"].iter().any(|w| name.contains(w)) {
+                Kind::Sprigs
             } else if name.contains("leaves") || name.contains("glass") || name.ends_with("iron_bars") {
                 Kind::Leaves
             } else {
@@ -254,7 +259,12 @@ pub fn atlas_after(reg: &Registry, cat: &Catalogue, most: usize, held: Option<&H
                 let k = key.as_ref()?;
                 (crate::block_shapes::is_double_plant(name) && state.contains("half=upper")).then(|| k.replace("_bottom", "_top")).filter(|t| cat.texture(t).is_some())
             };
-            let (top_key, side_key) = (upper(&block.top).or_else(|| block.top.clone()), upper(&block.side).or_else(|| block.side.clone()));
+            // A crop's texture at its age, farmland's as wet as it is (their
+            // first model's otherwise).
+            let wet = name == "minecraft:farmland" && state.contains("moisture=7");
+            let grown = |key: &Option<String>| key.as_ref().and_then(|k| if wet && k == "block/farmland" { Some("block/farmland_moist".to_owned()) } else { at_age(state, k) }).filter(|t| cat.texture(t).is_some());
+            let of_state = |key: &Option<String>| upper(key).or_else(|| grown(key)).or_else(|| key.clone());
+            let (top_key, side_key) = (of_state(&block.top), of_state(&block.side));
             let top = get(&top_key, top_tint);
             let side = if water || lava { top } else { get(&side_key, block.side_tint) };
             // The bottom takes the tint of the top or the sides when it is
@@ -307,6 +317,26 @@ pub fn atlas_after(reg: &Registry, cat: &Catalogue, most: usize, held: Option<&H
     out
 }
 
+/// The colour of crop `state` at its age (ripe wheat is gold), if it is one.
+pub fn crop_color(cat: &Catalogue, state: &str) -> Option<[u8; 3]> {
+    let key = cat.block(state)?.side.as_ref()?;
+    at_age(state, key).and_then(|t| cat.texture(&t)).map(|t| t.mean(Tint::None))
+}
+
+/// The texture of crop `state` at its age, `key` being its youngest's
+/// (`block/wheat_stage0`), as the game's models name them: carrots and
+/// potatoes show four of their eight ages, nether wart three of its four.
+fn at_age(state: &str, key: &str) -> Option<String> {
+    let stem = key.strip_suffix("_stage0")?;
+    let age: usize = state.split_once("age=")?.1.split([',', ']']).next()?.parse().ok()?;
+    let stage = match state.split('[').next()?.rsplit(':').next()? {
+        "carrots" | "potatoes" => [0, 0, 1, 1, 2, 2, 2, 3][age.min(7)],
+        "nether_wart" => [0, 1, 1, 2][age.min(3)],
+        _ => age,
+    };
+    Some(format!("{stem}_stage{stage}"))
+}
+
 /// `make` of each of `items` with its place, the first `ready` of them
 /// having next to nothing to do: on every core when there are many, on this
 /// thread alone for the few a structure brings, which would otherwise wait
@@ -328,6 +358,9 @@ enum Kind {
     /// Leaves drawn whole, as the game's fast graphics do: dark between the
     /// leaves.
     Leaves,
+    /// A mod's leaves, sprigs where its models are read: their colour kept
+    /// between them.
+    Sprigs,
     /// Water and lava keep their transparency.
     Fluid,
     /// A plant drawn as crossed faces: cut out where clear (its clear
@@ -357,6 +390,7 @@ fn make_layer(tex: &Texture, tint: [u8; 3], kind: Kind, side: usize) -> Layer {
     let mean: [u32; 3] = std::array::from_fn(|k| sum[k] / n.max(1) * tint[k] as u32 / 255);
     let under = match kind {
         Kind::Leaves => mean.map(|v| v * 2 / 5),
+        Kind::Sprigs => mean,
         _ => mean.map(|v| v * 3 / 5),
     };
     for y in 0..side {
@@ -587,14 +621,16 @@ fn turned_uv(m0: u32, p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
     return uv;
 }
 
-/// What multiplies the colour of material `m0`'s face at `p`, normal `n`:
-/// natural ground's top shaded in wide patches (as the Render does).
-fn ground_shade(m0: u32, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+/// What multiplies the colour of the top of material `m0` at `p`: natural
+/// ground's shaded in wide patches (as the Render does). For tops only
+/// (`n.y > 0.5`): testing that here again as well made Windows' shader
+/// compiler (DirectX 12) call itself without end, and closed the app.
+fn ground_shade(m0: u32, p: vec3<f32>) -> vec3<f32> {
     var m = m0;
     if (m == ROCK) {
         m = u32(select(g.rock.x, g.rock.y, p.y < 0.0));
     }
-    if (n.y < 0.5 || m == 0u || f32(m) >= g.look.w) {
+    if (m == 0u || f32(m) >= g.look.w) {
         return vec3<f32>(1.0);
     }
     let w = textureLoad(mats, vec2<i32>(i32(m & 1023u), i32(m >> 10u)), 0).w;
@@ -851,6 +887,15 @@ pub fn test_pack() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crop_takes_its_texture_at_its_age() {
+        assert_eq!(at_age("minecraft:wheat[age=7]", "block/wheat_stage0").as_deref(), Some("block/wheat_stage7"));
+        assert_eq!(at_age("minecraft:carrots[age=3]", "block/carrots_stage0").as_deref(), Some("block/carrots_stage1"));
+        assert_eq!(at_age("minecraft:nether_wart[age=3]", "block/nether_wart_stage0").as_deref(), Some("block/nether_wart_stage2"));
+        assert_eq!(at_age("minecraft:wheat", "block/wheat_stage0"), None);
+        assert_eq!(at_age("minecraft:poppy", "block/poppy"), None);
+    }
 
     #[test]
     fn mips_average_in_linear_light() {

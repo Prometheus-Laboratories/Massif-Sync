@@ -139,6 +139,26 @@ pub const POPUP_RADIUS: u8 = 12;
 pub const GROUP_RADIUS: u8 = 10;
 pub const TILE_RADIUS: u8 = 8;
 pub const PILL: u8 = 255;
+/// The lane a scroll bar has beside what it scrolls, and the bar in it:
+/// thin at rest, wide under the pointer. 6 points clear of the content,
+/// then 2.
+pub const SCROLL_LANE: f32 = 9.0;
+pub const SCROLL_BAR_THIN: f32 = 3.0;
+pub const SCROLL_BAR_WIDE: f32 = 7.0;
+
+/// The scroll bars of `ui`, in the padding its content already has on the
+/// right ([`PAD`] or so) rather than in a lane taken from its width: a
+/// panel's. [`scroll_lane`] in it gives the lane back to what scrolls
+/// inside.
+pub fn scroll_in_padding(ui: &mut egui::Ui) {
+    let s = &mut ui.spacing_mut().scroll;
+    (s.floating_allocated_width, s.bar_outer_margin) = (0.0, 2.0);
+}
+
+pub fn scroll_lane(ui: &mut egui::Ui) {
+    let s = &mut ui.spacing_mut().scroll;
+    (s.floating_allocated_width, s.bar_outer_margin) = (SCROLL_LANE, 0.0);
+}
 /// The smallest radius a nested corner takes: below it, corners read as
 /// square ones drawn badly.
 pub const MIN_RADIUS: u8 = 4;
@@ -600,7 +620,8 @@ pub fn primary_button(ui: &egui::Ui, text: impl Into<String>) -> egui::Button<'s
 }
 
 /// The system's interface typeface and its monospaced one, when they can be
-/// read: SF Pro and SF Mono on macOS, Segoe UI and Consolas on Windows.
+/// read: SF Pro and SF Mono on macOS, Segoe UI and Consolas on Windows;
+/// Inter, built into Massif, elsewhere.
 fn system_fonts() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let read = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
     if cfg!(target_os = "macos") {
@@ -611,10 +632,10 @@ fn system_fonts() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     } else if cfg!(target_os = "windows") {
         (read(&["C:\\Windows\\Fonts\\segoeui.ttf"]), read(&["C:\\Windows\\Fonts\\consola.ttf"]))
     } else {
-        (
-            read(&["/usr/share/fonts/truetype/inter/Inter-Regular.ttf", "/usr/share/fonts/opentype/inter/Inter-Regular.otf"]),
-            None,
-        )
+        // Massif's own Inter. The one Linux distributions package has glyphs
+        // of its own where Lucide's are (U+E000 on): with it installed, most
+        // icons were digits and accented letters.
+        (None, None)
     }
 }
 
@@ -726,7 +747,7 @@ pub fn typeface() -> Typeface {
 }
 
 /// Set the interface in `face`: it comes first, the system's typeface and
-/// egui's after it for what it lacks, Lucide's icons last; numbers and code
+/// egui's after it for what it lacks, Lucide's icons, then Inter; numbers and code
 /// stay in the system's monospaced font. Every typeface also has a family
 /// of its own, for the settings to show each in itself.
 pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
@@ -748,7 +769,11 @@ pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
     // before egui's own fonts, whose few icons sit where some of its are.
     let mut lucide = FontData::from_static(lucide_icons::LUCIDE_FONT_BYTES);
     lucide.tweak.scale = 1.08;
-    lucide.tweak.y_offset_factor = 0.07;
+    // An icon's middle on the middle of the capitals beside it, which is
+    // the row's within 0.03 of the size in every typeface here: an icon
+    // alone in a button or a field is then centred too (at 0.07 it stood
+    // 1 point low).
+    lucide.tweak.y_offset_factor = 0.02;
     fonts.font_data.insert("lucide".to_owned(), Arc::new(lucide));
 
     let family = |first: Typeface| -> Vec<String> {
@@ -758,6 +783,11 @@ pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
         }
         names.push("lucide".to_owned());
         names.extend(fallback.iter().cloned());
+        // Inter last, for the signs the others lack: the Enter key's (⏎) was
+        // an empty box on Windows, Segoe UI having none.
+        if !names.iter().any(|n| n == Typeface::Inter.key()) {
+            names.push(Typeface::Inter.key().to_owned());
+        }
         names
     };
     fonts.families.insert(FontFamily::Proportional, family(face));
@@ -769,6 +799,9 @@ pub fn set_typeface(ctx: &egui::Context, face: Typeface) {
         mono.insert(0, "system mono".to_owned());
     }
     mono.insert(1.min(mono.len()), "lucide".to_owned());
+    // Inter last here too: the help writes its keys in this family, and
+    // Hack, the one monospaced font on Linux, has no ⌘ (an empty box).
+    mono.push(Typeface::Inter.key().to_owned());
     ctx.set_fonts(fonts);
     ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("massif::theme::triangles", |r| triangle_glyph(r.cluster, r.font_size_px)));
 }
@@ -853,6 +886,11 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.icon_width = 15.0;
         style.spacing.icon_width_inner = 9.0;
         style.spacing.icon_spacing = 6.0;
+        // Scroll bars float, and stand in a lane of their own: nothing
+        // scrolled ends under them (see `scroll_in_padding` too).
+        style.spacing.scroll.floating_width = SCROLL_BAR_THIN;
+        style.spacing.scroll.bar_width = SCROLL_BAR_WIDE;
+        style.spacing.scroll.floating_allocated_width = SCROLL_LANE;
         style.interaction.selectable_labels = false;
     });
     ctx.set_visuals_of(Theme::Light, Palette::light().visuals());
@@ -888,6 +926,22 @@ pub fn rgb(c: [u8; 3]) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every typeface falls back on Inter, which has the signs the interface
+    /// writes: Segoe UI has no Enter key (⏎), an empty box on Windows then.
+    #[test]
+    fn no_typeface_lacks_the_enter_key() {
+        let ctx = egui::Context::default();
+        for face in Typeface::ALL {
+            set_typeface(&ctx, face);
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            ctx.fonts(|f| {
+                for (family, names) in &f.definitions().families {
+                    assert!(*family == FontFamily::Monospace || names.iter().any(|n| n == Typeface::Inter.key()), "{family:?}: {names:?}");
+                }
+            });
+        }
+    }
 
     /// High contrast is what it says, in both themes and with every accent:
     /// text past 15 to 1 on the cards, muted text past 7 (WCAG AAA), lines
@@ -1010,6 +1064,47 @@ mod geometry_tests {
         assert_eq!(inner_radius(TILE_RADIUS, vec2(4.0, 20.0), GROUP_RADIUS), TILE_RADIUS);
         // Far from the corner: its own.
         assert_eq!(inner_radius(WINDOW_RADIUS, vec2(22.0, 22.0), GROUP_RADIUS), GROUP_RADIUS);
+    }
+
+    /// An icon laid out alone stands in the middle of its line, within
+    /// half a point, in every typeface: the magnifier of a search field,
+    /// the cross of a dialog.
+    #[test]
+    fn an_icon_alone_is_centred() {
+        for face in Typeface::ALL {
+            for size in [11.0, 14.0, 17.0] {
+                let off = std::rc::Rc::new(std::cell::Cell::new(f32::NAN));
+                let seen = off.clone();
+                let mut h = egui_kittest::Harness::builder().with_pixels_per_point(2.0).build_ui(move |ui| {
+                    if ui.ctx().cumulative_frame_nr() == 0 {
+                        install(ui.ctx());
+                        set_typeface(ui.ctx(), face);
+                    } else if ui.ctx().fonts(|f| f.definitions().font_data.contains_key("lucide")) {
+                        let g = ui.painter().layout_no_wrap(glyph(Icon::Circle).to_string(), FontId::proportional(size), Color32::WHITE);
+                        seen.set(g.mesh_bounds.center().y - g.rect.center().y);
+                    }
+                });
+                h.run_steps(3);
+                // A pixel and a half at 2x, each edge being on a whole one.
+                assert!(off.get().abs() <= 0.75, "{face:?} at {size}: {:+.2} off", off.get());
+            }
+        }
+        set_typeface(&egui::Context::default(), Typeface::System);
+    }
+
+    /// Every key and piece of code of the help, written in the monospaced
+    /// family, has a font that draws it: ⌘ had none on Linux.
+    #[test]
+    fn the_helps_keys_have_their_signs() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        // The fonts are read at the start of a pass.
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let keys: String = include_str!("../assets/help.md").lines().flat_map(|l| l.split('`').skip(1).step_by(2)).collect();
+        assert!(keys.contains('⌘'));
+        let font = FontId::monospace(12.0);
+        let missing: std::collections::BTreeSet<char> = keys.chars().filter(|&c| !ctx.fonts_mut(|f| f.has_glyph(&font, c))).collect();
+        assert!(missing.is_empty(), "no glyph for {missing:?}");
     }
 
     #[test]

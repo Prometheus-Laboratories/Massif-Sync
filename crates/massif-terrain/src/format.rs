@@ -216,7 +216,7 @@ pub fn schema() -> Value {
         "additionalProperties": false,
         "properties": {
             "format": { "const": FORMAT },
-            "version": { "type": "integer", "minimum": 2, "maximum": VERSION, "description": "The version of the format: 5 (2 to 4 are read and upgraded)." },
+            "version": { "type": "integer", "minimum": 2, "maximum": VERSION, "description": "The version of the format: 7 (6 is read and laid on the map as Massif 1.5 laid it; 2 to 5 are read and upgraded)." },
             "terrain": {
                 "type": "object",
                 "additionalProperties": false,
@@ -468,7 +468,7 @@ fn node_json(s: &'static NodeSpec) -> Value {
         // Written `<setting>.<number>`: `mode.3` is input 3's.
         v["open_settings"] = json!(s.open_params.iter().map(param_json).collect::<Vec<_>>());
     }
-    if matches!(s.kernel, Kernel::Global { .. }) {
+    if matches!(s.kernel, Kernel::Global { .. } | Kernel::Traced { .. }) {
         v["simulates"] = json!(true);
     }
     if matches!(s.kernel, Kernel::Geometry { .. }) {
@@ -683,7 +683,7 @@ fn ports_markdown(md: &mut String, title: &str, ports: &[PortSpec]) {
 
 fn node_markdown(md: &mut String, s: &'static NodeSpec) {
     let _ = writeln!(md, "\n### {} — `{}`\n\n{} {}", s.label, s.type_name(), s.summary, s.help);
-    if matches!(s.kernel, Kernel::Global { .. }) {
+    if matches!(s.kernel, Kernel::Global { .. } | Kernel::Traced { .. }) {
         md.push_str("\nA simulation: it works over the whole terrain at the simulations' resolution.\n");
     }
     if matches!(s.kernel, Kernel::Geometry { .. }) {
@@ -1166,6 +1166,10 @@ fn apply_in(graph: &mut Graph, op: &Op, inputs: &[String]) -> Result<String, Str
             } else {
                 n.params.insert(param.clone(), value.clone());
             }
+            // Its heights chosen again, the terrain is laid as today's.
+            if n.kind == "output.map" && matches!(param.as_str(), "heights" | "y_min" | "y_max") {
+                graph.version = graph.version.max(crate::model::VERSION);
+            }
             Ok(node.clone())
         }
         Op::Link { from, to, input } => {
@@ -1367,7 +1371,7 @@ fn apply_in(graph: &mut Graph, op: &Op, inputs: &[String]) -> Result<String, Str
         }
         Op::Update { node: Some(node) } => {
             let Some(n) = graph.nodes.get_mut(node) else { return Err(no_node(graph, node)) };
-            if !crate::update::node(n) {
+            if !crate::update::asked(n) {
                 return Err(format!("“{node}” has no newer version that keeps its settings and inputs"));
             }
             Ok(node.clone())

@@ -3,7 +3,8 @@
 //! sample a pixel each time it runs (see `trace.wgsl`).
 
 use crate::camera::{Camera, Light};
-use crate::live::{At, Live, Run, Wants};
+use crate::live::{At, Live, LookRun, Run, Wants};
+use crate::look::{self, Drawing, Looks};
 use crate::sky::{Sky, SkyState};
 use crate::map_source::Extent;
 use crate::materials::{FINE, LAYER_BYTES, Layer, Materials, SIDE};
@@ -11,6 +12,7 @@ use crate::scene::GpuChunk;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 /// The image's format: written as sRGB values by the shader, and shown
 /// as those bytes are (egui shows an image's bytes as gamma-encoded
@@ -20,8 +22,6 @@ pub const IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub(crate) const MIPS: u32 = 5;
 /// The levels of a fine layer, 64 pixels down to 1.
 const FINE_MIPS: u32 = 7;
-/// The frame's parameters and the tone mapping, shared by the shaders.
-const PARAMS: &str = concat!(include_str!("params.wgsl"), "\n", include_str!("tone.wgsl"));
 /// Levels the pyramid of heights may have (16: 2^15 chunks across).
 const LEVELS: usize = 16;
 
@@ -50,6 +50,7 @@ pub(crate) struct Params {
     pub(crate) history: [u32; 4],
     pub(crate) level_off: [u32; LEVELS],
     pub(crate) level_w: [u32; LEVELS],
+    pub(crate) place: [i32; 4],
 }
 
 /// For every chunk, one above its highest block a ray can reach; then for
@@ -216,6 +217,12 @@ pub struct Samples {
     pub depth: Vec<f32>,
 }
 
+impl Samples {
+    /// What a pixel takes, in bytes: three colours, three of albedo, a
+    /// normal and a depth, all floats.
+    pub const PIXEL: u64 = 40;
+}
+
 /// The samples of an image on their way back (see
 /// [`Renderer::ask_samples`]).
 pub struct Reading {
@@ -244,36 +251,44 @@ impl Reading {
         }
         let data = self.buffer.get_mapped_range(..).ok()?;
         let words: &[u32] = bytemuck::cast_slice(&data);
-        let n = (w * h) as usize;
-        let (mut color, mut albedo, mut normal, mut depth) = (Vec::with_capacity(n * 3), Vec::with_capacity(n * 3), Vec::with_capacity(n * 3), Vec::with_capacity(n));
-        let half = |u: u32| -> [f32; 2] { [f16_to_f32(u as u16), f16_to_f32((u >> 16) as u16)] };
-        let snorm = |u: u32| -> [f32; 2] { [(u as u16 as i16) as f32 / 32767.0, ((u >> 16) as u16 as i16) as f32 / 32767.0] };
-        for i in 0..n {
-            let a = &words[i * 8..i * 8 + 8];
-            let count = f32::from_bits(a[3]).max(1.0);
-            for &bits in &a[..3] {
-                let v = f32::from_bits(bits) / count;
-                color.push(if v.is_finite() { v.max(0.0) } else { 0.0 });
-            }
-            let (rg, bd) = (half(a[4]), half(a[5]));
-            albedo.extend_from_slice(&[rg[0].clamp(0.0, 1.0), rg[1].clamp(0.0, 1.0), bd[0].clamp(0.0, 1.0)]);
-            depth.push(bd[1]);
-            // The normal, octahedral; none (the sky) as zero.
-            let e = snorm(a[7]);
-            let sky = bd[1] >= 15000.0;
-            let mut nv = [e[0], e[1], 1.0 - e[0].abs() - e[1].abs()];
-            if nv[2] < 0.0 {
-                let (x, y) = (nv[0], nv[1]);
-                nv[0] = (1.0 - y.abs()) * x.signum();
-                nv[1] = (1.0 - x.abs()) * y.signum();
-            }
-            let len = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt().max(1e-6);
-            normal.extend(nv.map(|c| if sky { 0.0 } else { c / len }));
-        }
+        let (color, albedo, normal, depth) = decode(&words[..(w * h) as usize * 8]);
         drop(data);
         self.buffer.unmap();
         Some(Samples { width: w, height: h, samples: self.samples, tone: self.tone, color, albedo, normal, depth })
     }
+}
+
+/// The colours, albedos, normals and depths of the samples as the shader
+/// keeps them, eight words a pixel.
+fn decode(words: &[u32]) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    use rayon::prelude::*;
+    let n = words.len() / 8;
+    let (mut color, mut albedo, mut normal, mut depth) = (vec![0.0; n * 3], vec![0.0; n * 3], vec![0.0; n * 3], vec![0.0; n]);
+    let half = |u: u32| -> [f32; 2] { [f16_to_f32(u as u16), f16_to_f32((u >> 16) as u16)] };
+    let snorm = |u: u32| -> [f32; 2] { [(u as u16 as i16) as f32 / 32767.0, ((u >> 16) as u16 as i16) as f32 / 32767.0] };
+    let guides = albedo.as_chunks_mut::<3>().0.par_iter_mut().zip(normal.as_chunks_mut::<3>().0).zip(&mut depth);
+    color.as_chunks_mut::<3>().0.par_iter_mut().zip(guides).zip(words.as_chunks::<8>().0).with_min_len(4096).for_each(|((color, ((albedo, normal), depth)), a)| {
+        let count = f32::from_bits(a[3]).max(1.0);
+        for (c, &bits) in color.iter_mut().zip(&a[..3]) {
+            let v = f32::from_bits(bits) / count;
+            *c = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+        let (rg, bd) = (half(a[4]), half(a[5]));
+        *albedo = [rg[0].clamp(0.0, 1.0), rg[1].clamp(0.0, 1.0), bd[0].clamp(0.0, 1.0)];
+        *depth = bd[1];
+        // The normal, octahedral; none (the sky) as zero.
+        let e = snorm(a[7]);
+        let sky = bd[1] >= 15000.0;
+        let mut nv = [e[0], e[1], 1.0 - e[0].abs() - e[1].abs()];
+        if nv[2] < 0.0 {
+            let (x, y) = (nv[0], nv[1]);
+            nv[0] = (1.0 - y.abs()) * x.signum();
+            nv[1] = (1.0 - x.abs()) * y.signum();
+        }
+        let len = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt().max(1e-6);
+        *normal = nv.map(|c| if sky { 0.0 } else { c / len });
+    });
+    (color, albedo, normal, depth)
 }
 
 /// A half float's value.
@@ -479,6 +494,17 @@ pub struct Renderer {
     stale: bool,
     /// New materials wait for the sample being drawn to be whole.
     late: bool,
+    /// The drawn look asked for (see [`Self::set_look`]; 0: the light
+    /// traced), the passes of the looks shown so far, by family, each made
+    /// once, the family whose are being made, and what it draws with.
+    look: u32,
+    looks: [Option<Arc<Looks>>; look::FAMILIES],
+    making: Option<(usize, std::sync::mpsc::Receiver<Looks>)>,
+    drawing: Option<Drawing>,
+    /// Counts the scene's changes, for the look's map of the ground, and
+    /// when that was last begun.
+    scene: u64,
+    mapped: Option<std::time::Instant>,
 }
 
 fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -489,13 +515,38 @@ fn storage(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.max(16).next_multiple_of(4), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })
 }
 
+/// The path tracer's shaders, one after the other, then those of a family of
+/// looks. In tests, MASSIF_TRACE_WGSL names another trace.wgsl, and
+/// MASSIF_SHADERS a folder whose files stand for those of their names, to try
+/// changes to them without building again.
+fn trace_source(look: Option<usize>) -> String {
+    let mut parts = vec![("atmosphere.wgsl", crate::sky::ATMOSPHERE), ("params.wgsl", include_str!("params.wgsl")), ("tone.wgsl", crate::color::TONE_WGSL), ("ground.wgsl", crate::GROUND_WGSL), ("trace.wgsl", include_str!("trace.wgsl"))];
+    if let Some(family) = look {
+        parts.extend(look::sources(family));
+    }
+    let tried = |file: &str| {
+        let named = std::env::var_os("MASSIF_TRACE_WGSL").filter(|_| file == "trace.wgsl").map(std::path::PathBuf::from);
+        named.or_else(|| std::env::var_os("MASSIF_SHADERS").map(|dir| std::path::Path::new(&dir).join(file)).filter(|f| f.is_file()))
+    };
+    if cfg!(test) && parts.iter().any(|p| tried(p.0).is_some()) {
+        let text = |p: &(&str, &'static str)| tried(p.0).and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_else(|| p.1.to_owned());
+        return parts.iter().map(text).collect::<Vec<_>>().join("\n");
+    }
+    crate::shaders::source(&parts)
+}
+
+/// Keep the looks' shaders for the check that DirectX 12 takes them (see
+/// [`massif_core::shader_texts`]), with no graphics card: the tests that draw
+/// them run on a Mac, which has no such check.
+pub fn keep_looks_for_the_check() {
+    for family in 0..4 {
+        massif_core::shader_texts::made("massif render look", trace_source(Some(family)));
+    }
+}
+
 impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, extent: Extent) -> Self {
-        // MASSIF_TRACE_WGSL: the trace shader from a file, to try changes to it
-        // without building again (tests).
-        let trace = std::env::var_os("MASSIF_TRACE_WGSL").and_then(|p| std::fs::read_to_string(p).ok()).filter(|_| cfg!(test));
-        let source = format!("{}\n{}\n{}\n{}", crate::sky::ATMOSPHERE, PARAMS, crate::GROUND_WGSL, trace.as_deref().unwrap_or(include_str!("trace.wgsl")));
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("massif render trace"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let module = crate::shaders::module(device, "massif render trace", trace_source(None));
         let lut = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -657,6 +708,12 @@ impl Renderer {
             asked: None,
             stale: false,
             late: false,
+            look: 0,
+            looks: Default::default(),
+            making: None,
+            drawing: None,
+            scene: 1,
+            mapped: None,
         };
         r.write_layer(0, &[255; LAYER_BYTES]);
         r
@@ -667,8 +724,8 @@ impl Renderer {
     }
 
     fn make_denoiser(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
-        let source = format!("{PARAMS}\n{}", include_str!("denoise.wgsl"));
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("massif render denoise"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let source = crate::shaders::source(&[("params.wgsl", include_str!("params.wgsl")), ("tone.wgsl", crate::color::TONE_WGSL), ("denoise.wgsl", include_str!("denoise.wgsl"))]);
+        let module = crate::shaders::module(device, "massif render denoise", source);
         let buffer = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -1002,7 +1059,11 @@ impl Renderer {
             let (cx, cz) = ((x - e.x0) as i64, (z - e.z0) as i64);
             (-1..=1).flat_map(move |dz| (-1..=1).map(move |dx| (cx + dx, cz + dz))).filter(move |&(x, z)| x >= 0 && z >= 0 && x < w && z < d).map(move |(x, z)| (z * w + x) as usize)
         };
-        for (&(x, z), list) in &self.chunk_lights {
+        // In one order, whatever the map's: the lights are picked by their
+        // place in the lists, and an image is to be the same at each run.
+        let mut chunks: Vec<_> = self.chunk_lights.iter().map(|(&at, list)| (at, list)).collect();
+        chunks.sort_unstable_by_key(|&(at, _)| at);
+        for &((x, z), list) in &chunks {
             for c in near(x, z) {
                 count[c] += list.len() as u32;
             }
@@ -1015,7 +1076,7 @@ impl Renderer {
         }
         let mut entries = vec![0u32; at as usize * 4];
         let mut fill = vec![0u32; cells];
-        for (&(x, z), list) in &self.chunk_lights {
+        for ((x, z), list) in chunks {
             for c in near(x, z) {
                 for l in list {
                     let k = (words[c * 2] + fill[c]) as usize * 4;
@@ -1045,6 +1106,7 @@ impl Renderer {
         let most = self.max_binding;
         let (device, queue) = (&self.device, &self.queue);
         let mut remade = false;
+        self.scene += [&self.grid, &self.records, &self.tree, &self.voxels].iter().any(|m| m.dirty.is_some()) as u64;
         for m in [&mut self.grid, &mut self.records, &mut self.tree, &mut self.voxels, &mut self.lights] {
             match m.flush(device, queue, most) {
                 Ok(r) => remade |= r,
@@ -1119,10 +1181,77 @@ impl Renderer {
         (&self.device, &self.queue)
     }
 
-    /// The style passes (see [`crate::style`]) on the renderer's graphics
-    /// card.
-    pub fn stylizer(&self) -> crate::style::Stylizer {
-        crate::style::Stylizer::new(&self.device, &self.queue)
+    /// Draw the image in a look of its own ([`crate::style`]: any but
+    /// Natural, in an ink or not), in place of the light traced (Natural: the
+    /// light again): the samples start over. Its passes are made
+    /// on a thread of their own the first time, which takes a while: asked
+    /// again each frame, it says whether the image is in the look yet; until
+    /// then it stays as it was.
+    pub fn set_look(&mut self, style: u32) -> bool {
+        let look = crate::style::known(style);
+        if look == self.look {
+            return true;
+        }
+        let family = look::family(look);
+        if look != 0 && self.looks[family].is_none() {
+            // (One set of passes at a time: another look's, chosen just
+            // before, is ended first, and kept.)
+            if self.making.is_none() {
+                let (device, layout) = (self.device.clone(), self.layout.clone());
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Looks::new(&device, &layout, trace_source(Some(family))));
+                });
+                self.making = Some((family, rx));
+            }
+            let made = self.making.as_ref().and_then(|(k, rx)| Some((*k, rx.try_recv().ok()?)));
+            if let Some((k, looks)) = made {
+                (self.looks[k], self.making) = (Some(Arc::new(looks)), None);
+            }
+            if self.looks[family].is_none() {
+                return false;
+            }
+        }
+        self.start_over();
+        self.look = look;
+        if look == 0 {
+            self.drawing = None;
+        } else {
+            (self.hold, self.denoise) = (false, false);
+        }
+        true
+    }
+
+    /// The drawn look the image is in (0: the light traced).
+    pub fn look(&self) -> u32 {
+        self.look
+    }
+
+    /// What the look is drawn with, made again for another size.
+    fn drawing(&mut self) -> Option<&Drawing> {
+        let size = self.image.as_ref()?.size;
+        if self.look == 0 {
+            return None;
+        }
+        if self.drawing.as_ref().is_none_or(|d| d.size != size || d.style != self.look) {
+            let looks = self.looks[look::family(self.look)].clone()?;
+            let blocks = [self.extent.width * 16, self.extent.depth * 16];
+            self.drawing = Some(Drawing::new(&self.device, &self.queue, looks, self.look, size, blocks, self.drawing.as_ref()));
+        }
+        self.drawing.as_ref()
+    }
+
+    /// Whether the look's map of the ground is to be made (again): the scene
+    /// changed, and while it is being built (`cap`), not more than once a
+    /// second.
+    fn unmapped(&mut self) -> bool {
+        let (scene, lately) = (self.scene, self.cap > 0 && self.mapped.is_some_and(|t| t.elapsed().as_secs() < 1));
+        let Some(d) = self.drawing() else { return false };
+        let wanted = !d.knows(scene) && (d.knows(0) || !lately);
+        if wanted {
+            self.mapped = Some(std::time::Instant::now());
+        }
+        wanted
     }
 
     /// The image's size in pixels, once there is one.
@@ -1210,6 +1339,9 @@ impl Renderer {
     ///
     /// Scene changes sent meanwhile come in between two samples.
     pub fn live(&mut self, camera: &Camera, light: &Light, coarse: bool, until: u32, last: u32) {
+        if self.look != 0 {
+            (self.hold, self.denoise) = (false, false);
+        }
         let mut wants = Wants { until, last, denoise: self.denoise, hold: self.hold };
         let lease = crate::live::lease();
         let sent = !self.stale && self.bind_group.is_some();
@@ -1268,6 +1400,9 @@ impl Renderer {
     fn begin(&mut self, camera: &Camera, light: &Light, coarse: bool, wants: Wants, lease: std::time::Instant) {
         let Some((sky, params)) = self.prepare(camera, light, coarse, 0) else { return };
         self.queue.submit(sky.map(|e| e.finish()));
+        let unmapped = self.unmapped();
+        let look = self.drawing().cloned().map(|drawing| LookRun { drawing, scene: self.scene });
+        let at = look.as_ref().filter(|_| unmapped).map_or(At::Row(0), |l| At::Ground(l.drawing.next_job(l.scene)));
         let (Some(image), Some(trace)) = (&self.image, &self.bind_group) else { return };
         self.asked = Some((*camera, *light, self.cap));
         let run = Run {
@@ -1283,7 +1418,8 @@ impl Renderer {
             wants,
             redraw: false,
             lease,
-            at: At::Row(0),
+            at,
+            look,
         };
         self.live.start(run);
     }
@@ -1313,6 +1449,13 @@ impl Renderer {
     /// Whether samples are being drawn (see [`Self::live`]).
     pub fn working(&self) -> bool {
         self.live.with(|r| r.working()).unwrap_or(false)
+    }
+
+    /// The view is still shown: what is being drawn goes on, and nothing new
+    /// is asked for.
+    #[cfg(test)]
+    pub(crate) fn still_shown(&self) {
+        self.live.with(|r| r.lease = crate::live::lease());
     }
 
     /// Draw the image anew from the samples, as [`Self::denoise`] and
@@ -1364,6 +1507,9 @@ impl Renderer {
         let (sky, params) = self.prepare(camera, light, coarse, y0)?;
         let [w, h] = self.image.as_ref()?.size;
         let mut encoder = sky.unwrap_or_else(|| self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("massif render") }));
+        if self.look != 0 {
+            return self.encode_look(encoder, params, y0, y1.min(h));
+        }
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         if params.flags[0] == 0 {
             self.drawn += 1;
@@ -1378,6 +1524,41 @@ impl Renderer {
         }
         self.frame = self.frame.wrapping_add(1);
         Some(encoder.finish())
+    }
+
+    /// [`Self::encode`] in a drawn look: what the rows `y0..y1` see, then,
+    /// once the last are drawn, the lines over the whole image and the image
+    /// shown. Each part has parameters of its own: all but the last are sent
+    /// here.
+    fn encode_look(&mut self, first: wgpu::CommandEncoder, mut params: Params, y0: u32, y1: u32) -> Option<wgpu::CommandBuffer> {
+        let unmapped = self.unmapped();
+        let (scene, d, h) = (self.bind_group.clone()?, self.drawing()?.clone(), params.size[1]);
+        self.queue.submit([first.finish()]);
+        let encoder = |r: &Self, params: &Params| {
+            r.queue.write_buffer(&r.params, 0, bytemuck::bytes_of(params));
+            r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("massif render look") })
+        };
+        let mut k = d.next_job(self.scene);
+        while unmapped && let Some(y) = d.ground_job(k) {
+            params.lens[3] = y as f32;
+            let mut e = encoder(self, &params);
+            d.encode_ground(&mut e, &scene, k, self.scene);
+            self.queue.submit([e.finish()]);
+            k += 1;
+        }
+        params.lens[3] = y0 as f32;
+        let mut e = encoder(self, &params);
+        d.encode_look(&mut e, &scene, y1.saturating_sub(y0));
+        if y1 >= h {
+            self.queue.submit([e.finish()]);
+            params.lens[3] = 0.0;
+            e = encoder(self, &params);
+            d.encode_ink(&mut e, &scene, h);
+            d.encode_show(&mut e, &scene);
+            self.drawn += 1;
+        }
+        self.frame = self.frame.wrapping_add(1);
+        Some(e.finish())
     }
 
     /// The scene sent to the graphics card and the parameters to draw it
@@ -1456,7 +1637,8 @@ impl Renderer {
         let params = Params {
             eye: [eye[0], eye[1], eye[2], tan],
             right: [basis.right.x, basis.right.y, basis.right.z, w as f32 / h as f32],
-            up: [basis.up.x, basis.up.y, basis.up.z, 2.0 * tan / h as f32],
+            // (A look measures by the pixels of an image 900 rows high, whatever this one's.)
+            up: [basis.up.x, basis.up.y, basis.up.z, 2.0 * tan / if self.look == 0 { h as f32 } else { 900.0 }],
             forward: [basis.forward.x, basis.forward.y, basis.forward.z, light.exposure],
             sun: [sun.x, sun.y, sun.z, light.sun_radius.cos()],
             sun_light: [tint[0], tint[1], tint[2], light.sky_strength],
@@ -1470,12 +1652,13 @@ impl Renderer {
             wet: [light.wetness, light.puddles, 1.0 / light.puddle_size.max(1.0), (self.pbr_layers > 0) as u8 as f32],
             size: [w, h, seed(self.frame), self.samples],
             grid: [e.width as i32, e.depth as i32, e.height(), e.sections as i32],
-            info: [self.stride(), self.pyramid.levels.len() as u32, light.bounces, coarse as u32],
+            info: [self.stride(), self.pyramid.levels.len() as u32, light.bounces, (coarse && self.look == 0) as u32],
             flags: [(self.denoising() || self.hold) as u32, light.grass_blades, light.grass_height.clamp(0.1, 1.0).to_bits(), light.view],
             tone: light.tone().params(),
-            history: [self.cap, self.fine_base, 0, 0],
+            history: [self.cap, self.fine_base, 0, (sun != light.sun_direction()) as u32],
             level_off,
             level_w,
+            place: [e.x0 * 16, e.min_y, e.z0 * 16, 0],
         };
         Some((params, state))
     }
@@ -1684,7 +1867,7 @@ impl Renderer {
             (s.width as u64 * s.height as u64 * 4 * s.depth_or_array_layers as u64) * 4 / 3
         };
         let image = self.image.as_ref().map_or(0, |i| i.size[0] as u64 * i.size[1] as u64 * PIXEL_BYTES);
-        Memory { scene, textures: textures + self.sky.bytes(), image }
+        Memory { scene, textures: textures + self.sky.bytes() + self.drawing.as_ref().map_or(0, Drawing::bytes), image }
     }
 
     /// Words of the scene's trees and voxels, and of them, those of chunks
@@ -1718,5 +1901,36 @@ mod mirror_tests {
         m.mark(0, 900_000);
         m.cpu.truncate(1000);
         m.flush(&device, &queue, 1 << 30).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    /// Decoded side by side, each pixel is what it is alone, whatever its
+    /// bits: no numbers, infinities, the sky, normals of either half.
+    #[test]
+    fn samples_are_decoded_the_same_side_by_side() {
+        let mut x = 7u32;
+        let mut words: Vec<u32> = (0..100_003 * 8).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        }).collect();
+        // Half of them as samples are: light that may be, counted.
+        for a in words.as_chunks_mut::<8>().0.iter_mut().step_by(2) {
+            for w in &mut a[..3] {
+                *w = ((*w % 4000) as f32 / 100.0).to_bits();
+            }
+            a[3] = ((a[3] % 64) as f32).to_bits();
+        }
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let (color, albedo, normal, depth) = decode(&words);
+        for (i, a) in words.as_chunks::<8>().0.iter().enumerate() {
+            let one = decode(a);
+            assert_eq!((bits(&one.0), bits(&one.1), bits(&one.2), bits(&one.3)), (bits(&color[i * 3..][..3]), bits(&albedo[i * 3..][..3]), bits(&normal[i * 3..][..3]), bits(&depth[i..=i])), "pixel {i}");
+        }
     }
 }

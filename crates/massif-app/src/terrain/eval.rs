@@ -6,11 +6,12 @@
 
 use super::shade::{self, Camera, Look, Overlay, Relief, Surface};
 use massif_terrain::compile::{Compiled, compile_in};
-use massif_terrain::engine::Engine;
+use massif_terrain::engine::{Engine, Meter};
 use massif_terrain::kernel::{Env, Grid, NoEnv};
 use massif_terrain::model::Graph;
 use massif_terrain::registry::PortKind;
 use massif_terrain::space::Space;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -41,6 +42,10 @@ pub struct ViewerLook {
     pub distance: f32,
     /// Times the automatic exaggeration.
     pub relief: f32,
+    /// How many times taller than its heights the relief is drawn before
+    /// any exaggeration: as it stands on the map in World range, 1 in Keep
+    /// proportions (see [`super::TerrainPanel::stand`]).
+    pub stand: f32,
     pub contours: bool,
     /// In 2D, arrows showing a wind (a node's Vector output) over it.
     pub wind: bool,
@@ -67,7 +72,7 @@ pub struct ViewerLook {
 
 impl Default for ViewerLook {
     fn default() -> Self {
-        Self { three_d: true, surface: Surface::Colour, sun: [315.0, 40.0], yaw: 25.0, pitch: 34.0, distance: 1.0, relief: 1.0, contours: false, wind: true, overlay: 0.85, size: [640, 400], back: [20, 20, 21], window: [0.0, 0.0, 1.0, 1.0], center: [0.5, 0.5], span: 1.0, sky: true, sides: true, resolution: 0 }
+        Self { three_d: true, surface: Surface::Colour, sun: [315.0, 40.0], yaw: 25.0, pitch: 34.0, distance: 1.0, relief: 1.0, stand: 1.0, contours: false, wind: true, overlay: 0.85, size: [640, 400], back: [20, 20, 21], window: [0.0, 0.0, 1.0, 1.0], center: [0.5, 0.5], span: 1.0, sky: true, sides: true, resolution: 0 }
     }
 }
 
@@ -123,9 +128,11 @@ pub struct Picture {
     pub kind: Option<PortKind>,
     pub ms: f64,
     /// In 3D: the relief for the graphics card's view, in place of `rgba`,
-    /// and the exaggeration it reads best at (times the look's relief).
+    /// and the exaggeration it reads best at (times the look's relief),
+    /// `stand` of it being how it stands on the map.
     pub relief: Option<Arc<crate::terrain_view::ViewData>>,
     pub auto: f32,
+    pub stand: f32,
     /// In 2D, the part of the terrain the picture shows (the look's
     /// window when it was asked for), so that it is drawn where it lies
     /// while a newer one is made.
@@ -136,6 +143,9 @@ pub struct Picture {
     /// whole run; 0 for a thumbnail.
     pub made: u32,
     pub sims: u32,
+    /// The samples of the whole terrain read for it: fewer than `made` where
+    /// the 2D viewer's window holds fewer.
+    pub read: u32,
     /// The viewer's resolution asked (0 for Auto and thumbnails): finer
     /// than `made` when this computer's memory could not give it.
     pub asked: u32,
@@ -159,8 +169,32 @@ pub struct Status {
     pub last_ms: f64,
     /// Regions of a picture made by regions: done, of how many.
     pub regions: Option<(usize, usize)>,
+    /// How far the viewer's picture under way is (of its region, when it is
+    /// made by regions).
+    pub meter: Option<Arc<Meter>>,
     pub cache_mb: f64,
     pub gpu: Option<String>,
+}
+
+impl Status {
+    /// How far the viewer's picture under way is, 0 to 1; `None` when none
+    /// is or nothing is known of it yet.
+    pub fn done(&self) -> Option<f32> {
+        let part = self.meter.as_ref()?.fraction();
+        let f = match self.regions {
+            Some((k, n)) => (k as f32 + part) / n.max(1) as f32,
+            None => part,
+        };
+        (f > 0.0).then_some(f)
+    }
+
+    /// [`Status::done`] in words, with the region: "region 3 of 36 · 7 %".
+    pub fn progress(&self) -> Option<String> {
+        let percent = self.done().map(|f| format!("{:.0} %", (f * 100.0).floor().min(99.0)));
+        let region = self.regions.map(|(k, n)| t!("region {k} of {n}", k = k + 1, n = n));
+        let said: Vec<String> = region.into_iter().chain(percent).collect();
+        (!said.is_empty()).then(|| said.join(" · "))
+    }
 }
 
 struct Shared {
@@ -247,7 +281,7 @@ fn run(shared: Arc<Shared>, engine: Arc<Engine>) {
         if shared.generation.load(Ordering::SeqCst) == u64::MAX {
             return;
         }
-        work(&shared, &engine, req);
+        massif_terrain::util::beside(|| work(&shared, &engine, req));
         let mut s = shared.status.lock().expect("lock");
         s.busy = false;
         s.since = None;
@@ -327,14 +361,16 @@ fn work(shared: &Shared, engine: &Engine, req: Request) {
             return;
         }
         let t0 = Instant::now();
-        let mut relief_x = 1.0;
+        let (mut relief_x, mut stand) = (1.0, 1.0);
         let mut window = [0.0, 0.0, 1.0, 1.0];
         let mut at = (0, 0);
+        let mut read = 0;
         let mut asked = 0;
+        let stood = |stand: f32, kind: Option<PortKind>, range: (f32, f32)| if kind.is_some_and(|k| is_field(c, k, range)) { 1.0 } else { stand };
         let (what, viewer, sharp, made) = match step {
             Step::Viewer { k, sharp } => {
                 let (slot, what, look) = req.viewers[k].clone();
-                relief_x = look.relief;
+                (relief_x, stand) = (look.relief, look.stand);
                 asked = look.resolution;
                 if !look.three_d {
                     window = look.window;
@@ -353,20 +389,26 @@ fn work(shared: &Shared, engine: &Engine, req: Request) {
                     samples /= 2;
                 }
                 at = (c.space.samples(c.space.lod_for_fine(samples)), c.space.samples(c.sim_lod()));
+                read = if window == [0.0, 0.0, 1.0, 1.0] { at.0 } else { c.space.samples(window_lod(&c.space, samples, window)) };
                 if let Some((.., p)) = made_for.iter().find(|m| m.0 == what && m.1 == look && m.2 == samples) {
                     push(Picture { viewer: Some(slot), rgba: p.rgba.clone(), relief: p.relief.clone(), what: p.what.clone(), ..*p });
                     continue;
                 }
                 shared.status.lock().expect("lock").doing = format!("{}{}", what.node, if sharp { "" } else { " (coarse)" });
                 let regions = |k: usize, n: usize| shared.status.lock().expect("lock").regions = (k < n).then_some((k, n));
-                let made = picture(engine, c, &what, samples, Some(&look), &req, &cancel, &regions);
-                shared.status.lock().expect("lock").regions = None;
+                let meter = Arc::new(Meter::default());
+                shared.status.lock().expect("lock").meter = Some(meter.clone());
+                let made = picture(engine, c, &what, samples, Some(&look), &req, &cancel, &regions, &meter);
+                {
+                    let mut s = shared.status.lock().expect("lock");
+                    (s.regions, s.meter) = (None, None);
+                }
                 if let Ok(Some((size, rgba, range, kind, relief))) = &made
                     && req.viewers.iter().skip(k + 1).any(|v| v.1 == what && v.2 == look)
                 {
                     let auto = relief.as_ref().map_or(1.0, |r| r.exaggeration / look.relief);
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    made_for.push((what.clone(), look, samples, Picture { revision, what: what.clone(), viewer: None, sharp, size: *size, rgba: rgba.clone(), range: *range, kind: *kind, ms, relief: relief.clone(), auto, window, made: at.0, sims: at.1, asked, sim_planes: sim_planes(c) }));
+                    made_for.push((what.clone(), look, samples, Picture { revision, what: what.clone(), viewer: None, sharp, size: *size, rgba: rgba.clone(), range: *range, kind: *kind, ms, relief: relief.clone(), auto, stand: stood(stand, *kind, *range), window, made: at.0, read, sims: at.1, asked, sim_planes: sim_planes(c) }));
                 }
                 (what.clone(), Some(slot), sharp, made)
             }
@@ -376,7 +418,7 @@ fn work(shared: &Shared, engine: &Engine, req: Request) {
                     continue;
                 }
                 shared.status.lock().expect("lock").doing = what.node.clone();
-                (what.clone(), None, true, picture(engine, c, &what, req.thumb_px as u32, None, &req, &cancel, &|_, _| {}))
+                (what.clone(), None, true, picture(engine, c, &what, req.thumb_px as u32, None, &req, &cancel, &|_, _| {}, &Arc::default()))
             }
         };
         match made {
@@ -384,7 +426,7 @@ fn work(shared: &Shared, engine: &Engine, req: Request) {
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 shared.status.lock().expect("lock").last_ms = ms;
                 let auto = relief.as_ref().map_or(1.0, |r| r.exaggeration / relief_x);
-                push(Picture { revision, what, viewer, sharp, size, rgba, range, kind, ms, relief, auto, window, made: at.0, sims: at.1, asked, sim_planes: sim_planes(c) });
+                push(Picture { revision, what, viewer, sharp, size, rgba, range, kind, ms, relief, auto, stand: stood(stand, kind, range), window, made: at.0, read, sims: at.1, asked, sim_planes: sim_planes(c) });
             }
             Ok(None) => {}
             Err(e) => {
@@ -479,7 +521,7 @@ pub(super) enum Reduce {
 /// at most one region's samples are held at a time. `ground` is the index
 /// in `wanted` of the heights the water stands on.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn by_regions(engine: &Engine, c: &Compiled, wanted: &[((usize, u8), Reduce)], ground: Option<usize>, lod: i8, shown: i8, cancel: &(dyn Fn() -> bool + Sync), regions: &dyn Fn(usize, usize)) -> Result<HashMap<(usize, u8), Grid>, String> {
+pub(super) fn by_regions(engine: &Engine, c: &Compiled, wanted: &[((usize, u8), Reduce)], ground: Option<usize>, lod: i8, shown: i8, cancel: &(dyn Fn() -> bool + Sync), regions: &dyn Fn(usize, usize), meter: &Arc<Meter>) -> Result<HashMap<(usize, u8), Grid>, String> {
     let f = 1usize << (shown - lod) as u32;
     let (n, m) = (c.space.samples(lod) as usize, c.space.samples(shown) as usize);
     let srcs: Vec<(usize, u8)> = wanted.iter().map(|w| w.0).collect();
@@ -495,10 +537,11 @@ pub(super) fn by_regions(engine: &Engine, c: &Compiled, wanted: &[((usize, u8), 
         if cancel() {
             return Err("cancelled".into());
         }
+        meter.reset();
         regions(k, total);
         let (x0, z0) = ((k % per) * side, (k / per) * side);
         let rect = massif_terrain::space::Rect::new(x0 as i32, z0 as i32, side.min(n - x0) as u32, side.min(n - z0) as u32);
-        let made = engine.regions(c, &srcs, lod, rect, cancel).map_err(|e| e.to_string())?;
+        let made = engine.regions_watched(c, &srcs, lod, rect, cancel, meter).map_err(|e| e.to_string())?;
         let (w, h) = (rect.w as usize, rect.h as usize);
         let cell = |i: usize| ((z0 + i / w) / f).min(m - 1) * m + ((x0 + i % w) / f).min(m - 1);
         for i in 0..w * h {
@@ -548,8 +591,50 @@ pub(super) fn by_regions(engine: &Engine, c: &Compiled, wanted: &[((usize, u8), 
     Ok(out)
 }
 
+/// The level the part `window` of a terrain is made at in 2D: as sharp as
+/// asked, the window holding at most the samples a picture keeps, so that
+/// zoomed in a terrain made finer shows its detail.
+fn window_lod(space: &Space, samples: u32, window: [f32; 4]) -> i8 {
+    let span = (window[2] - window[0]).max(window[3] - window[1]).max(1e-3);
+    space.lod_for_fine((samples as f32 / span) as u32).max(space.lod_for_fine((SHOWN_MAX as f32 / span) as u32))
+}
+
+/// Whether heights spanning `range` are not a relief (a mask kept as
+/// heights, all under the sea, all flat): shown as a field, stretched over a
+/// relief, dry, which stands on no map.
+fn is_field(c: &Compiled, kind: PortKind, range: (f32, f32)) -> bool {
+    kind == PortKind::Height && (range.1 - range.0 < 6.0 || (c.space.has_sea() && range.1 < c.space.sea_level - 1.0))
+}
+
+/// The map's water as Apply lays it on `heights` (see
+/// [`massif_terrain::world::laid_water`]), in the graph's heights; a node's
+/// own, or a part of the terrain that is no square, as it is.
+fn as_laid(c: &Compiled, whole_map: bool, heights: &Grid, water: Grid) -> Grid {
+    if !whole_map || water.rect != heights.rect || water.lod != heights.lod || water.rect.w != water.rect.h {
+        return water;
+    }
+    let (_, held) = massif_terrain::world::laid_water(&c.space, water.lod, &heights.data, &water.data, water.rect.w as usize);
+    let none = massif_core::graph::NO_WATER;
+    Grid { data: held.into_iter().map(|w| if w == none { none } else { c.space.graph_y(w) }).collect(), ..water }
+}
+
+/// The relief a 3D viewer draws of `graph`'s map over `space`, standing
+/// `stand` times taller than its heights, at a Resolution of `res` samples a
+/// side, its simulations as fine and at least at 1,024, as the panel asks.
+#[cfg(test)]
+pub(super) fn viewed_in_3d(engine: &Engine, graph: &Graph, space: Space, stand: f32, res: u32) -> Arc<crate::terrain_view::ViewData> {
+    let what = Shown { node: "out".into(), port: None };
+    let look = ViewerLook { stand, ..Default::default() };
+    let env: Arc<dyn Env> = Arc::new(massif_terrain::kernel::NoEnv);
+    let req = Request { revision: 1, graph: graph.clone(), space, sim_res: res.max(1024), env: env.clone(), thumbs: Vec::new(), thumb_px: 64, compiled: None, thumb_surface: Surface::Clay, viewers: Vec::new(), categories: Default::default(), waters: Default::default() };
+    let (c, said) = massif_terrain::compile::compile_in(graph, space, req.sim_res, env);
+    assert!(c.output("height").is_some(), "the graph gives no height: {said:?}");
+    let (.., relief) = picture(engine, &c, &what, res, Some(&look), &req, &|| false, &|_, _| {}, &Arc::default()).expect("it is made").expect("a picture");
+    relief.expect("a relief in 3D")
+}
+
 #[allow(clippy::too_many_arguments)]
-fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Option<&ViewerLook>, req: &Request, cancel: &(dyn Fn() -> bool + Sync), regions: &dyn Fn(usize, usize)) -> Result<Made, String> {
+fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Option<&ViewerLook>, req: &Request, cancel: &(dyn Fn() -> bool + Sync), regions: &dyn Fn(usize, usize), meter: &Arc<Meter>) -> Result<Made, String> {
     let (thumb_surface, cats) = (req.thumb_surface, &*req.categories);
     let n = c.node(&what.node).ok_or("no such node")?;
     let whole_map = c.nodes[n].spec.is_output() && what.port.is_none();
@@ -564,10 +649,7 @@ fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Opti
     let whole = c.space.whole(lod);
     // The samples the 2D viewer's window covers, at a level sharp for it.
     let (lod, rect) = if look.is_some_and(|l| !l.three_d) && window != [0.0, 0.0, 1.0, 1.0] {
-        let span = (window[2] - window[0]).max(window[3] - window[1]).max(1e-3);
-        // As sharp as asked, the window holding at most the samples a
-        // picture keeps: zoomed in, a terrain made finer shows its detail.
-        let lod = lod_for((samples as f32 / span) as u32).max(lod_for((SHOWN_MAX as f32 / span) as u32));
+        let lod = window_lod(&c.space, samples, window);
         let n = c.space.samples(lod) as f32;
         // Only the terrain: beyond its edges the picture shows the ground
         // of the card.
@@ -626,11 +708,11 @@ fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Opti
         }
         want(water_src, Reduce::Water);
         let ground = whole_map.then(|| c.output("height")).flatten().and_then(|g| wanted.iter().position(|w| w.0 == g));
-        made = by_regions(engine, c, &wanted, ground, full, shown, cancel, regions)?;
+        made = by_regions(engine, c, &wanted, ground, full, shown, cancel, regions, meter)?;
     }
     let eval = |s: (usize, u8)| match made.get(&s) {
         Some(g) => Ok(g.clone()),
-        None => engine.region(c, s, lod, rect, cancel).map_err(|e| e.to_string()),
+        None => engine.regions_watched(c, &[s], lod, rect, cancel, meter).map(|mut g| g.remove(0)).map_err(|e| e.to_string()),
     };
     // Geometry is drawn over the relief it stands on; a volume shows as its
     // cut under the sea's level, laid on that relief.
@@ -665,9 +747,7 @@ fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Opti
         None => None,
     };
     let range = main.range();
-    // Heights that are not a relief (a mask kept as heights, all under the
-    // sea, all flat) are shown as a field: stretched over a relief, dry.
-    let field = kind == PortKind::Height && (range.1 - range.0 < 6.0 || range.1 < sea - 1.0);
+    let field = is_field(c, kind, range);
     // The map as a whole: its colours (its Albedo, as SatMap's own preview
     // shows them), else the blocks Apply lays (its Terrain). The blocks'
     // colours, drawn instead of SatMap's, washed its deep blues out to the
@@ -734,7 +814,7 @@ fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Opti
     // No colour wired, none shown: the clay, not tints nobody asked for.
     let surface = if colors.is_none() { Surface::Clay } else { surface };
     let water = match water_src {
-        Some(w) if !field && look.is_none_or(|l| !l.three_d) => Some(eval(w)?).filter(|w| w.rect == heights.rect && w.lod == heights.lod),
+        Some(w) if !field && look.is_none_or(|l| !l.three_d) => Some(as_laid(c, whole_map, &heights, eval(w)?)).filter(|w| w.rect == heights.rect && w.lod == heights.lod),
         _ => None,
     };
     let relief = Relief { heights: &heights, colors: colors.as_ref(), sea, water: water.as_ref() };
@@ -749,7 +829,8 @@ fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Opti
     // In 3D, the relief itself, for the view the graph's viewport draws.
     if let Some(l) = look.filter(|l| l.three_d) {
         let kind = if shown_kind.is_raster() { kind } else { shown_kind };
-        let exaggeration = shade::auto_exaggeration(&heights, sea) * l.relief;
+        let stand = if field { 1.0 } else { l.stand };
+        let exaggeration = stand * shade::auto_exaggeration_standing(&heights, sea, stand) * l.relief;
         // The map's whole result: its rivers and lakes, and its layers of
         // rock over the ground, as the map will have them.
         let mut extra = Extra::default();
@@ -757,7 +838,7 @@ fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Opti
             extra.layers.push((top, bottom, None));
         }
         if whole_map && !field {
-            extra.water = c.output("water").map(eval).transpose()?;
+            extra.water = c.output("water").map(eval).transpose()?.map(|w| as_laid(c, whole_map, &heights, w));
             for k in 1..=crate::terrain_view::MAX_SLABS + 2 {
                 let out = |part: &str| c.output(&format!("level.{k}.{part}"));
                 if let (Some(top), Some(bottom)) = (out("top"), out("bottom")) {
@@ -840,9 +921,9 @@ fn picture(engine: &Engine, c: &Compiled, what: &Shown, samples: u32, look: Opti
 /// What the 3D view shows of the map's whole result besides its relief:
 /// the level of its water, and its layers of rock (top, bottom, colours).
 #[derive(Default)]
-struct Extra {
-    water: Option<Grid>,
-    layers: Vec<(Grid, Grid, Option<Grid>)>,
+pub(super) struct Extra {
+    pub water: Option<Grid>,
+    pub layers: Vec<(Grid, Grid, Option<Grid>)>,
 }
 
 /// The mesh the 3D view draws as triangles for `src`: a Mesh output, or the
@@ -890,6 +971,7 @@ fn slabs_of(layers: &[(Grid, Grid, Option<Grid>)], n: usize) -> Vec<crate::terra
             continue;
         }
         let shape: Vec<[f32; 2]> = (0..n * n)
+            .into_par_iter()
             .map(|i| {
                 let k = (i / n) * w + i % n;
                 let (t, b) = (top.data[k], bottom.data[k]);
@@ -897,6 +979,7 @@ fn slabs_of(layers: &[(Grid, Grid, Option<Grid>)], n: usize) -> Vec<crate::terra
             })
             .collect();
         let paint: Vec<[u8; 4]> = (0..n * n)
+            .into_par_iter()
             .map(|i| match colors {
                 Some(c) if c.rect.w == top.rect.w => {
                     let k = (i / n) * w + i % n;
@@ -921,12 +1004,12 @@ fn slabs_of(layers: &[(Grid, Grid, Option<Grid>)], n: usize) -> Vec<crate::terra
 }
 
 #[allow(clippy::too_many_arguments)]
-fn relief_3d(heights: &Grid, colors: Option<&Grid>, overlay: Option<Overlay>, surface: Surface, sea: f32, side: f32, exaggeration: f32, extra: &Extra) -> crate::terrain_view::ViewData {
+pub(super) fn relief_3d(heights: &Grid, colors: Option<&Grid>, overlay: Option<Overlay>, surface: Surface, sea: f32, side: f32, exaggeration: f32, extra: &Extra) -> crate::terrain_view::ViewData {
     let (w, h) = (heights.rect.w as usize, heights.rect.h as usize);
     let n = w.min(h);
     let at = |x: usize, z: usize| heights.data[z * w + x];
-    let hs: Vec<f32> = (0..n * n).map(|i| at(i % n, i / n)).collect();
-    let (lo, hi) = hs.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+    let hs: Vec<f32> = (0..n * n).into_par_iter().map(|i| at(i % n, i / n)).collect();
+    let (lo, hi) = hs.par_iter().fold(|| (f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v))).reduce(|| (f32::MAX, f32::MIN), |x, y| (x.0.min(y.0), x.1.max(y.1)));
     let spacing = side / n as f32;
     let srgb = |v: f32| {
         let v = v.clamp(0.0, 1.0);
@@ -939,6 +1022,7 @@ fn relief_3d(heights: &Grid, colors: Option<&Grid>, overlay: Option<Overlay>, su
     };
     let given = colors.filter(|_| surface == Surface::Colour);
     let mut rgb: Vec<[u8; 3]> = (0..n * n)
+        .into_par_iter()
         .map(|i| {
             let (x, z) = (i % n, i / n);
             if let Some(c) = given {
@@ -966,12 +1050,12 @@ fn relief_3d(heights: &Grid, colors: Option<&Grid>, overlay: Option<Overlay>, su
         })
         .collect();
     if let Some(o) = overlay {
-        let mask = Grid { lod: o.mask.lod, rect: massif_terrain::space::Rect { x: 0, z: 0, w: n as u32, h: n as u32 }, planes: 1, data: (0..n * n).map(|i| o.mask.data[(i / n) * o.mask.rect.w as usize + i % n]).collect() };
+        let mask = Grid { lod: o.mask.lod, rect: massif_terrain::space::Rect { x: 0, z: 0, w: n as u32, h: n as u32 }, planes: 1, data: (0..n * n).into_par_iter().map(|i| o.mask.data[(i / n) * o.mask.rect.w as usize + i % n]).collect() };
         massif_terrain::preview::overlay(&mut rgb, &mask, o.color, o.opacity);
     }
     crate::terrain_view::ViewData {
         n,
-        colors: rgb.iter().map(|c| [c[0], c[1], c[2], 255]).collect(),
+        colors: rgb.par_iter().map(|c| [c[0], c[1], c[2], 255]).collect(),
         light: crate::terrain_view::occlusion(&hs, n, spacing, exaggeration),
         heights: hs,
         size: side,
@@ -982,7 +1066,7 @@ fn relief_3d(heights: &Grid, colors: Option<&Grid>, overlay: Option<Overlay>, su
             .water
             .as_ref()
             .filter(|g| g.rect.w == heights.rect.w)
-            .map(|g| (0..n * n).map(|i| { let k = (i / n) * w + i % n; if g.data[k] > heights.data[k] + 0.01 { g.data[k] } else { -1.0e4 } }).collect())
+            .map(|g| (0..n * n).into_par_iter().map(|i| { let k = (i / n) * w + i % n; if g.data[k] > heights.data[k] + 0.01 { g.data[k] } else { -1.0e4 } }).collect())
             .unwrap_or_default(),
         coarse: Vec::new(),
         extent: None,
@@ -1296,4 +1380,44 @@ fn category_colors(ids: &Grid, table: &[[u8; 3]]) -> Grid {
 /// For callers with no map.
 pub fn no_env() -> Arc<dyn Env> {
     Arc::new(NoEnv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How long the interface waits for the shared threads, which it draws
+    /// with, while the viewer's terrain is made: on them, as it was, and
+    /// beside them. Run with MASSIF_PERF=1.
+    #[test]
+    fn the_interface_waits_little_while_the_viewer_is_made() {
+        use rayon::prelude::*;
+        if std::env::var_os("MASSIF_PERF").is_none() {
+            return;
+        }
+        let graph = Graph::from_json(r#"{ "version": 3, "terrain": { "size": 4096, "seed": 5 }, "nodes": { "r": { "type": "mountain.full_range" }, "e": { "type": "erosion.micro@3", "inputs": { "in": "r" } } } }"#).expect("a graph");
+        let space = Space::new(graph.terrain.size);
+        let what = Shown { node: "e".to_owned(), port: None };
+        let waits = |own: bool| {
+            let engine = Arc::new(Engine::new(Default::default()));
+            let shared = Arc::new(Shared { job: Mutex::new(None), wake: Condvar::new(), done: Mutex::default(), status: Mutex::default(), generation: AtomicU64::new(1), repaint: Mutex::new(None) });
+            let viewers = vec![(0, what.clone(), ViewerLook { resolution: 2048, ..Default::default() })];
+            let req = Request { revision: 1, graph: graph.clone(), space, sim_res: 2048, env: no_env(), thumbs: Vec::new(), thumb_px: THUMB_PX, compiled: None, thumb_surface: Surface::Colour, viewers, categories: Default::default(), waters: Default::default() };
+            let t0 = Instant::now();
+            let made = std::thread::spawn(move || if own { massif_terrain::util::beside(|| work(&shared, &engine, req)) } else { work(&shared, &engine, req) });
+            let (mut worst, mut sum, mut frames) = (0.0f64, 0.0, 0);
+            while !made.is_finished() {
+                let t = Instant::now();
+                // What a frame's work may be: a little, on every core.
+                std::hint::black_box((0..256u32).into_par_iter().map(|k| (0..4000u32).fold(k, |a, b| a.wrapping_mul(31).wrapping_add(b))).max());
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                (worst, sum, frames) = (worst.max(ms), sum + ms, frames + 1);
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            made.join().expect("made");
+            eprintln!("{}: made in {:.2} s; a frame's work took {:.1} ms on average, {worst:.1} ms at most ({frames} frames)", if own { "beside" } else { "shared" }, t0.elapsed().as_secs_f64(), sum / f64::from(frames.max(1)));
+        };
+        waits(false);
+        waits(true);
+    }
 }

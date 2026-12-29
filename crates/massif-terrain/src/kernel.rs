@@ -31,7 +31,7 @@ pub struct Ctx<'a> {
     pub stats: &'a [Option<Stats>],
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     /// The geometry feeding input `k`, when it is connected.
     pub fn geo(&self, k: usize) -> Option<&Geo> {
         self.geos.get(k).and_then(Option::as_deref)
@@ -41,10 +41,14 @@ impl Ctx<'_> {
     /// there, or its value.
     #[inline]
     pub fn num_at(&self, name: &str, k: usize) -> f32 {
-        match self.params.spec().param(name).and_then(|(i, _)| self.driven.get(i).copied().flatten()) {
-            Some(field) => field[k],
-            None => self.params.f(name),
-        }
+        self.num(name).at(k)
+    }
+
+    /// Number setting `name` over `rect`, looked up once for all its
+    /// samples.
+    #[inline]
+    pub fn num(&self, name: &str) -> Num<'a> {
+        Num { field: self.params.spec().param(name).and_then(|(i, _)| self.driven.get(i).copied().flatten()), value: self.params.f(name) }
     }
 
     /// The field driving setting `name`, when one does.
@@ -61,6 +65,24 @@ impl Ctx<'_> {
     pub fn world(&self, i: i32, j: i32) -> (f64, f64) {
         let s = self.spacing();
         (i as f64 * s, j as f64 * s)
+    }
+}
+
+/// A number setting over a kernel's samples ([`Ctx::num`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Num<'a> {
+    field: Option<&'a [f32]>,
+    value: f32,
+}
+
+impl Num<'_> {
+    /// At sample `k`: the field driving it there, or its value.
+    #[inline(always)]
+    pub fn at(&self, k: usize) -> f32 {
+        match self.field {
+            Some(field) => field[k],
+            None => self.value,
+        }
     }
 }
 
@@ -282,6 +304,13 @@ pub type GeometryFn = fn(&Ctx, &[Option<&Grid>], &(dyn Fn() -> bool + Sync)) -> 
 /// `out` has one plane set per output, the geometry ones left empty.
 pub type RasterizeFn = fn(&Ctx, &[Arc<Geo>], &mut [Vec<f32>]);
 
+/// The rivers of the whole terrain, from the raster inputs over it at
+/// `ctx.lod`, the simulations' level; `None` when cancelled.
+pub type TraceFn = fn(&Ctx, &[Option<&Grid>], &(dyn Fn() -> bool + Sync)) -> Option<massif_core::hydro::shape::Net>;
+/// Fills the outputs at the samples `ctx.rect` of `ctx.lod` from the rivers
+/// and the raster inputs there, a halo around them.
+pub type LayFn = fn(&Ctx, &massif_core::hydro::lay::Bed, &[Option<&Grid>], &mut [Vec<f32>]);
+
 /// Blocks a side of a brick of a volume.
 pub const BRICK: i32 = 16;
 
@@ -374,22 +403,71 @@ pub enum MapLayer {
     Painted(u32),
 }
 
+/// What a Map node gives past the map's own ground: where a map longer than
+/// wide leaves the square of its terrain, and where it has no tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beyond {
+    /// Flat ground at the graph's sea level, dry.
+    Flat,
+    /// The column of the map nearest to it: its ground, water, terrain and
+    /// biome go on, with no step at the map's edge.
+    Edge,
+}
+
+/// What [`Env::read_map_planes`] fills, a sample each of `rect`, row by row.
+pub struct MapPlanes<'a> {
+    pub height: &'a mut [f32],
+    pub water: &'a mut [f32],
+    pub terrain: &'a mut [f32],
+    pub biome: &'a mut [f32],
+    /// A layer painted, by the number [`Env::painted_id`] gives its name.
+    pub painted: Option<(u32, &'a mut [f32])>,
+}
+
 /// A decoded image, as file inputs read it: rows from the north,
 /// `channels` values per pixel, each from 0 to 1 (or as stored, for
 /// floating-point images).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
     pub channels: u8,
     pub data: Vec<f32>,
+    /// The file's own values 0 and 1 stand for, where `data` was fitted
+    /// from its lowest to its highest (an OpenEXR).
+    pub fitted: Option<[f32; 2]>,
+    /// The lowest and highest brightness of `data`, once asked for.
+    pub extent: std::sync::OnceLock<[f32; 2]>,
+}
+
+impl Image {
+    /// The lowest and highest brightness of its pixels.
+    pub fn extent(&self) -> [f32; 2] {
+        *self.extent.get_or_init(|| match self.channels {
+            0..=2 => massif_core::heightmap::lowest_highest(&self.data),
+            n => massif_core::heightmap::lowest_highest(&self.data.chunks_exact(n as usize).map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).collect::<Vec<f32>>()),
+        })
+    }
+
+    /// `v`, a value of `data`, as the file holds it.
+    pub fn own(&self, v: f32) -> f32 {
+        self.fitted.map_or(v, |[lo, hi]| lo + (hi - lo) * v)
+    }
+
+    /// Whether the file holds heights (or other measures) rather than
+    /// fractions, 0 for black and 1 for white.
+    pub fn measures(&self) -> bool {
+        self.fitted.is_some_and(|r| !massif_core::heightmap::fractions(r))
+    }
 }
 
 /// The world outside the graph, as the host (the app, a test) gives it.
 /// Every method has a default: a graph evaluated with [`NoEnv`] has no map
 /// and no files.
 pub trait Env: Send + Sync {
-    /// Changes whenever the map changes.
+    /// Changes whenever the map changes; 0 when there is none to read, and
+    /// for no map: what a graph made without a map is kept apart from what
+    /// it makes of one.
     fn map_revision(&self) -> u64 {
         0
     }
@@ -399,6 +477,25 @@ pub trait Env: Send + Sync {
     fn read_map(&self, layer: MapLayer, space: &Space, lod: i8, rect: Rect, out: &mut [f32]) -> bool {
         let _ = (layer, space, lod, rect, out);
         false
+    }
+
+    /// The map's ground, water, terrains, biomes and one painted layer over
+    /// `rect` at `lod`, read together (each as [`Env::read_map`] gives it),
+    /// `beyond` where the map has no ground; `false` when there is no map.
+    fn read_map_planes(&self, space: &Space, lod: i8, rect: Rect, beyond: Beyond, out: MapPlanes) -> bool {
+        let _ = beyond;
+        if !self.read_map(MapLayer::Height, space, lod, rect, out.height) {
+            return false;
+        }
+        if !self.read_map(MapLayer::Water, space, lod, rect, out.water) {
+            out.water.copy_from_slice(out.height);
+        }
+        for (layer, plane) in [(MapLayer::Terrain, out.terrain), (MapLayer::Biome, out.biome)].into_iter().chain(out.painted.map(|(id, plane)| (MapLayer::Painted(id), plane))) {
+            if !self.read_map(layer, space, lod, rect, plane) {
+                plane.fill(0.0);
+            }
+        }
+        true
     }
 
     /// Changes whenever the file at `path` changes.

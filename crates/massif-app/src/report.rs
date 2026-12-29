@@ -391,6 +391,7 @@ pub fn parts(inputs: &Inputs, recording: Option<&crate::perf::Recording>, map: O
             ("startup.log", tn!("What Massif did as it started, and any error since")),
             ("startup.previous.log", tn!("The same for the start before")),
             ("graphics.txt", tn!("Graphics APIs set aside on this computer")),
+            ("update.log", tn!("What the last updates of Massif did")),
         ] {
             if let Ok(bytes) = std::fs::read(dir.join(file)) {
                 out.push(text(file, about, &String::from_utf8_lossy(&bytes)));
@@ -559,7 +560,7 @@ pub fn save(path: &Path, parts: &[Part]) -> std::io::Result<()> {
         f.into_inner().map_err(|e| e.into_error())?.sync_all()
     })();
     match result {
-        Ok(()) => std::fs::rename(&tmp, path),
+        Ok(()) => massif_core::atomic::replace(&tmp, path),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)

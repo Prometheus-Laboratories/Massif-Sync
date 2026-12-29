@@ -30,9 +30,6 @@ const UPLOAD_BUDGET: Duration = Duration::from_millis(6);
 const STILL_AFTER: f64 = 0.2;
 /// Samples a pixel the image stops at.
 const MOST_SAMPLES: u32 = 2048;
-/// How often the view's image is made again in its style while samples
-/// add up (see `massif_render::style`).
-const STYLE_EVERY: Duration = Duration::from_millis(250);
 
 /// The sizes a still is saved at: the view's, or one of the usual ones.
 const STILL_SIZES: [(&str, Option<[u32; 2]>); 4] = [(tn!("The view's"), None), ("HD", Some([1920, 1080])), ("4K", Some([3840, 2160])), ("8K", Some([7680, 4320]))];
@@ -57,11 +54,44 @@ struct Still {
     started: Instant,
 }
 
+impl Still {
+    /// As its style draws it: all but Natural are the renderer's own images,
+    /// clean after a few samples; an EXR has the light as traced whatever
+    /// the style.
+    fn ready(mut self) -> Self {
+        if massif_render::style::drawn(self.style) {
+            if self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr")) {
+                self.style = massif_render::style::NATURAL;
+            } else {
+                self.samples = self.samples.min(massif_render::LOOK_SAMPLES);
+                self.denoise = false;
+            }
+        }
+        self
+    }
+}
+
 /// What a frame of an animation gives its writer: the samples to denoise
 /// (Open Image Denoise, on the writer's thread), or the image.
 enum FrameData {
     Samples(massif_render::gpu::Samples),
     Image(u32, u32, Vec<u8>),
+}
+
+/// Frames of an animation drawn and not written yet, at most: past them
+/// the next is not drawn, and the interface goes on, until the writer has
+/// caught up.
+const FRAMES_WAITING: u32 = 3;
+
+/// The memory those frames may take. A frame of 3840 × 2160 is 330 MB of
+/// samples and one of 7680 × 4320 1.3 GB: they wait one at a time, the next
+/// still drawn while it is written.
+const WAITING_BYTES: u64 = 512 << 20;
+
+/// How many frames of `size` may wait for the writer.
+fn frames_waiting(size: [u32; 2]) -> u32 {
+    let frame = size[0] as u64 * size[1] as u64 * massif_render::gpu::Samples::PIXEL;
+    (WAITING_BYTES / frame.max(1)).clamp(1, FRAMES_WAITING as u64) as u32
 }
 
 /// An animation being drawn along the Timeline's camera path, a still a
@@ -79,7 +109,7 @@ struct Movie {
     style: u32,
     light: Light,
     time: Time,
-    tx: Option<std::sync::mpsc::SyncSender<(u32, FrameData)>>,
+    tx: Option<std::sync::mpsc::Sender<(u32, FrameData)>>,
     written: Arc<std::sync::atomic::AtomicU32>,
     result: Receiver<Result<String, String>>,
     /// Closed before its last frame, as its map was left (`true`) or the
@@ -100,7 +130,13 @@ impl Movie {
         apply_tracks(&self.anim, t, &mut light, &mut time);
         light.time = t;
         let camera = Orbit::between(pose.eye, pose.target).camera(pose.fov.clamp(10.0, 100.0));
-        Some(Still { path: PathBuf::new(), size: self.size, samples: self.samples, camera, light, denoise: self.denoise, style: self.style, row: 0, started: Instant::now() })
+        Some(Still { path: PathBuf::new(), size: self.size, samples: self.samples, camera, light, denoise: self.denoise, style: self.style, row: 0, started: Instant::now() }.ready())
+    }
+
+    /// Whether the writer has room for another frame: at most
+    /// [`frames_waiting`] wait for it, each as large as the image.
+    fn room(&self) -> bool {
+        self.frame - self.first < self.written.load(std::sync::atomic::Ordering::Relaxed) + frames_waiting(self.size)
     }
 
     /// Frames drawn and written so far, of those to draw this time.
@@ -147,6 +183,15 @@ fn preset(k: usize, light: &mut Light, time: &mut Time, sea: f32, valley: f32) {
     light.set_time(time.hour, time.day, time.latitude, time.north);
 }
 
+/// How far ahead a keyframe kept, or the camera left, by a player looks.
+const WALK_AHEAD: f64 = 16.0;
+/// Seconds between the keyframes a player keeps one after the other.
+const WALK_KEYS: f32 = 3.0;
+/// Walking in Rendered, the traced image comes back over the quick one once
+/// it has this many samples, in this long.
+const TRACED_AT: u32 = 4;
+const TRACED_IN: f32 = 0.25;
+
 /// The camera of the Render side: turning about a point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Orbit {
@@ -192,15 +237,6 @@ impl Orbit {
         let right = glam::DVec3::new(b.right.x as f64, b.right.y as f64, b.right.z as f64);
         let v = glam::DQuat::from_axis_angle(right, dpitch as f64) * v;
         *self = Orbit::from_eye([pivot[0] + v.x, pivot[1] + v.y, pivot[2] + v.z], yaw, pitch, self.distance);
-    }
-
-    /// Closer to `point` (or farther) by `factor` of the way, the view's
-    /// direction kept: Blender's "Zoom to Mouse Position", `point` the
-    /// surface under the pointer, so that it stays under it.
-    fn zoom_toward(&mut self, point: [f64; 3], factor: f64) {
-        let eye = self.eye();
-        let eye = [point[0] + (eye[0] - point[0]) * factor, point[1] + (eye[1] - point[1]) * factor, point[2] + (eye[2] - point[2]) * factor];
-        *self = Orbit::from_eye(eye, self.yaw, self.pitch, (self.distance * factor).max(0.5));
     }
 
     /// The eye and the ray through the point `at` of `view`.
@@ -264,6 +300,9 @@ struct Playback {
 }
 
 pub struct RenderSide {
+    /// The writer of the animations waits while this is set (tests).
+    #[cfg(test)]
+    pub hold_writer: Arc<std::sync::atomic::AtomicBool>,
     scene: Option<Scene>,
     /// The scene around where the camera went, built in the background
     /// while the one shown stays: it takes its place once whole.
@@ -302,13 +341,6 @@ pub struct RenderSide {
     /// The style the image is given (see `massif_render::style`): the
     /// view's, the stills' and the animations' saved.
     style: u32,
-    /// The style's passes on the graphics card; the view's image in the
-    /// style (its texture and size); the renderer's count of drawings and
-    /// the style it was made from, and when.
-    stylizer: Option<massif_render::style::Stylizer>,
-    styled: Option<(wgpu::Texture, [u32; 2])>,
-    styled_from: Option<(u64, u32)>,
-    styled_at: Option<Instant>,
     /// Open Image Denoise on the view: the image it is working on (the
     /// renderer's round of samples), the round last seen, the samples last
     /// denoised, and whether its image is the one shown.
@@ -332,14 +364,18 @@ pub struct RenderSide {
     movie_saved: Option<Result<String, String>>,
     writing: Option<Receiver<Result<String, String>>>,
     saved: Option<Result<String, String>>,
-    /// The size the image's texture was shown at, and in which style.
+    /// The size the image's texture was shown at.
     texture_size: [u32; 2],
-    texture_style: u32,
     /// The size of the view, in pixels, when it was last drawn.
     view_px: [u32; 2],
     /// The area the view was drawn in, and in which pass: only one area
     /// draws it a pass, the others say where it is.
     drawn: Option<(u64, u64)>,
+    /// When it was last drawn (the interface's time); the map and the
+    /// dimension of the scene given back since (see `rest_if_hidden`): made
+    /// again as it was, camera and light, when the view comes back.
+    drawn_at: f64,
+    rested: Option<(u64, usize)>,
     playback: Playback,
     /// How fast W A S D walk, times the distance ahead (the wheel, while
     /// walking); the keys held, by their places; the point a drag turns
@@ -364,10 +400,15 @@ pub struct RenderSide {
     /// are taken from.
     /// The next click in the Render Viewport sets the focus distance.
     pick_focus: bool,
-    focus_here: bool,
     /// Preview: the 3D view's quick image of the same camera and sun (see
     /// [`crate::view3d::Drive`]), with tools of its own that do nothing.
     preview: Option<Box<(crate::view3d::View3d, crate::tools::ToolState)>>,
+    /// Walking in Rendered: how much of the traced image shows over the
+    /// quick one.
+    traced_shown: f32,
+    /// Walking, traced all the same, to time it.
+    #[cfg(test)]
+    pub walk_traced: bool,
 }
 
 impl Default for RenderSide {
@@ -376,6 +417,8 @@ impl Default for RenderSide {
         let time = Time::default();
         light.set_time(time.hour, time.day, time.latitude, time.north);
         Self {
+            #[cfg(test)]
+            hold_writer: Default::default(),
             scene: None,
             next_scene: None,
             scenes_made: 0,
@@ -397,11 +440,6 @@ impl Default for RenderSide {
             still_exr: false,
             still_folder: None,
             style: massif_render::style::NATURAL,
-            stylizer: None,
-            styled: None,
-            styled_from: None,
-            styled_at: None,
-            texture_style: massif_render::style::NATURAL,
             intel: None,
             round: 0,
             intel_at: 0,
@@ -420,6 +458,8 @@ impl Default for RenderSide {
             view_px: [0; 2],
             drawn: None,
             playback: Playback::default(),
+            drawn_at: 0.0,
+            rested: None,
             steered: None,
             minimap: None,
             minimap_job: None,
@@ -429,8 +469,10 @@ impl Default for RenderSide {
             timeline_pass: 0,
             most_samples: MOST_SAMPLES,
             pick_focus: false,
-            focus_here: false,
             preview: None,
+            traced_shown: 0.0,
+            #[cfg(test)]
+            walk_traced: false,
         }
     }
 }
@@ -594,6 +636,12 @@ impl RenderSide {
         self.scene.as_ref().map_or(0, |s| s.renderer.samples)
     }
 
+    /// The drawn look the image is in, once its passes are made (tests).
+    #[cfg(test)]
+    pub fn look(&self) -> u32 {
+        self.scene.as_ref().map_or(0, |s| s.renderer.look())
+    }
+
     /// Forget the scene, the camera kept: it is built afresh (tests).
     #[cfg(test)]
     pub fn rebuild(&mut self) {
@@ -627,18 +675,13 @@ impl RenderSide {
         self.scene.as_ref().and_then(|s| s.renderer.surface(x, z)).unwrap_or(0.0)
     }
 
-    /// The view's image in its style, as shown (tests).
+    /// Put the style on, Natural for one that is gone (tests, as the
+    /// setting does).
     #[cfg(test)]
-    pub fn styled_image(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let scene = self.scene.as_ref()?;
-        let (device, queue) = scene.renderer.gpu();
-        massif_render::gpu::read_texture(device, queue, &self.styled.as_ref()?.0)
-    }
-
-    /// Put the style on (tests, as the setting does).
-    #[cfg(test)]
-    pub fn set_style(&mut self, style: u32) {
-        self.style = style;
+    pub fn set_style(&mut self, doc: &mut Document, style: u32) {
+        let ink = massif_render::style::ink(style);
+        doc.world.meta.render_style = massif_core::world::RenderStyle { style: style & 0xff, monochrome: ink != 0, ink };
+        self.style = style_of(doc);
     }
 
     /// Draw the map's animation now into `target`, without asking where
@@ -655,6 +698,13 @@ impl RenderSide {
     #[cfg(test)]
     pub fn movie_state(&self) -> (bool, Option<&Result<String, String>>) {
         (self.movie.is_some(), self.movie_saved.as_ref())
+    }
+
+    /// The frames of the animation under way given to its writer, and those
+    /// written (tests).
+    #[cfg(test)]
+    pub fn movie_frames(&self) -> (u32, u32) {
+        self.movie.as_ref().map_or((0, 0), |m| (m.frame - m.first, m.progress().0))
     }
 
     /// Where a still of `size` is saved: under a free name in the folder
@@ -678,8 +728,14 @@ impl RenderSide {
     pub fn save_still(&mut self, path: PathBuf, size: [u32; 2], samples: u32) {
         let fov = self.fov;
         if let Some(orbit) = self.shot() {
-            self.still = Some(Still { path, size, samples, camera: orbit.camera(fov), light: self.light, denoise: self.still_denoise, style: self.style, row: 0, started: Instant::now() });
+            self.still = Some(Still { path, size, samples, camera: orbit.camera(fov), light: self.light, denoise: self.still_denoise, style: self.style, row: 0, started: Instant::now() }.ready());
         }
+    }
+
+    /// Give up the still being drawn (tests).
+    #[cfg(test)]
+    pub fn drop_still(&mut self) {
+        self.still = None;
     }
 
     /// Whether a still is being drawn or written.
@@ -800,6 +856,13 @@ impl RenderSide {
         self.orbit = Some(Orbit { target, yaw, pitch, distance });
     }
 
+    /// The view's camera and the fog's height (tests).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn camera_and_fog(&self) -> (Option<([f64; 3], f32, f32, f64)>, f32) {
+        (self.orbit.map(|o| (o.target, o.yaw, o.pitch, o.distance)), self.light.fog_height)
+    }
+
     /// Tiles the map changed in: built again when the side is shown.
     pub fn invalidate(&mut self, tiles: &[TilePos]) {
         if self.scene.is_some() {
@@ -815,7 +878,12 @@ impl RenderSide {
 
     /// The camera and the sun now, as a keyframe holds them.
     fn pose(&self) -> Option<Pose> {
-        let orbit = self.shot()?;
+        let mut orbit = self.shot()?;
+        // (A player's eyes look a block ahead: the path from a key to the
+        // next turns better about a point farther off.)
+        if orbit.distance < WALK_AHEAD && self.walking() {
+            orbit = Orbit::from_eye(orbit.eye(), orbit.yaw, orbit.pitch, WALK_AHEAD);
+        }
         Some(Pose { eye: orbit.camera(self.fov).eye, target: orbit.target, fov: self.fov, hour: self.time.hour })
     }
 
@@ -835,7 +903,10 @@ impl RenderSide {
     /// or Rendered (the path tracer's), kept with the project.
     pub fn header(&mut self, ui: &mut Ui, doc: &mut Document) {
         let traced = doc.world.meta.render_traced;
-        if let Some(k) = crate::widgets::button_group(ui, "render viewport shading", &[tr!("Preview"), tr!("Rendered")], &[!traced, traced]) {
+        // (Not while a still or an animation is drawn: the view is theirs.)
+        let player = self.still.is_none() && self.movie.is_none() && self.preview.is_some();
+        let kept = if player { ui.spacing().item_spacing.x + crate::panels::player_width(ui, true) + 1.0 } else { 0.0 };
+        if let Some(k) = crate::header_fit::choice(ui, "render viewport shading", &[tr!("Preview"), tr!("Rendered")], traced as usize, kept) {
             let want = k == 1;
             if want != traced {
                 doc.world.meta.render_traced = want;
@@ -848,6 +919,46 @@ impl RenderSide {
                 }
             }
         }
+        if player && let Some(p) = &mut self.preview {
+            let narrow = ui.available_width() < crate::panels::player_width(ui, false) + 1.0;
+            crate::panels::player_chip(ui, &mut p.0.play, narrow);
+        }
+    }
+
+    /// Whether someone walks in the viewport (Player).
+    pub fn walking(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.0.walking())
+    }
+
+    /// The player's view holding the mouse: see [`crate::view3d::View3d`].
+    pub fn pin_pointer(&mut self, input: &mut egui::RawInput) {
+        if let Some(p) = &mut self.preview {
+            p.0.pin_pointer(input);
+        }
+    }
+
+    /// The mouse given back when the viewport is not drawn, or draws a still.
+    pub fn release_if_hidden(&mut self, ctx: &egui::Context) {
+        if let Some(p) = &mut self.preview {
+            p.0.release_if_hidden(ctx);
+        }
+    }
+
+    /// Whether the traced image alone shows, walking (tests).
+    #[cfg(test)]
+    pub fn traced_whole(&self) -> bool {
+        self.traced_shown >= 1.0
+    }
+
+    /// The view one moves in, in the viewport (tests).
+    #[cfg(test)]
+    pub fn walk_view(&self) -> Option<&crate::view3d::View3d> {
+        self.preview.as_ref().map(|p| &p.0)
+    }
+
+    #[cfg(test)]
+    pub fn walk_view_mut(&mut self) -> Option<&mut crate::view3d::View3d> {
+        self.preview.as_mut().map(|p| &mut p.0)
     }
 
     /// Whether the viewport shows the 3D view's quick image (Preview).
@@ -860,6 +971,52 @@ impl RenderSide {
     #[cfg(test)]
     pub fn preview_building(&self) -> bool {
         self.preview.as_ref().is_some_and(|p| p.0.pending() > 0 || p.0.building())
+    }
+
+    /// The Preview no longer shown stops building, and after a while gives
+    /// back its memory, as the other 3D views do.
+    pub fn rest_if_hidden(&mut self, ctx: &egui::Context, recording: bool) {
+        if let Some(p) = &mut self.preview {
+            p.0.rest_if_hidden(ctx);
+        }
+        // The path tracer's scene too, unless an image or an animation is
+        // being drawn or written, the Timeline plays, or the app's
+        // performance is being recorded.
+        let shown = self.drawn.is_some_and(|(p, _)| p + 1 >= ctx.cumulative_pass_nr());
+        let busy = self.still.is_some() || self.movie.is_some() || self.writing.is_some() || self.playback.playing || recording;
+        if let Some(s) = self.scene.as_ref().filter(|_| !shown && !busy)
+            && crate::view3d::rested(ctx, self.drawn_at, crate::view3d::SCENE_RELEASE)
+        {
+            log::info!("render out of sight: its scene of {} tiles given back", s.built.len());
+            self.rested = Some((s.generation, s.dim));
+            (self.scene, self.next_scene) = (None, None);
+            self.dirty.clear();
+            crate::memory::freed();
+        }
+    }
+
+    /// What the Preview holds on the graphics card, in bytes (tests).
+    #[cfg(test)]
+    pub fn preview_bytes(&self) -> u64 {
+        self.preview.as_ref().map_or(0, |p| p.0.gpu_bytes())
+    }
+
+    /// What the scene shown holds on the graphics card (tests).
+    #[cfg(test)]
+    pub fn memory(&self) -> Option<massif_render::Memory> {
+        self.scene.as_ref().map(|s| s.renderer.memory())
+    }
+
+    /// Whether the graphics card can draw an image of `size` (tests).
+    #[cfg(test)]
+    pub fn fits(&self, size: [u32; 2]) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.renderer.fits(size[0], size[1]))
+    }
+
+    /// The row the still being drawn is at (tests).
+    #[cfg(test)]
+    pub fn still_row(&self) -> Option<u32> {
+        self.still.as_ref().map(|s| s.row)
     }
 
     /// The tiles edited reach the Preview too.
@@ -894,6 +1051,7 @@ impl RenderSide {
     }
 
     pub fn viewport_ui(&mut self, ui: &mut Ui, area: u64, frame: &eframe::Frame, doc: &mut Document, catalogue: Option<Arc<massif_assets::Catalogue>>) {
+        self.style = style_of(doc);
         let pal = Palette::of(ui);
         let view = ui.available_rect_before_wrap();
         ui.painter().rect_filled(view, 0.0, pal.canvas);
@@ -903,12 +1061,26 @@ impl RenderSide {
             return;
         }
         self.drawn = Some((pass, area));
+        self.drawn_at = ui.input(|i| i.time);
         let Some(render_state) = frame.wgpu_render_state() else {
             ui.painter().text(view.center(), Align2::CENTER_CENTER, tr!("Rendering needs the wgpu renderer"), FontId::proportional(13.0), pal.weak);
             return;
         };
+        if crate::startup::no_render() {
+            ui.painter().text(view.center(), Align2::CENTER_CENTER, tr!("Render is not available on this graphics card: it needs Vulkan, or DirectX 12 with shader model 6"), FontId::proportional(13.0), pal.weak);
+            return;
+        }
         let (device, queue) = (&render_state.device, &render_state.queue);
         let cat_key = catalogue.as_ref().map(|c| Arc::as_ptr(c) as usize);
+        // Massif Preview: a shader saved in its folder, the scene made again
+        // with it, seen from where it was.
+        if massif_render::shaders::live() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            if massif_render::shaders::changed() {
+                self.stop_drawing(false);
+                (self.scene, self.next_scene) = (None, None);
+            }
+        }
         // A new map (or the game's textures read since): a new scene. What
         // is being drawn of the map left stops there.
         if let Some(s) = self.scene.as_ref().filter(|s| s.generation != doc.generation || s.catalogue != cat_key || s.dim != doc.dim) {
@@ -917,6 +1089,11 @@ impl RenderSide {
             self.scene = None;
             self.orbit = None;
             self.steered = None;
+            self.playback = Playback::default();
+        }
+        // The same after its scene was given back while it was out of sight.
+        if self.rested.is_some_and(|r| r != (doc.generation, doc.dim)) {
+            (self.rested, self.orbit, self.steered) = (None, None, None);
             self.playback = Playback::default();
         }
         // The camera where it was left in the project: its place, its way
@@ -986,6 +1163,9 @@ impl RenderSide {
             ui.ctx().request_repaint();
             if next.builder.is_none() {
                 self.scene = self.next_scene.take();
+                if let Some(still) = &mut self.still {
+                    still.row = 0;
+                }
                 self.last = None;
                 self.texture_size = [0; 2];
             }
@@ -1014,7 +1194,9 @@ impl RenderSide {
                 return;
             };
             // A map with a camera path opens where it starts.
-            if let Some(pose) = doc.world.meta.animation.as_ref().and_then(|a| a.sample(0.0)) {
+            let again = self.rested.take().is_some();
+            if !again
+                && let Some(pose) = doc.world.meta.animation.as_ref().and_then(|a| a.sample(0.0)) {
                 self.put(&pose);
                 self.playback.applied = Some(0.0);
             }
@@ -1036,9 +1218,11 @@ impl RenderSide {
             // A new renderer, a new image: shown from it even at the same size.
             self.texture_size = [0; 2];
             // The fog and the clouds where they belong on this map.
-            let sea = doc.world.meta.sea_level as f32;
-            self.light.fog_height = sea + 8.0;
-            self.light.cloud_height = sea + 1200.0;
+            if !again {
+                let sea = doc.world.meta.sea_level as f32;
+                self.light.fog_height = sea + 8.0;
+                self.light.cloud_height = sea + 1200.0;
+            }
         }
         let scene = self.scene.as_mut().expect("made above");
         scene.renderer.sea_level = doc.world.meta.sea_level as f64;
@@ -1123,7 +1307,6 @@ impl RenderSide {
             let (eye, dir) = orbit.ray(fov, view, at);
             (eye, dir, renderer.pick(eye, dir, 60000.0))
         };
-        let point_at = |eye: [f64; 3], dir: [f64; 3], t: f64| [eye[0] + dir[0] * t, eye[1] + dir[1] * t, eye[2] + dir[2] * t];
         // The mouse, the keys and the wheel move the camera as in the 3D
         // View: its view, drawn (Preview) or not (Rendered), steers it
         // below. Here, the numeric pad's views.
@@ -1133,8 +1316,7 @@ impl RenderSide {
             use egui::Key;
             // The numeric pad's views, as Blender's: 1 from the front, 3
             // from the right, 7 from above (Ctrl: the other side), about
-            // the point looked at; . in close on the point under the
-            // pointer.
+            // the point looked at.
             ui.input_mut(|i| {
                 use egui::Modifiers;
                 let view_at = |i: &mut egui::InputState, key: Key| {
@@ -1155,31 +1337,16 @@ impl RenderSide {
                 if let Some(below) = view_at(i, Key::Num7) {
                     *orbit = Orbit { pitch: if below { 1.55 } else { -1.55 }, ..*orbit };
                 }
-                if i.consume_key(Modifiers::NONE, Key::Period) {
-                    self.focus_here = true;
-                }
             });
-        }
-        let focus = std::mem::take(&mut self.focus_here);
-        if focus
-            && let Some(at) = pointer
-        {
-            // In close on the point there, half the way.
-            match under(orbit, at) {
-                (eye, dir, Some(t)) => {
-                    let point = point_at(eye, dir, t);
-                    *orbit = Orbit::between(eye, point);
-                    orbit.zoom_toward(point, 0.5);
-                }
-                _ => *orbit = framing(&map, reach, doc.world.meta.sea_level as f64),
-            }
         }
         if std::mem::take(&mut self.playback.frame_all) {
             *orbit = framing(&map, reach, doc.world.meta.sea_level as f64);
         }
-        // Shift-click, or a click once Pick is pressed: in focus there.
+        // Shift-click (walking, Shift sneaks), or a click once Pick is
+        // pressed: in focus there.
+        let walking = self.preview.as_ref().is_some_and(|p| p.0.walking());
         if over
-            && (mods.shift || self.pick_focus)
+            && ((mods.shift && !walking) || self.pick_focus)
             && ui.input(|i| i.pointer.primary_clicked())
             && let Some(at) = pointer
             && let (_, dir, Some(t)) = under(orbit, at)
@@ -1207,37 +1374,29 @@ impl RenderSide {
         self.view_px = [(view.width() * ppp).round().max(1.0) as u32, (view.height() * ppp).round().max(1.0) as u32];
         let wanted = self.still.as_ref().map_or(px, |s| s.size);
         scene.renderer.resize(wanted[0], wanted[1]);
-        // Shown in its style, but for a still being drawn (its bands as
-        // they come): the style's image, the size of the renderer's.
-        let style = if self.still.is_some() { massif_render::style::NATURAL } else { self.style };
-        let size = scene.renderer.size().unwrap_or(wanted);
-        if style != massif_render::style::NATURAL && self.styled.as_ref().is_none_or(|s| s.1 != size) {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("massif render styled"),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: massif_render::gpu::IMAGE_FORMAT,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            self.styled = Some((texture, size));
-            self.styled_from = None;
-            self.texture_size = [0; 2];
+        // All but Natural are drawn by the renderer itself, stills too; the
+        // light is shown as traced while their passes are made, and a still
+        // waits for them.
+        let look = self.still.as_ref().map_or(self.style, |s| s.style);
+        let ready = scene.renderer.set_look(look);
+        if !ready {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
-        if size != self.texture_size || self.texture.is_none() || style != self.texture_style {
-            let styled = self.styled.as_ref().filter(|_| style != massif_render::style::NATURAL).map(|s| s.0.create_view(&wgpu::TextureViewDescriptor { usage: Some(wgpu::TextureUsages::TEXTURE_BINDING), ..Default::default() }));
-            let image = styled.as_ref().or(scene.renderer.view()).expect("made by resize");
+        let drawn = ready && massif_render::style::drawn(look);
+        let size = scene.renderer.size().unwrap_or(wanted);
+        if size != self.texture_size || self.texture.is_none() {
+            let image = scene.renderer.view().expect("made by resize");
             let mut egui_renderer = render_state.renderer.write();
             match self.texture {
                 Some(id) => egui_renderer.update_egui_texture_from_wgpu_texture(device, image, wgpu::FilterMode::Linear, id),
                 None => self.texture = Some(egui_renderer.register_native_texture(device, image, wgpu::FilterMode::Linear)),
             }
             self.texture_size = size;
-            self.texture_style = style;
         }
         let most = if theme::reduce_motion(ui.ctx()) { 64.min(self.most_samples) } else { self.most_samples };
+        // (No grain in them, and soon no edge left to smooth.)
+        let most = if drawn { most.min(massif_render::LOOK_SAMPLES) } else { most };
+        let denoise = self.denoise && !drawn;
         if let Some(still) = &mut self.still {
             // A band of rows a frame, every row a sample before the next.
             let [w, h] = still.size;
@@ -1258,7 +1417,21 @@ impl RenderSide {
             // A band once the last is done, so that the graphics card never
             // runs frames behind the interface (a 4K band can take longer
             // than a frame).
-            if !scene.renderer.busy() {
+            // The scene still built (opened just before, or the map edited
+            // since): the image waits for all of it, and starts then.
+            let building = scene.builder.is_some();
+            if building {
+                if still.row > 0 || scene.renderer.samples > 0 {
+                    scene.renderer.restart();
+                }
+                still.row = 0;
+                still.started = Instant::now();
+            }
+            let whole = scene.renderer.samples >= still.samples;
+            // An animation's writer behind by too many frames: the next
+            // is kept until it has caught up.
+            let room = self.movie.as_ref().is_none_or(Movie::room);
+            if ready && !building && !whole && !scene.renderer.busy() {
                 if let Some(cmd) = scene.renderer.render_rows(&still.camera, &still.light, still.row, (still.row + rows).min(h)) {
                     scene.renderer.submit(cmd);
                 }
@@ -1268,8 +1441,13 @@ impl RenderSide {
                     scene.renderer.sample_done();
                 }
             }
-            ui.ctx().request_repaint();
-            if scene.renderer.samples >= still.samples {
+            let whole = ready && !building && scene.renderer.samples >= still.samples;
+            if whole && !room {
+                ui.ctx().request_repaint_after(Duration::from_millis(20));
+            } else {
+                ui.ctx().request_repaint();
+            }
+            if whole && room {
                 // Done: read it back, and write it away from the frames.
                 let still = self.still.take().expect("drawn above");
                 // Denoised as Blender's renders are (Open Image Denoise, on
@@ -1309,7 +1487,6 @@ impl RenderSide {
                 }
                 let (tx, rx) = std::sync::mpsc::channel();
                 let took = still.started.elapsed().as_secs_f64();
-                let stylizer = (still.style != massif_render::style::NATURAL).then(|| self.stylizer.get_or_insert_with(|| massif_render::style::Stylizer::new(device, queue)).clone());
                 std::thread::spawn(move || {
                     let name = still.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     if exr {
@@ -1335,10 +1512,6 @@ impl RenderSide {
                                 Some((s.width, s.height, s.tone.map(&s.color)))
                             }
                         },
-                        None => image,
-                    };
-                    let image = match stylizer {
-                        Some(s) => image.map(|(w, h, rgba)| (w, h, s.apply(&rgba, w, h, still.style))),
                         None => image,
                     };
                     let result = match image {
@@ -1384,7 +1557,7 @@ impl RenderSide {
                 self.intel = None;
                 self.intel_at = 0;
                 self.intel_shown = false;
-                self.soft_hold = std::mem::take(&mut self.soft_restart) && self.denoise;
+                self.soft_hold = std::mem::take(&mut self.soft_restart) && denoise;
                 scene.renderer.set_hold(self.soft_hold);
             }
             self.soft_restart = false;
@@ -1393,10 +1566,10 @@ impl RenderSide {
             // The graphics card's filter at once; Open Image Denoise (as
             // Blender's) as the samples settle, its image shown in place
             // of the filter's once it comes.
-            let toggled = scene.renderer.denoise != self.denoise;
-            scene.renderer.denoise = self.denoise;
+            let toggled = scene.renderer.denoise != denoise;
+            scene.renderer.denoise = denoise;
             let kept = self.intel_shown || self.soft_hold;
-            if (toggled && !self.denoise) || (building && kept) || (self.soft_hold && scene.renderer.samples >= CLEAN_AT) {
+            if (toggled && !denoise) || (building && kept) || (self.soft_hold && scene.renderer.samples >= CLEAN_AT) {
                 // (Denoised before the chunks came: they show from now on.)
                 scene.renderer.set_hold(false);
                 self.intel_shown = false;
@@ -1412,12 +1585,21 @@ impl RenderSide {
             // drawn; none while the window is in the background.
             let focused = ui.input(|i| i.focused);
             let traced = doc.world.meta.render_traced || self.still.is_some() || self.movie.is_some();
+            // Walking, what moves is the quick image:
+            // the graphics card is its own until the player stands still.
+            let quick = moving && self.preview.as_ref().is_some_and(|p| p.0.walking() && p.0.shown_whole());
+            #[cfg(test)]
+            let quick = quick && !self.walk_traced;
+            if quick && scene.renderer.samples > 0 {
+                // (Of where the player was: none is kept.)
+                scene.renderer.restart();
+            }
             let n = scene.renderer.samples;
             // Open Image Denoise at the next of its steps reached (one may go
             // by while the last runs), and on the last sample; not while the
             // map is built (its image would hold the chunks coming back).
             let due = INTEL_AT.iter().find(|&&k| k > self.intel_at).is_some_and(|&k| n >= k) || n >= most;
-            let reads = self.denoise && !moving && !building && self.intel.is_none() && n != self.intel_at && n > 0 && due && massif_render::oidn::available();
+            let reads = denoise && !moving && !building && self.intel.is_none() && n != self.intel_at && n > 0 && due && massif_render::oidn::available();
             if reads
                 && scene.renderer.pause()
                 && let Some(reading) = scene.renderer.ask_samples()
@@ -1436,7 +1618,7 @@ impl RenderSide {
                 self.intel_at = scene.renderer.samples;
             }
             let reads = reads && self.intel.is_none();
-            if (moving || building || n < most) && focused && traced {
+            if (moving || building || n < most) && focused && traced && !quick {
                 if !reads {
                     scene.renderer.live(&orbit.camera(self.fov), &self.light, moving, most, most);
                 }
@@ -1451,7 +1633,7 @@ impl RenderSide {
                 match rx.try_recv() {
                     Ok(result) => {
                         match result {
-                            Ok(rgba) if *round == scene.renderer.round && self.denoise => {
+                            Ok(rgba) if *round == scene.renderer.round && denoise => {
                                 scene.renderer.set_hold(true);
                                 scene.renderer.show(&rgba);
                                 self.intel_shown = true;
@@ -1464,33 +1646,6 @@ impl RenderSide {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(30)),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => self.intel = None,
-                }
-            }
-            // The view in its style, made again from the image when the
-            // renderer drew into it: at once when the style changed or the
-            // view moves, at most every STYLE_EVERY while samples add up
-            // (the passes take longer than a sample), once more when they
-            // stop.
-            if style != massif_render::style::NATURAL
-                && let (Some((styled, size)), Some(src)) = (&self.styled, scene.renderer.view())
-            {
-                let from = (scene.renderer.drawn, style);
-                let adding = moving || n < most;
-                let due = self.styled_from.is_none_or(|f| f.1 != style) || moving || !adding || self.styled_at.is_none_or(|t| t.elapsed() >= STYLE_EVERY);
-                if self.styled_from != Some(from) {
-                    if scene.renderer.busy() {
-                        // The last one still being made.
-                        ui.ctx().request_repaint();
-                    } else if due {
-                        let stylizer = self.stylizer.get_or_insert_with(|| massif_render::style::Stylizer::new(device, queue));
-                        let radius = massif_render::style::radius_for(size[1]);
-                        let dst = styled.create_view(&Default::default());
-                        stylizer.run(src, &dst, *size, style, radius, &mut |e| scene.renderer.submit(e.finish()));
-                        self.styled_from = Some(from);
-                        self.styled_at = Some(Instant::now());
-                    } else {
-                        ui.ctx().request_repaint_after(STYLE_EVERY);
-                    }
                 }
             }
         }
@@ -1507,7 +1662,11 @@ impl RenderSide {
                     });
                     self.movie = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.movie = None,
+                // Its writer is gone: its frame is no image of its own.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.movie = None;
+                    self.still = None;
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(100)),
             }
         }
@@ -1537,8 +1696,35 @@ impl RenderSide {
                 Box::new((v, crate::tools::ToolState::default()))
             });
             let sun = self.light.sun_direction();
+            // A path played takes the camera: nobody walks meanwhile.
+            if self.playback.playing {
+                v.leave_player(ui.ctx());
+            }
+            // Rendered: the traced image. Walking, the quick image while the
+            // player moves, as fluid as Preview, and the traced one over it
+            // once they stand still.
+            let traced = if preview {
+                None
+            } else if v.walking() && v.shown_whole() {
+                let still = now >= self.moving_until && (self.traced_shown > 0.0 || scene.renderer.samples >= TRACED_AT.min(most));
+                if !still {
+                    self.traced_shown = 0.0;
+                } else if theme::reduce_motion(ui.ctx()) {
+                    self.traced_shown = 1.0;
+                } else {
+                    self.traced_shown = (self.traced_shown + ui.input(|i| i.stable_dt).min(0.1) / TRACED_IN).min(1.0);
+                }
+                if self.traced_shown < 1.0 {
+                    ui.ctx().request_repaint();
+                }
+                (self.traced_shown > 0.0).then_some(self.traced_shown)
+            } else {
+                Some(1.0)
+            };
             v.drive = Some(crate::view3d::Drive {
-                draw: preview,
+                draw: preview || v.walking(),
+                traced: self.texture.zip(traced),
+                timeline: self.timeline_pass + 2 >= pass,
                 input: true,
                 fov: self.fov.to_radians(),
                 sun: (sun.y > 0.0).then_some([sun.x, sun.y, sun.z]),
@@ -1565,13 +1751,17 @@ impl RenderSide {
             self.steered = Some(moved);
         }
         // Kept with the project (not a change to save by itself).
-        let saved = massif_core::world::SavedCamera { target: orbit.target, yaw: orbit.yaw, pitch: orbit.pitch, distance: orbit.distance, lens: Some([self.fov, self.light.focus, self.light.aperture]) };
+        // (Walking, as it is given back on leaving.)
+        let kept = if self.preview.as_ref().is_some_and(|p| p.0.walking()) { Orbit::from_eye(orbit.eye(), orbit.yaw, orbit.pitch, WALK_AHEAD) } else { *orbit };
+        let saved = massif_core::world::SavedCamera { target: kept.target, yaw: kept.yaw, pitch: kept.pitch, distance: kept.distance, lens: Some([self.fov, self.light.focus, self.light.aperture]) };
         if doc.world.meta.cameras.get("render") != Some(&saved) {
             doc.world.meta.cameras.insert("render".to_owned(), saved);
         }
-        if preview {
-        } else if let Some(id) = self.texture {
-            // A still fits the view, its own shape kept.
+        // The traced image is drawn by the view above, under its controls; a
+        // still here, fitting the view, its own shape kept.
+        if (self.still.is_some() || self.movie.is_some())
+            && let Some(id) = self.texture
+        {
             let [w, h] = self.texture_size;
             let fit = if self.still.is_some() {
                 let k = (view.width() / w.max(1) as f32).min(view.height() / h.max(1) as f32);
@@ -1602,10 +1792,14 @@ impl RenderSide {
                 let (done, all) = b.progress();
                 tr!("Building the scene: {done} of {all} tiles", done, all)
             }
-            _ if preview => tr!("Preview").to_owned(),
+            _ if preview || self.preview.as_ref().is_some_and(|p| p.0.walking() && p.0.shown_whole() && self.traced_shown == 0.0) => tr!("Preview").to_owned(),
             (None, _) => trn!("{n} sample a pixel", "{n} samples a pixel", n = scene.renderer.samples),
         };
-        let at = view.left_bottom() + vec2(theme::PAD, -theme::PAD);
+        let mut at = view.left_bottom() + vec2(theme::PAD, -theme::PAD);
+        // (Over the player's bar.)
+        if self.walking() {
+            at.y -= crate::view3d::BAR_HEIGHT;
+        }
         let galley = ui.painter().layout_no_wrap(status, FontId::proportional(12.0), pal.text);
         let back = Rect::from_min_size(at - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(16.0, 8.0));
         ui.painter().rect(back, theme::PILL, pal.panel, Stroke::new(1.0, pal.border), StrokeKind::Inside);
@@ -1872,6 +2066,7 @@ impl RenderSide {
 
     /// Render Output: how the image is exposed, and saving it.
     pub fn output_ui(&mut self, ui: &mut Ui, doc: &mut Document) {
+        self.style = style_of(doc);
         let pal = Palette::of(ui);
         ui.spacing_mut().item_spacing.y = 6.0;
         let mut keys = Keyer::new(doc, self.playback.playhead);
@@ -1956,7 +2151,7 @@ impl RenderSide {
                 self.saved = Some(Err(tr!("This size is larger than the graphics card can draw").to_owned()));
             } else if let Some(path) = self.still_path(doc, size) {
                 self.saved = None;
-                self.still = Some(Still { path, size, samples: self.still_samples, camera: orbit.camera(self.fov), light: self.light, denoise: self.still_denoise, style: self.style, row: 0, started: Instant::now() });
+                self.still = Some(Still { path, size, samples: self.still_samples, camera: orbit.camera(self.fov), light: self.light, denoise: self.still_denoise, style: self.style, row: 0, started: Instant::now() }.ready());
                 if let Some(scene) = &mut self.scene {
                     scene.renderer.restart();
                 }
@@ -1967,18 +2162,47 @@ impl RenderSide {
         }
         title(ui, tr!("Style"));
         well(ui, |ui| {
+            use massif_render::style::{INKS, STYLES, UKIYO_E, base, ink};
+            let was = doc.world.meta.render_style;
+            let mut set = was;
             row(ui, tr!("Style"), |ui| {
-                let names = [tr!("Natural"), tr!("Dramatic"), tr!("Hand-painted")];
+                let names = [tr!("Natural"), tr!("Comic"), tr!("Neon"), tr!("Old Map"), tr!("Paper Cut"), tr!("Ukiyo-e")];
+                let now = base(self.style);
                 crate::widgets::combo("render style")
-                    .selected_text(names[(self.style as usize).min(names.len() - 1)])
+                    .selected_text(names[STYLES.iter().position(|s| s.0 == now).unwrap_or(0)])
                     .show_ui(ui, |ui| {
-                        for (k, name) in names.iter().enumerate() {
-                            ui.selectable_value(&mut self.style, k as u32, *name);
+                        for ((style, _), name) in STYLES.iter().zip(names) {
+                            if ui.selectable_label(*style == now, name).clicked() {
+                                set.style = *style;
+                            }
                         }
                     })
                     .response
-                    .on_hover_text(tr!("Natural: the light as traced. Dramatic: deeper shadows, warmer light, a vignette. Hand-painted: flat patches of paint, soft bands of light, brush strokes and outlines. Stills and animations are saved in it too, but for EXR images."));
+                    .on_hover_text(tr!("Natural: the light as traced. Comic: a print in flat bold colours, with ink lines and hatching. Neon: a cosmic night, with glowing water, edges and blocks. Old Map: an engraved map on parchment, tinted by hand. Paper Cut: sheets of coloured paper, one before the other. Ukiyo-e: a Japanese woodblock print, in its colours or in one ink. Stills and animations are saved in it too, but for EXR images."));
             });
+            if base(self.style) == UKIYO_E {
+                row(ui, tr!("Monochrome"), |ui| {
+                    crate::widgets::switch(ui, &mut set.monochrome).on_hover_text(tr!("Print it in shades of one ink, but for the sun and the lit windows"));
+                });
+                if was.monochrome {
+                    row(ui, tr!("Ink"), |ui| {
+                        let names = [tr!("Prussian Blue"), tr!("Sumi Black"), tr!("Dark Indigo"), tr!("Vermilion"), tr!("Moss Green")];
+                        let now = ink(self.style);
+                        crate::widgets::combo("render ink").selected_text(names[INKS.iter().position(|i| i.0 == now).unwrap_or(0)]).show_ui(ui, |ui| {
+                            for ((k, _), name) in INKS.iter().zip(names) {
+                                if ui.selectable_label(*k == now, name).clicked() {
+                                    set.ink = *k;
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+            if set != was {
+                doc.world.meta.render_style = set;
+                doc.mark_changed();
+                self.style = style_of(doc);
+            }
         });
         title(ui, tr!("Grass"));
         well(ui, |ui| {
@@ -2162,6 +2386,7 @@ impl RenderSide {
     /// Ask where, then draw `anim`'s frames, written on a thread of their
     /// own as they come.
     fn start_movie(&mut self, doc: &Document, anim: Animation) {
+        self.style = style_of(doc);
         let stem = doc.title();
         let target = match self.movie_format {
             MovieFormat::Mp4 => {
@@ -2211,12 +2436,12 @@ impl RenderSide {
             self.movie_saved = Some(Ok(name));
             return;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, FrameData)>(2);
+        let (tx, rx) = std::sync::mpsc::channel::<(u32, FrameData)>();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let style = self.style;
-        let stylizer = (style != massif_render::style::NATURAL).then(|| self.stylizer.get_or_insert_with(|| scene.renderer.stylizer()).clone());
         let written = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count = written.clone();
+        #[cfg(test)]
+        let hold = self.hold_writer.clone();
         let started = Instant::now();
         std::thread::Builder::new()
             .name("massif animation writer".into())
@@ -2224,18 +2449,23 @@ impl RenderSide {
                 let mut sink = sink;
                 let mut failed = None;
                 for (index, data) in rx {
+                    // (A writer that takes its time, for the tests; not for
+                    // ever.)
+                    #[cfg(test)]
+                    for _ in 0..3000 {
+                        if !hold.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     let (w, h, rgba) = match data {
                         FrameData::Image(w, h, rgba) => (w, h, rgba),
                         FrameData::Samples(mut s) => {
-                            if let Err(e) = massif_render::oidn::denoise(&mut s.color, Some(&s.albedo), Some(&s.normal), s.width as usize, s.height as usize) {
+                            if let Err(e) = massif_render::oidn::denoise_next(&mut s.color, Some(&s.albedo), Some(&s.normal), s.width as usize, s.height as usize) {
                                 log::warn!("denoising a frame: {e}");
                             }
                             (s.width, s.height, s.tone.map(&s.color))
                         }
-                    };
-                    let rgba = match &stylizer {
-                        Some(s) => s.apply(&rgba, w, h, style),
-                        None => rgba,
                     };
                     if failed.is_none()
                         && let Err(e) = sink.push(index, &rgba, w, h)
@@ -2244,6 +2474,7 @@ impl RenderSide {
                     }
                     count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                massif_render::oidn::forget();
                 let result = match (failed, sink.finish()) {
                     (Some(e), _) | (None, Err(e)) => Err(tr!("The animation could not be saved: {e}", e)),
                     (None, Ok(())) => Ok(format!("{name} · {} × {} · {:.0} s", size[0], size[1], started.elapsed().as_secs_f64())),
@@ -2370,6 +2601,9 @@ impl RenderSide {
             ui.ctx().request_repaint();
         }
         let pose = self.pose();
+        // Someone walks in the viewport: Space jumps there and the arrows look
+        // around; I keeps the place where they stand.
+        let walking = self.walking();
         let pb = &mut self.playback;
         // Blender's keys, unless a field is being typed in: Space plays,
         // I (or K) keeps the camera at the playhead, Alt+I removes the key
@@ -2381,7 +2615,7 @@ impl RenderSide {
             let frame = 1.0 / anim.fps.max(1) as f32;
             let (prev_key, next_key) = anim.neighbours(pb.playhead);
             ui.input_mut(|i| {
-                if i.consume_key(Modifiers::NONE, Key::Space) && !reduce && anim.keys.len() > 1 {
+                if !walking && i.consume_key(Modifiers::NONE, Key::Space) && !reduce && anim.keys.len() > 1 {
                     pb.playing = !pb.playing;
                 }
                 // (Alt+I first: a key without Alt matches it too. Over a
@@ -2396,8 +2630,16 @@ impl RenderSide {
                 } else if (i.consume_key(Modifiers::NONE, Key::I) || i.consume_key(Modifiers::NONE, Key::K))
                     && let Some(pose) = pose
                 {
+                    // Place after place without a hand for the timeline: a
+                    // key already at the playhead, the next goes after it.
+                    if walking && anim.key_at(pb.playhead).is_some() {
+                        pb.playhead = anim.keys.last().map_or(0.0, |k| k.time) + WALK_KEYS;
+                    }
                     pb.selected = Some(anim.set(pb.playhead, pose));
                     pb.applied = Some(pb.playhead);
+                }
+                if walking {
+                    return;
                 }
                 if i.consume_key(Modifiers::SHIFT, Key::ArrowLeft) {
                     pb.playhead = 0.0;
@@ -2607,6 +2849,17 @@ impl RenderSide {
     }
 }
 
+/// The style the map is drawn in, in its ink (see `massif_render::style`).
+fn style_of(doc: &Document) -> u32 {
+    use massif_render::style::{INKS, NATURAL, UKIYO_E, in_ink, known};
+    let s = doc.world.meta.render_style;
+    match s.style {
+        UKIYO_E if s.monochrome => in_ink(UKIYO_E, if INKS.iter().any(|i| i.0 == s.ink) { s.ink } else { INKS[0].0 }),
+        style if style < 256 => known(style),
+        _ => NATURAL,
+    }
+}
+
 /// A scene of the part `extent` of `map` (around a point, `around`), its
 /// tiles built nearest `near` first.
 #[allow(clippy::too_many_arguments)]
@@ -2616,8 +2869,11 @@ fn new_scene(doc: &Document, catalogue: Option<&Arc<massif_assets::Catalogue>>, 
     let tiles = wanted(doc, &extent, near);
     let count = tiles.len();
     let builder = MapBuilder::start(doc.world.copy_unfrozen(), doc.dim, target, materials.clone(), tiles);
+    let making = Instant::now();
+    let renderer = Renderer::new(device, queue, extent);
+    crate::startup::note(&format!("the Render side's shaders made in {} ms", making.elapsed().as_millis()));
     Scene {
-        renderer: Renderer::new(device, queue, extent),
+        renderer,
         materials,
         builder: Some(builder),
         built: HashSet::new(),
@@ -2660,51 +2916,20 @@ fn framing(map: &Extent, reach: Option<f64>, sea: f64) -> Orbit {
 }
 
 #[cfg(test)]
-mod nav_tests {
+mod tests {
     use super::*;
 
-    fn close(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
-        (0..3).all(|k| (a[k] - b[k]).abs() < tol)
-    }
-
-    /// Orbiting about a point keeps it as far and in the same place on the
-    /// screen (the direction to it from the eye, in the view's own frame).
+    /// The shaders of the looks, for the check of the shaders.
+    /// Here, not in massif-render, whose tests run on a Mac alone.
     #[test]
-    fn orbiting_about_a_point_keeps_it_in_place() {
-        let mut o = Orbit { target: [100.0, 70.0, -40.0], yaw: 0.7, pitch: -0.4, distance: 80.0 };
-        let pivot = [130.0, 64.0, -90.0];
-        let rel = |o: &Orbit| {
-            let e = o.eye();
-            let b = o.camera(50.0).basis();
-            let d = glam::DVec3::new(pivot[0] - e[0], pivot[1] - e[1], pivot[2] - e[2]);
-            let f = |v: glam::Vec3| glam::DVec3::new(v.x as f64, v.y as f64, v.z as f64);
-            [d.dot(f(b.right)), d.dot(f(b.up)), d.dot(f(b.forward))]
-        };
-        let before = rel(&o);
-        o.orbit_about(pivot, 0.5, 0.2);
-        assert!(close(rel(&o), before, 1e-3), "{:?} {:?}", rel(&o), before);
-        assert!((o.yaw - 1.2).abs() < 1e-6 && (o.pitch + 0.2).abs() < 1e-6);
+    fn the_looks_shaders_are_kept_for_the_check() {
+        massif_render::gpu::keep_looks_for_the_check();
     }
 
-    /// Zooming toward the point under the pointer keeps it under the pointer
-    /// (on the same ray from the eye) and comes that much closer.
+    /// The frames of an animation waiting to be written fit in half a
+    /// gigabyte, a larger one waiting alone.
     #[test]
-    fn zooming_keeps_the_point_under_the_pointer() {
-        let mut o = Orbit { target: [0.0, 64.0, 0.0], yaw: 2.0, pitch: -0.5, distance: 300.0 };
-        let point = [40.0, 60.0, 25.0];
-        let ray = |o: &Orbit| {
-            let e = o.eye();
-            let d = glam::DVec3::new(point[0] - e[0], point[1] - e[1], point[2] - e[2]);
-            (d.normalize(), d.length())
-        };
-        let (dir, far) = ray(&o);
-        o.zoom_toward(point, 0.5);
-        let (dir2, far2) = ray(&o);
-        assert!(dir.dot(dir2) > 1.0 - 1e-9 && (far2 - far * 0.5).abs() < 1e-6);
-        // At 2 blocks and at 2000, the same wheel step is the same share.
-        let mut near = Orbit { target: [0.0, 64.0, 0.0], yaw: 0.0, pitch: -0.3, distance: 2.0 };
-        near.zoom_toward(near.target, 0.8);
-        assert!((near.distance - 1.6).abs() < 1e-9);
+    fn large_frames_wait_one_at_a_time() {
+        assert_eq!([[160, 96], [1920, 1080], [2560, 1440], [3840, 2160], [7680, 4320]].map(frames_waiting), [3, 3, 3, 1, 1]);
     }
-
 }

@@ -144,7 +144,13 @@ fn surprise_pool() -> Vec<Land> {
 pub struct HeightmapPick {
     pub path: PathBuf,
     pub map: Arc<Heightmap>,
+    /// As the page sets it: `low` and `high` are the heights of black and
+    /// white, or of the file's lowest and highest (see [`Self::measures`]).
     pub how: FromHeightmap,
+    /// The file's own lowest and highest values.
+    values: [f32; 2],
+    /// Its lowest value taken as black and its highest as white.
+    pub stretch: bool,
     pub picture: Option<TextureHandle>,
     /// How tall its settings were last laid out (see [`NewMap`]).
     rows: f32,
@@ -165,11 +171,13 @@ impl HeightmapPick {
         // An EXR of heights (blocks or metres): its lowest and highest at
         // their own heights, fitted into the world's.
         let (low, high) = match map.range {
-            Some([lo, hi]) if hi - lo > 1.5 => (lo.clamp(min_y as f32 + 1.0, max_y as f32 - 2.0), hi.clamp(min_y as f32 + 2.0, max_y as f32 - 1.0)),
+            Some([lo, hi]) => (lo.clamp(min_y as f32 + 1.0, max_y as f32 - 2.0), hi.clamp(min_y as f32 + 2.0, max_y as f32 - 1.0)),
             _ => (20.0, 230.0),
         };
         Ok(Self {
             path,
+            values: map.lowest_highest(),
+            stretch: false,
             map: Arc::new(map),
             how: FromHeightmap {
                 name,
@@ -183,6 +191,29 @@ impl HeightmapPick {
             picture: Some(picture),
             rows: 5.0 * (ROW_H + 14.0) - 14.0,
         })
+    }
+
+    /// Whether the heights set are those of the file's lowest and highest
+    /// values: a file of heights, or one stretched.
+    fn measures(&self) -> bool {
+        self.stretch || self.map.range.is_some()
+    }
+
+    /// How the map is made: `low` and `high` where [`Heightmap::data`] is 0
+    /// and 1.
+    pub fn how(&self) -> FromHeightmap {
+        let mut how = self.how.clone();
+        if self.stretch && self.map.range.is_none() {
+            let [lo, hi] = self.values;
+            let slope = if hi > lo { (how.high - how.low) / (hi - lo) } else { 0.0 };
+            (how.low, how.high) = (self.how.low - slope * lo, self.how.low + slope * (1.0 - lo));
+        }
+        how
+    }
+
+    /// The heights the file's lowest and highest values land at.
+    fn relief(&self) -> [f32; 2] {
+        if self.measures() { [self.how.low, self.how.high] } else { self.values.map(|v| self.how.low + (self.how.high - self.how.low) * v) }
     }
 }
 
@@ -768,12 +799,13 @@ impl Home {
                         let mut chosen = None;
                         art_menu(ui, field, "home height", &thousands(height), &small, ink.text, &pal, |ui| {
                             for h in height_choices(nm.params.min_y) {
+                                let top = thousands(nm.params.min_y + h);
                                 let name = if h == 384 && nm.params.min_y == massif_core::generate::VANILLA_LIMITS.0 {
-                                    tr!("{blocks} blocks, as in Minecraft", blocks = thousands(h))
+                                    tr!("{blocks} blocks, up to Y {top}, as in Minecraft", blocks = thousands(h), top)
                                 } else if h == massif_core::generate::MAX_LIMITS.1 - nm.params.min_y {
-                                    tr!("{blocks} blocks, the most", blocks = thousands(h))
+                                    tr!("{blocks} blocks, up to Y {top}, the most", blocks = thousands(h), top)
                                 } else {
-                                    tr!("{blocks} blocks", blocks = thousands(h))
+                                    tr!("{blocks} blocks, up to Y {top}", blocks = thousands(h), top)
                                 };
                                 if ui.selectable_label(h == height, name).clicked() {
                                     chosen = Some(h);
@@ -875,6 +907,7 @@ impl Home {
                 let r = setting(ui, name, add);
                 rows = Some(rows.map_or(r, |all| all.union(r)));
             };
+            let measures = pick.measures();
             let h = &mut pick.how;
             let file = pick.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let file = shorten(&file, 34);
@@ -890,9 +923,15 @@ impl Home {
                 ui.add(Field::new(&mut h.scale, 0.25..=16.0).logarithmic(true).text(tr!("Blocks a pixel")).max_decimals(2).width(w * 2.0 + 6.0));
             });
             row(ui, tr!("Heights"), &mut |ui| {
-                ui.add(Field::new(&mut h.low, bottom as f32..=(top - 1) as f32).text(tr!("Black is Y")).max_decimals(0).width(w));
-                ui.add(Field::new(&mut h.high, bottom as f32..=(top - 1) as f32).text(tr!("White is Y")).max_decimals(0).width(w));
+                ui.add(Field::new(&mut h.low, bottom as f32..=(top - 1) as f32).text(if measures { tr!("Lowest is Y") } else { tr!("Black is Y") }).max_decimals(0).width(w));
+                ui.add(Field::new(&mut h.high, bottom as f32..=(top - 1) as f32).text(if measures { tr!("Highest is Y") } else { tr!("White is Y") }).max_decimals(0).width(w));
             });
+            // A file of heights is always read so.
+            if pick.map.range.is_none() {
+                row(ui, tr!("Stretch"), &mut |ui| {
+                    crate::widgets::checkbox(ui, &mut pick.stretch, tr!("To the file's lowest and highest"));
+                });
+            }
             row(ui, tr!("Water"), &mut |ui| {
                 ui.add(Field::new(&mut h.sea_level, bottom..=top - 1).text(tr!("Level")).width(w));
             });
@@ -916,8 +955,9 @@ impl Home {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let (w, d) = (pick.map.width as f32 * pick.how.scale, pick.map.height as f32 * pick.how.scale);
-            let mut about = tr!("{width} × {height} pixels  →  {w:.0} × {d:.0} blocks, Y {low:.0} to {high:.0}", width = pick.map.width, height = pick.map.height, low = pick.how.low, high = pick.how.high, w, d);
-            if let Some([lo, hi]) = pick.map.range {
+            let mut about = tr!("{width} × {height} pixels  →  {w:.0} × {d:.0} blocks, Y {low:.0} to {high:.0}", width = pick.map.width, height = pick.map.height, low = pick.relief()[0], high = pick.relief()[1], w, d);
+            if pick.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exr")) {
+                let [lo, hi] = pick.values;
                 about += &tr!(" · the file's values {low} to {high}", low = format!("{lo:.2}"), high = format!("{hi:.2}"));
             }
             art_label(
@@ -930,7 +970,7 @@ impl Home {
                 let create = primary(ui, tr!("Create map"), "⏎").on_hover_text(tr!("Enter"));
                 let enter = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if create.clicked() || enter {
-                    *action = Some(HomeAction::FromHeightmap(pick.map.clone(), pick.how.clone()));
+                    *action = Some(HomeAction::FromHeightmap(pick.map.clone(), pick.how()));
                 }
             });
         });
@@ -1252,11 +1292,10 @@ fn nav(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
 
 /// The sidebar's word that a newer version is out: an entry as the others,
 /// its icon and words in the accent.
-fn update_nav(ui: &mut Ui, version: &str) -> Response {
+fn update_nav(ui: &mut Ui, label: &str) -> Response {
     let pal = Palette::of(ui);
-    let label = tr!("Massif {version} is out", version);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let fill = if response.hovered() { theme::mix(sidebar_fill(&pal), pal.accent, 0.16) } else { theme::mix(sidebar_fill(&pal), pal.accent, 0.10) };
     ui.painter().rect_filled(rect, 8, fill);
     ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, theme::glyph(Icon::CircleArrowUp).to_string(), FontId::proportional(14.0), pal.accent);
@@ -1421,7 +1460,7 @@ fn empty_state(ui: &mut Ui) {
 }
 
 /// How long ago `t` was, shortly: 5m, 3h, 2d, 1w, 4mo, 1y.
-fn ago(t: std::time::SystemTime) -> String {
+pub(crate) fn ago(t: std::time::SystemTime) -> String {
     let s = std::time::SystemTime::now().duration_since(t).map_or(0, |d| d.as_secs());
     match s {
         0..60 => tr!("now").into(),
@@ -1730,11 +1769,12 @@ fn glue_leading_punctuation(chunks: &mut Vec<Vec<Bit>>) {
 }
 
 /// The heights a world may have from `min_y`: the least (its top at
-/// Minecraft's own, 320), 384, 512, 1,024 and 2,048 blocks where they fit,
-/// and the most (its top at 2,032).
+/// Minecraft's own, 320), 512, 1,024 and 2,048 blocks and those that put its
+/// top at 512 and 1,024, where they fit, and the most (its top at 2,032).
 fn height_choices(min_y: i32) -> Vec<i32> {
     let (least, most) = (massif_core::generate::VANILLA_LIMITS.1 - min_y, massif_core::generate::MAX_LIMITS.1 - min_y);
-    let mut all: Vec<i32> = std::iter::once(least).chain([384, 512, 1024, 2048].into_iter().filter(|h| *h > least && *h < most)).chain(std::iter::once(most)).collect();
+    let mut all: Vec<i32> = [least, most].into_iter().chain([512, 1024, 2048, 512 - min_y, 1024 - min_y].into_iter().filter(|h| *h > least && *h < most)).collect();
+    all.sort_unstable();
     all.dedup();
     all
 }
@@ -2270,7 +2310,7 @@ mod prompt_tests {
         h.run();
         h.get(egui_kittest::kittest::by().role(Role::ComboBox).value("384")).click();
         h.run();
-        h.get_by_label("2,048 blocks").click();
+        h.get_by_label("2,048 blocks, up to Y 1,984").click();
         h.run();
         h.get_by_label("Sea level").click();
         h.run();
@@ -2339,8 +2379,10 @@ mod prompt_tests {
         glue_leading_punctuation(&mut more);
         assert_eq!(more.len(), chunks.len() + 3);
         assert_eq!(more[chunks.len() - 1], vec![Bit::Slot(Slot::Terrain), Bit::Word(",".into())]);
-        assert_eq!(height_choices(-64), vec![384, 512, 1024, 2048, 2096]);
-        assert_eq!(height_choices(-2032), vec![2352, 4064]);
+        assert_eq!(height_choices(-64), vec![384, 512, 576, 1024, 1088, 2048, 2096]);
+        // From −128 to 512 is 640 blocks: 512 of them stop at 384 (dARKIE).
+        assert_eq!(height_choices(-128), vec![448, 512, 640, 1024, 1152, 2048, 2160]);
+        assert_eq!(height_choices(-2032), vec![2352, 2544, 3056, 4064]);
     }
 
     /// Renders of the home screen with MASSIF_SNAPSHOT_DIR: light and dark,

@@ -50,7 +50,9 @@ impl LevelKind {
 #[derive(Debug, Clone)]
 enum Slot {
     Hot {
-        tile: Box<Tile>,
+        /// Shared with the copies made of the level since it was last
+        /// edited: an edit then works on a tile of its own.
+        tile: Arc<Tile>,
         /// Encoding of `tile`, valid until the next mutable access.
         blob: Option<Blob>,
         /// Last mutable access, for LRU eviction.
@@ -85,6 +87,49 @@ pub struct LevelStats {
     pub cold_bytes: usize,
 }
 
+/// The places changed since they were last asked for, kept for working on a
+/// map together (see [`crate::live`]) while something watches them: a
+/// change is found without comparing the whole map. A copy watches nothing,
+/// nor does what an undo puts back: what is asked of it is `None`, and all
+/// of it is compared once.
+#[derive(Debug)]
+pub(crate) struct Touched<T>(Option<HashSet<T>>);
+
+impl<T> Default for Touched<T> {
+    fn default() -> Self {
+        Touched(None)
+    }
+}
+
+impl<T> Clone for Touched<T> {
+    fn clone(&self) -> Self {
+        Touched(None)
+    }
+}
+
+impl<T: Eq + std::hash::Hash> Touched<T> {
+    pub(crate) fn add(&mut self, at: T) {
+        if let Some(set) = &mut self.0 {
+            set.insert(at);
+        }
+    }
+
+    /// Those changed since the last call, from now on kept again; `None`
+    /// when nothing was watching.
+    pub(crate) fn take(&mut self) -> Option<HashSet<T>> {
+        self.0.replace(HashSet::new())
+    }
+
+    /// Whether there is nothing to look at.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.0.as_ref().is_some_and(HashSet::is_empty)
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.0 = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Level {
     pub id: LevelId,
@@ -95,6 +140,7 @@ pub struct Level {
     hot: usize,
     clock: u64,
     dirty: HashSet<TilePos>,
+    pub(crate) touched: Touched<TilePos>,
     /// [`Level::bounds`], kept: worked out from every tile when asked
     /// after a tile on its edge went, grown as tiles come. (Asked many times
     /// a frame, it went through all the tiles of a map each time.)
@@ -118,7 +164,7 @@ fn decode_or_blank(blob: &[u8], kind: LevelKind, pos: TilePos) -> Tile {
 }
 
 enum Taken {
-    Hot(Box<Tile>),
+    Hot(Arc<Tile>),
     Cold(Blob),
     Blank,
 }
@@ -134,7 +180,7 @@ impl CheckedOut {
     /// The tile, decoded if it was stored compressed, or a blank one.
     pub fn into_tile(self) -> Box<Tile> {
         match self.taken {
-            Taken::Hot(tile) => tile,
+            Taken::Hot(tile) => Box::new(Arc::unwrap_or_clone(tile)),
             Taken::Cold(blob) => Box::new(decode_or_blank(&blob, self.kind, self.pos)),
             Taken::Blank => Box::new(if self.kind.has_bottom() {
                 Tile::empty_slab()
@@ -156,6 +202,7 @@ impl Level {
             hot: 0,
             clock: 0,
             dirty: HashSet::new(),
+            touched: Touched::default(),
             bounds: std::sync::OnceLock::new(),
         }
     }
@@ -244,7 +291,7 @@ impl Level {
         self.clock += 1;
         let slot = self.tiles.get_mut(&pos)?;
         if let Slot::Cold(blob) = slot {
-            let tile = Box::new(decode_or_blank(blob, kind, pos));
+            let tile = Arc::new(decode_or_blank(blob, kind, pos));
             *slot = Slot::Hot {
                 tile,
                 blob: None,
@@ -253,11 +300,12 @@ impl Level {
             self.hot += 1;
         }
         self.dirty.insert(pos);
+        self.touched.add(pos);
         match slot {
             Slot::Hot { tile, blob, stamp } => {
                 *blob = None;
                 *stamp = self.clock;
-                Some(tile)
+                Some(Arc::make_mut(tile))
             }
             Slot::Cold(_) => unreachable!(),
         }
@@ -276,6 +324,7 @@ impl Level {
     /// blank tile is made where the level has none. Decoding a cold tile is
     /// left to [`CheckedOut::into_tile`], so that it can run in parallel.
     pub fn check_out(&mut self, pos: TilePos, create: bool) -> Option<CheckedOut> {
+        self.touched.add(pos);
         let taken = match self.take(pos) {
             Some(Slot::Hot { tile, .. }) => {
                 self.hot -= 1;
@@ -299,7 +348,7 @@ impl Level {
             return;
         }
         let wanted: HashSet<TilePos> = positions.iter().copied().collect();
-        let mut pending: Vec<(&mut Box<Tile>, &mut Option<Blob>)> = self
+        let mut pending: Vec<(&mut Arc<Tile>, &mut Option<Blob>)> = self
             .tiles
             .iter_mut()
             .filter(|(pos, _)| wanted.contains(pos))
@@ -309,7 +358,7 @@ impl Level {
             })
             .collect();
         pending.par_iter_mut().for_each(|(tile, blob)| {
-            tile.compact();
+            Arc::make_mut(tile).compact();
             **blob = Some(Blob::from(tile.encode()));
         });
     }
@@ -318,7 +367,7 @@ impl Level {
     pub fn check_in(&mut self, pos: TilePos, tile: Box<Tile>) {
         self.clock += 1;
         let slot = Slot::Hot {
-            tile,
+            tile: Arc::from(tile),
             blob: None,
             stamp: self.clock,
         };
@@ -327,13 +376,14 @@ impl Level {
         }
         self.hot += 1;
         self.dirty.insert(pos);
+        self.touched.add(pos);
     }
 
     /// Insert or replace a tile (hot).
     pub fn insert(&mut self, pos: TilePos, tile: Tile) {
         self.clock += 1;
         let slot = Slot::Hot {
-            tile: Box::new(tile),
+            tile: Arc::new(tile),
             blob: None,
             stamp: self.clock,
         };
@@ -342,6 +392,7 @@ impl Level {
             _ => self.hot += 1,
         }
         self.dirty.insert(pos);
+        self.touched.add(pos);
     }
 
     /// Insert or replace a tile from its compressed form (cold).
@@ -350,6 +401,7 @@ impl Level {
             self.hot -= 1;
         }
         self.dirty.insert(pos);
+        self.touched.add(pos);
     }
 
     pub fn remove(&mut self, pos: TilePos) -> bool {
@@ -357,10 +409,12 @@ impl Level {
             Some(Slot::Hot { .. }) => {
                 self.hot -= 1;
                 self.dirty.insert(pos);
+                self.touched.add(pos);
                 true
             }
             Some(Slot::Cold(_)) => {
                 self.dirty.insert(pos);
+                self.touched.add(pos);
                 true
             }
             None => false,
@@ -383,7 +437,7 @@ impl Level {
             Slot::Cold(blob) => Some(blob.clone()),
             Slot::Hot { tile, blob, .. } => {
                 if blob.is_none() {
-                    tile.compact();
+                    Arc::make_mut(tile).compact();
                     *blob = Some(Blob::from(tile.encode()));
                 }
                 blob.clone()
@@ -425,7 +479,7 @@ impl Level {
             if let Slot::Hot { tile, blob, .. } = slot
                 && blob.is_none()
             {
-                tile.compact();
+                Arc::make_mut(tile).compact();
                 *blob = Some(Blob::from(tile.encode()));
             }
         });
@@ -455,37 +509,32 @@ impl Level {
             hot: 0,
             clock: 0,
             dirty: HashSet::new(),
+            touched: Touched::default(),
             bounds: self.bounds.clone(),
         }
     }
 
     /// A copy of the level that encodes nothing, for a copy to take
     /// without holding up the editor: the tiles compressed already share
-    /// their compressed form (an `Arc`), those changed since are copied as
+    /// their compressed form (an `Arc`), those changed since are shared as
     /// they are. [`Level::snapshot`] of the copy, away from the editor,
     /// encodes them; the level itself is left as it was.
     pub fn copy_unfrozen(&self) -> Level {
-        // The tiles changed since they were encoded, copied whole: side by
-        // side (a map painted at length has hundreds, and the Diorama takes
-        // a copy a few times a second while a stroke goes on).
-        let fresh: Vec<(TilePos, Box<Tile>, u64)> = self
-            .tiles
-            .par_iter()
-            .filter_map(|(pos, slot)| match slot {
-                Slot::Hot { tile, blob: None, stamp } => Some((*pos, tile.clone(), *stamp)),
-                _ => None,
-            })
-            .collect();
-        let hot = fresh.len();
+        // Those changed are shared too, until either level edits them (a map
+        // painted at length has hundreds, and the Diorama takes a copy a few
+        // times a second while a stroke goes on).
+        let mut hot = 0;
         let mut tiles: HashMap<TilePos, Slot> = HashMap::with_capacity(self.tiles.len());
-        for (pos, slot) in &self.tiles {
-            if let Slot::Cold(b) | Slot::Hot { blob: Some(b), .. } = slot {
-                tiles.insert(*pos, Slot::Cold(b.clone()));
-            }
-        }
-        for (pos, tile, stamp) in fresh {
-            tiles.insert(pos, Slot::Hot { tile, blob: None, stamp });
-        }
+        tiles.extend(self.tiles.iter().map(|(pos, slot)| {
+            let slot = match slot {
+                Slot::Cold(b) | Slot::Hot { blob: Some(b), .. } => Slot::Cold(b.clone()),
+                Slot::Hot { tile, blob: None, stamp } => {
+                    hot += 1;
+                    Slot::Hot { tile: tile.clone(), blob: None, stamp: *stamp }
+                }
+            };
+            (*pos, slot)
+        }));
         Level {
             id: self.id,
             name: self.name.clone(),
@@ -495,6 +544,7 @@ impl Level {
             hot,
             clock: self.clock,
             dirty: HashSet::new(),
+            touched: Touched::default(),
             bounds: self.bounds.clone(),
         }
     }
@@ -511,10 +561,10 @@ impl Level {
                 _ => None,
             })
             .collect();
-        let decoded: Vec<(TilePos, Blob, Box<Tile>)> = cold
+        let decoded: Vec<(TilePos, Blob, Arc<Tile>)> = cold
             .into_par_iter()
             .map(|(pos, blob)| {
-                let tile = Box::new(decode_or_blank(&blob, kind, pos));
+                let tile = Arc::new(decode_or_blank(&blob, kind, pos));
                 (pos, blob, tile)
             })
             .collect();
@@ -555,7 +605,7 @@ impl Level {
                         blob: Some(b), ..
                     } => b.clone(),
                     Slot::Hot { tile, .. } => {
-                        let mut tile = tile.clone();
+                        let mut tile = (**tile).clone();
                         tile.compact();
                         Blob::from(tile.encode())
                     }
@@ -568,6 +618,16 @@ impl Level {
             self.put(pos, Slot::Cold(blob));
         }
         self.hot = max_hot;
+    }
+
+    /// [`Level::trim`] for work that goes over a whole map, called after each
+    /// tile edited: nothing until a quarter more than `most` tiles are hot,
+    /// then many are cooled at once, in parallel. They come back as they
+    /// were, their heights being on the grid the codec stores.
+    pub fn trim_now_and_then(&mut self, most: usize) {
+        if self.hot > most + most / 4 {
+            self.trim(most);
+        }
     }
 
     /// Drop slab tiles in which no column exists any more.
@@ -622,6 +682,8 @@ impl Level {
     /// Mark every tile dirty (after a wholesale replacement such as undo of a
     /// structural change).
     pub fn mark_all_dirty(&mut self) {
+        // What it was asked about before it was set aside is no longer so.
+        self.touched.stop();
         self.dirty.extend(self.tiles.keys().copied());
     }
 
@@ -734,6 +796,40 @@ mod tests {
         assert_eq!(l.view(TilePos::new(0, 0)).unwrap().top.get(0), -10.0);
     }
 
+    /// Whichever way a tile shared with a copy is edited, on either side, the
+    /// other keeps it as it was.
+    #[test]
+    fn a_tile_shared_with_a_copy_is_edited_apart() {
+        let pos = TilePos::new(1, -1);
+        type Change = fn(&mut Level, TilePos);
+        let ways: [(&str, Change); 3] = [
+            ("in place", |l, p| l.tile_mut(p).unwrap().top.fill(-10.0)),
+            ("checked out", |l, p| {
+                let mut t = l.check_out(p, false).unwrap().into_tile();
+                t.top.fill(-10.0);
+                l.check_in(p, t);
+            }),
+            ("encoded, then edited", |l, p| {
+                l.encode_blobs(&[p]);
+                l.tile_mut(p).unwrap().top.fill(-10.0);
+            }),
+        ];
+        for (way, change) in ways {
+            for of_the_copy in [false, true] {
+                let mut l = level_with(3);
+                l.tile_mut(pos).unwrap().top.set(3, 5.0);
+                let mut copy = l.copy_unfrozen();
+                let (edited, kept) = if of_the_copy { (&mut copy, &mut l) } else { (&mut l, &mut copy) };
+                change(edited, pos);
+                assert_eq!(edited.view(pos).unwrap().top.get(3), -10.0, "{way}");
+                assert_eq!((kept.view(pos).unwrap().top.get(3), kept.view(pos).unwrap().top.get(0)), (5.0, 61.0), "{way}");
+                kept.freeze();
+                kept.trim(0);
+                assert_eq!(kept.view(pos).unwrap().top.get(3), 5.0, "{way}, encoded");
+            }
+        }
+    }
+
     #[test]
     fn an_unfrozen_copy_encodes_what_a_snapshot_does() {
         let mut l = level_with(3);
@@ -741,6 +837,8 @@ mod tests {
         l.tile_mut(TilePos::new(1, -1)).unwrap().top.fill(-10.0);
         let mut copy = l.copy_unfrozen();
         assert_eq!(copy.stats().hot_tiles, 1, "only the tile changed since it was encoded is copied whole");
+        // Shared, not copied, until one of the two edits it.
+        assert!(std::ptr::eq(&*copy.view(TilePos::new(1, -1)).unwrap(), &*l.view(TilePos::new(1, -1)).unwrap()));
         // The level is left as it was: its edited tile is still not encoded.
         assert!(l.blobs().is_none());
         l.tile_mut(TilePos::new(0, 0)).unwrap().top.fill(5.0);

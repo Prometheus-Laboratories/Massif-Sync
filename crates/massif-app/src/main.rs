@@ -3,6 +3,7 @@
 
 #[macro_use]
 mod i18n;
+mod export_profiles;
 mod world_export;
 mod workshop;
 mod asset_sections;
@@ -11,6 +12,7 @@ mod settlements_ui;
 mod layout_ui;
 mod structure_pictures;
 mod workshop_cover;
+mod workshop_nodes;
 mod cover_render;
 mod file_names;
 mod inspect;
@@ -38,7 +40,11 @@ mod gradient_ui;
 mod zones_ui;
 mod graphics;
 mod finder;
+mod game_link;
+mod game_players;
+mod game_sync;
 mod graph_kit;
+mod header_fit;
 mod help;
 mod home;
 mod icons;
@@ -54,7 +60,10 @@ mod lod;
 mod map_render;
 mod map_view;
 mod mc_import;
+mod nav;
+mod nav_land;
 mod measure;
+mod memory;
 mod paint_check;
 mod menu;
 mod menubar;
@@ -66,10 +75,12 @@ mod pack_share;
 mod packs;
 mod palettes;
 mod keep_away_ui;
+mod filter_preview;
 mod panels;
 mod perf;
 mod picker;
 mod player;
+mod player_land;
 mod quit;
 mod real_terrain;
 mod map_size;
@@ -84,6 +95,7 @@ mod diorama;
 mod reshape;
 mod snowfall_ui;
 mod populate_ui;
+mod preview;
 mod species_ui;
 mod grow_trees;
 mod tree_atlas;
@@ -94,6 +106,8 @@ mod run_script;
 mod path_3d;
 mod path_draft;
 mod path_preview;
+mod path_styles;
+mod river_3d;
 mod curve_draft;
 mod select;
 mod settings_backup;
@@ -114,6 +128,8 @@ mod terrain_live;
 mod graph_areas;
 mod terrain;
 mod structure_tool;
+mod structure_hand;
+mod structure_ghost;
 mod building_tool;
 mod terrain_view;
 mod text_keys;
@@ -125,16 +141,26 @@ mod tree_sheet;
 mod tree_sizes;
 mod true_color;
 mod update;
+mod update_dialog;
+mod update_install;
 mod versions;
 mod view3d;
+mod view3d_cells;
+mod view3d_models;
 mod screens;
 mod view_image;
+#[cfg(windows)]
+mod whole_rows;
 mod widgets;
 mod app_icon;
 
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    // An update's own errands, and what one left (see `update_install`).
+    if !update_install::begin() {
+        return Ok(());
+    }
     // Every step of the start written down, panics too (see `startup`).
     startup::begin();
     startup::log_warnings();
@@ -155,9 +181,10 @@ fn main() -> eframe::Result {
         finder::register();
         startup::note(&format!(".massif and .massifpack files made Massif's, in {} ms", started.elapsed().as_millis()));
     });
+    preview::start();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Massif")
-        .with_app_id("massif")
+        .with_title(preview::name())
+        .with_app_id(preview::APP_ID)
         .with_inner_size([1600.0, 1000.0])
         .with_min_inner_size([960.0, 640.0])
         .with_icon(app_icon::startup());
@@ -174,6 +201,7 @@ fn main() -> eframe::Result {
     // What WGPU_BACKEND names, or not a graphics API that failed to draw a
     // first frame on this computer.
     setup.instance_descriptor.backends = startup::backends();
+    setup.instance_descriptor.backend_options.dx12.shader_compiler = startup::dx12_compiler();
     // Among the cards and APIs found, one that can draw in the window.
     setup.native_adapter_selector = Some(startup::adapter_selector(setup.power_preference));
     let base = setup.device_descriptor.clone();

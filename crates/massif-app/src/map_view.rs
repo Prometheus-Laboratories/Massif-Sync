@@ -1,5 +1,6 @@
 //! The 2D map editor: navigation, brush strokes and overlays.
 
+use crate::tools::RiverHit;
 use crate::doc::Document;
 use crate::map_render::{CHUNK_PX, ChunkKey, MAX_LOD, MapCache, MapMode, MapStyle};
 use crate::theme::{self, Icon, Palette};
@@ -124,41 +125,10 @@ const EXACT_ZOOM: f32 = 3.0;
 /// Largest brush (half its footprint, in blocks) outlined block by block.
 const EXACT_REACH: f32 = 320.0;
 
-/// Tabs for the display modes, or a drop-down when space is short.
-pub fn mode_selector(ui: &mut Ui, mode: &mut MapMode, narrow: bool, id: &str) {
-    if narrow {
-        crate::widgets::combo(id)
-            .width(84.0)
-            .selected_text(crate::i18n::tr_name(mode.label()))
-            .show_ui(ui, |ui| {
-                for m in MapMode::ALL {
-                    ui.selectable_value(mode, m, crate::i18n::tr_name(m.label()));
-                }
-            });
-    } else {
-        for m in MapMode::ALL {
-            if ui.selectable_label(*mode == m, crate::i18n::tr_name(m.label())).clicked() {
-                *mode = m;
-            }
-        }
-    }
-}
-
 /// Per-area state of a map editor.
 /// How near a handle of a river the pointer takes hold of it, in points:
 /// on the handle drawn, or just by it.
 const HANDLE_REACH: f32 = 10.0;
-
-/// What the pointer is over, on a river being laid out.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum RiverHit {
-    /// One of its anchors: the source, a point it passes, its end.
-    Anchor(usize),
-    /// The end of the way it runs by itself.
-    Mouth,
-    /// Its course, at this point of it.
-    Course(usize),
-}
 
 /// The widest brush (in blocks) whose "Keep away from…" is hatched column
 /// by column: a wider one every few columns.
@@ -325,6 +295,8 @@ pub struct MapView {
     /// them for the block it was last drawn at.
     keep_weights: Option<KeepWeights>,
     keep_hatch: Option<KeepHatch>,
+    /// What the brush's options let through, shaded over the map.
+    filter_preview: crate::filter_preview::FilterPreview,
     /// Where the view is gliding to: a zoom (around a point of the screen)
     /// or a framing, reached over a few frames.
     goal: Option<Goal>,
@@ -347,6 +319,10 @@ pub struct MapView {
     spawn_drag: Option<(i32, i32)>,
     /// Where the map's right-click menu was opened, in blocks.
     menu_at: Option<(i32, i32)>,
+    /// A game is linked: the menu can send its player there (set every
+    /// frame); where it was asked to, taken by the app.
+    pub linked: bool,
+    pub teleport: Option<(i32, i32)>,
     /// The mark of the 3D view is held: the 3D view follows the pointer.
     view3d_grab: bool,
     /// The terrain generator's Live preview, drawn over the map without
@@ -380,6 +356,14 @@ pub struct Framing {
     zoom: f32,
     fitted: Option<u64>,
     fit_view: Option<([f64; 2], f32, Vec2)>,
+}
+
+impl Framing {
+    /// The view's `center` and `zoom` as they were left on the map that is
+    /// now `generation`: not framed whole again.
+    pub fn at(center: [f64; 2], zoom: f32, generation: u64) -> Self {
+        Self { center, zoom, fitted: Some(generation), fit_view: None }
+    }
 }
 
 impl Default for MapView {
@@ -420,6 +404,7 @@ impl Default for MapView {
             auto_preview: None,
             keep_weights: None,
             keep_hatch: None,
+            filter_preview: Default::default(),
             auto_classes: None,
             goal: None,
             velocity: Vec2::ZERO,
@@ -431,6 +416,8 @@ impl Default for MapView {
             measure_from: None,
             spawn_drag: None,
             menu_at: None,
+            linked: false,
+            teleport: None,
             view3d_grab: false,
             live: Vec::new(),
             areas: Default::default(),
@@ -527,12 +514,23 @@ impl Overlays {
 /// layer's or a palette's Alt-click on its eye): a pill in the accent;
 /// returns whether it was clicked, to show every layer as before.
 pub fn solo_chip(ui: &mut Ui, reg: &massif_core::registry::Registry) -> bool {
-    let Some(solo) = &reg.solo else { return false };
+    let Some(text) = solo_text(reg) else { return false };
     let pal = Palette::of(ui);
-    let text = egui::RichText::new(format!("{}  {}  {}", theme::glyph(Icon::ScanEye), tr!("Solo: {name}", name = crate::i18n::tr_name(&solo.name)), theme::glyph(Icon::X))).size(11.5).color(pal.accent);
+    let text = egui::RichText::new(text).size(11.5).color(pal.accent);
     ui.add(egui::Button::new(text).stroke(Line::new(1.0, pal.accent)).fill(pal.accent_soft).corner_radius(theme::PILL).truncate())
         .on_hover_text(tr!("Layers shown alone. Click to show every layer as before"))
         .clicked()
+}
+
+fn solo_text(reg: &massif_core::registry::Registry) -> Option<String> {
+    let solo = reg.solo.as_ref()?;
+    Some(format!("{}  {}  {}", theme::glyph(Icon::ScanEye), tr!("Solo: {name}", name = crate::i18n::tr_name(&solo.name)), theme::glyph(Icon::X)))
+}
+
+/// How wide [`solo_chip`] is at the most, a long name being cut; `None`
+/// where there is none.
+pub fn solo_chip_width(ui: &Ui, reg: &massif_core::registry::Registry) -> Option<f32> {
+    solo_text(reg).map(|t| (crate::header_fit::button(ui, &t) + 2.0).min(220.0))
 }
 
 impl MapView {
@@ -594,51 +592,11 @@ impl MapView {
         }
     }
 
-    /// Display-mode tabs and toggles, shown in the area header.
-    pub fn header(&mut self, ui: &mut Ui, overlays: &mut Overlays, tools: &mut ToolState) {
-        let narrow = ui.available_width() < 420.0;
-        mode_selector(ui, &mut self.mode, narrow, "map mode");
-        ui.separator();
-        ui.toggle_value(&mut self.contours, theme::glyph(Icon::Spline).to_string())
-            .on_hover_text(tr!("Contour lines"))
-            .context_menu(|ui| overlays.contour_settings(ui));
-        crate::widgets::form_menu_button(ui, theme::glyph(Icon::ChevronDown).to_string(), |ui| overlays.contour_settings(ui))
-            .response
-            .on_hover_text(tr!("Contour lines: interval, strength, colour"));
-        let mut steps = !self.smooth;
-        if ui
-            .toggle_value(&mut steps, theme::glyph(Icon::Blocks).to_string())
-            .on_hover_text(tr!("Block steps: each block shaded at its own height, as in the game. Off: a smooth shading of the ground's shape"))
-            .changed()
-        {
-            self.smooth = !steps;
-        }
-        // The objects as they are drawn now; a click shows or hides them
-        // whatever the tool, until the right-click's Automatic.
-        let mut objects = self.objects_shown(tools.tool);
-        let r = ui
-            .add_enabled(!self.mode.is_analysis(), egui::Button::selectable(objects, theme::glyph(Icon::TreePine).to_string()))
-            .on_hover_text(tr!("Objects: the trees, bushes and rocks of the layers, shown or hidden whatever the tool. Right-click ▸ Automatic: shown with the Decor tools and in True Colour, hidden in the Biome view and with the Sculpt and Paint tools. Never in the Height, Slope and Relief views"))
-            .on_disabled_hover_text(tr!("Objects: never drawn in the Height, Slope and Relief views, which read the shape of the ground"));
-        if r.clicked() {
-            objects = !objects;
-            self.objects = Some(objects);
-        }
-        r.context_menu(|ui| {
-            let mut auto = self.objects.is_none();
-            if crate::widgets::checkbox(ui, &mut auto, tr!("Automatic")).on_hover_text(tr!("Shown with the Decor tools and in True Colour, hidden in the Biome view and with the Sculpt and Paint tools")).changed() {
-                self.objects = if auto { None } else { Some(objects) };
-            }
-        });
-        ui.toggle_value(&mut self.show_water, theme::glyph(Icon::Waves).to_string())
-            .on_hover_text(tr!("Show water: off, the ground under the water and lava shows, to paint it. Only the view changes, never the map"));
-        ui.toggle_value(&mut self.grid, theme::glyph(Icon::Grid3x3).to_string())
-            .on_hover_text(tr!("Grid of chunks, tiles and region files (r.x.z.mca, 512 blocks)"));
-        ui.toggle_value(&mut tools.show_annotations, theme::glyph(Icon::PenLine).to_string())
-            .on_hover_text(tr!("Annotations, on the map and in 3D: the marks painted with the Annotations tool. They are never exported"));
-        ui.toggle_value(&mut tools.show_spawn, theme::glyph(Icon::MapPinHouse).to_string()).on_hover_text(tr!("The spawn point's pin, on the map and in 3D"));
-        ui.toggle_value(&mut tools.show_player, theme::glyph(Icon::PersonStanding).to_string()).on_hover_text(tr!("The 3D view's mark: where its camera or player stands, and the way it looks"));
-        ui.separator();
+    /// The modes and what is shown, in the area's header, fitted to its room
+    /// (see `header_fit`). `more`: what the app adds last, each with its
+    /// width.
+    pub fn header(&mut self, ui: &mut Ui, overlays: &mut Overlays, tools: &mut ToolState, more: &mut [crate::header_fit::Extra]) {
+        use crate::header_fit as fit;
         // The Layer tool edits the layer the map is cut at: in hand, the
         // map is cut.
         if tools.tool == Tool::Layer {
@@ -653,22 +611,106 @@ impl MapView {
                 self.layer_synced = *y;
             }
         }
-        let mut under = self.cut.is_some();
-        if ui
-            .toggle_value(&mut under, theme::glyph(Icon::SquareSplitVertical).to_string())
-            .on_hover_text(tr!("Underground: the map cut through at a height, its caves, water and lava as a plan"))
-            .changed()
-        {
-            self.cut = under.then_some(self.cut_y);
+        let icons = [Icon::Spline, Icon::Blocks, Icon::TreePine, Icon::Waves, Icon::Grid3x3, Icon::PenLine, Icon::MapPinHouse, Icon::PersonStanding, Icon::SquareSplitVertical];
+        const CUT: usize = 9;
+        let mut widths = icons.map(|i| fit::icon(ui, i)).to_vec();
+        widths[0] += fit::separator(ui) + ui.spacing().item_spacing.x + fit::icon(ui, Icon::ChevronDown);
+        widths[8] += fit::separator(ui);
+        // The height of the cut beside its button; shorter in a short header.
+        let cut = self.cut.is_some();
+        let mut field = 150.0;
+        if cut {
+            widths.push(field);
         }
-        if let Some(y) = &mut self.cut {
-            // One control for the height of the cut: slid over the game's
-            // usual heights, or typed (any height of the map).
-            let width = if ui.available_width() > 190.0 { 150.0 } else { 84.0 };
-            ui.add(crate::widgets::Field::new(y, -64..=319).clamping(egui::SliderClamping::Never).width(width).suffix(" y"))
-                .on_hover_text(tr!("The height the map is cut at, in blocks: slide or type it. PageUp and PageDown move it a layer, Shift 8"));
-            *y = (*y).clamp(-2032, 2031);
-            self.cut_y = *y;
+        widths.extend(more.iter().map(|m| m.0));
+        if cut && !fit::whole(ui, &widths) {
+            field = 84.0;
+            widths[CUT] = field;
+        }
+        let mut mode = self.mode;
+        fit::header(ui, &mut mode, "map mode", &widths, |ui, k, menu| {
+            if (k == 0 || k == 8) && !menu {
+                ui.separator();
+            }
+            let glyph = icons.get(k).map(|&i| theme::glyph(i).to_string()).unwrap_or_default();
+            match k {
+                0 => {
+                    ui.toggle_value(&mut self.contours, glyph).on_hover_text(tr!("Contour lines")).context_menu(|ui| overlays.contour_settings(ui));
+                    fit::settings(ui, menu, |ui| overlays.contour_settings(ui)).on_hover_text(tr!("Contour lines: interval, strength, colour"));
+                }
+                1 => {
+                    let mut steps = !self.smooth;
+                    if ui.toggle_value(&mut steps, glyph).on_hover_text(tr!("Block steps: each block shaded at its own height, as in the game. Off: a smooth shading of the ground's shape")).changed() {
+                        self.smooth = !steps;
+                    }
+                }
+                2 => self.objects_button(ui, tools.tool, glyph, menu),
+                3 => {
+                    ui.toggle_value(&mut self.show_water, glyph)
+                        .on_hover_text(tr!("Show water: off, the ground under the water and lava shows, to paint it. Only the view changes, never the map"));
+                }
+                4 => {
+                    ui.toggle_value(&mut self.grid, glyph).on_hover_text(tr!("Grid of chunks, tiles and region files (r.x.z.mca, 512 blocks)"));
+                }
+                5 => {
+                    ui.toggle_value(&mut tools.show_annotations, glyph)
+                        .on_hover_text(tr!("Annotations, on the map and in 3D: the marks painted with the Annotations tool. They are never exported"));
+                }
+                6 => {
+                    ui.toggle_value(&mut tools.show_spawn, glyph).on_hover_text(tr!("The spawn point's pin, on the map and in 3D"));
+                }
+                7 => {
+                    ui.toggle_value(&mut tools.show_player, glyph).on_hover_text(tr!("The 3D view's mark: where its camera or player stands, and the way it looks"));
+                }
+                8 => {
+                    let mut under = self.cut.is_some();
+                    if ui.toggle_value(&mut under, glyph).on_hover_text(tr!("Underground: the map cut through at a height, its caves, water and lava as a plan")).changed() {
+                        self.cut = under.then_some(self.cut_y);
+                    }
+                }
+                CUT if cut => {
+                    if let Some(y) = &mut self.cut {
+                        // One control for the height of the cut: slid over the
+                        // game's usual heights, or typed (any height of the map).
+                        ui.add(crate::widgets::Field::new(y, -64..=319).clamping(egui::SliderClamping::Never).width(field).suffix(" y"))
+                            .on_hover_text(tr!("The height the map is cut at, in blocks: slide or type it. PageUp and PageDown move it a layer, Shift 8"));
+                        *y = (*y).clamp(-2032, 2031);
+                        self.cut_y = *y;
+                    }
+                }
+                _ => {
+                    if let Some(m) = more.get_mut(k - CUT - cut as usize) {
+                        (m.1)(ui);
+                    }
+                }
+            }
+        });
+        self.mode = mode;
+    }
+
+    /// The objects as they are drawn now; a click shows or hides them
+    /// whatever the tool, until Automatic, in its right-click's menu (in the
+    /// header's menu, beside it).
+    fn objects_button(&mut self, ui: &mut Ui, tool: Tool, glyph: String, menu: bool) {
+        let mut objects = self.objects_shown(tool);
+        let r = ui
+            .add_enabled(!self.mode.is_analysis(), egui::Button::selectable(objects, glyph))
+            .on_hover_text(tr!("Objects: the trees, bushes and rocks of the layers, shown or hidden whatever the tool. Right-click ▸ Automatic: shown with the Decor tools and in True Colour, hidden in the Biome view and with the Sculpt and Paint tools. Never in the Height, Slope and Relief views"))
+            .on_disabled_hover_text(tr!("Objects: never drawn in the Height, Slope and Relief views, which read the shape of the ground"));
+        if r.clicked() {
+            objects = !objects;
+            self.objects = Some(objects);
+        }
+        let mut automatic = |ui: &mut Ui| {
+            let mut auto = self.objects.is_none();
+            if crate::widgets::checkbox(ui, &mut auto, tr!("Automatic")).on_hover_text(tr!("Shown with the Decor tools and in True Colour, hidden in the Biome view and with the Sculpt and Paint tools")).changed() {
+                self.objects = if auto { None } else { Some(objects) };
+            }
+        };
+        if menu {
+            crate::header_fit::settings(ui, menu, automatic);
+        } else {
+            r.context_menu(|ui| automatic(ui));
         }
     }
 
@@ -737,6 +779,8 @@ impl MapView {
             }
         }
         let n = plan.course.len();
+        // Its blocks show already: a thin line down its middle.
+        let shown = handles.is_some_and(|h| h.0.made.is_some());
         if n >= 2 {
             // Points a pixel and a half apart at least, with how far down
             // the river they are.
@@ -747,7 +791,7 @@ impl MapView {
                     pts.push((p, k as f32 / (n - 1) as f32));
                 }
             }
-            let width = |t: f32| (spec.width + (spec.width_end - spec.width) * t) * self.zoom;
+            let width = |t: f32| if shown { 0.0 } else { (spec.width + (spec.width_end - spec.width) * t) * self.zoom };
             // In pieces of steady width, the width growing downstream.
             let pieces: Vec<&[(Pos2, f32)]> = pts.chunks(24).collect();
             let joined = |k: usize| -> Vec<Pos2> {
@@ -758,17 +802,15 @@ impl MapView {
                 v
             };
             for (layer, color) in [
-                (0, water.gamma_multiply(0.14)),
-                (1, Color32::from_rgba_unmultiplied(6, 24, 56, 170)),
-                (2, water.gamma_multiply(0.92)),
+                (1, Color32::from_rgba_unmultiplied(6, 24, 56, if shown { 70 } else { 170 })),
+                (2, if shown { Color32::from_white_alpha(120) } else { water.gamma_multiply(0.92) }),
             ] {
                 for k in 0..pieces.len() {
                     let t = pieces[k][pieces[k].len() / 2].1;
                     let w = width(t);
                     let stroke = match layer {
-                        0 => w + 2.0 * spec.banks * self.zoom,
-                        1 => w.max(2.5) + 2.0,
-                        _ => w.max(2.5),
+                        1 => w.max(1.5) + 2.0,
+                        _ => w.max(1.5),
                     };
                     let line = joined(k);
                     if line.len() >= 2 {
@@ -840,7 +882,7 @@ impl MapView {
         let Some(draft) = &tools.river_draft else { return };
         let font = FontId::proportional(12.5);
         let text = painter.layout_no_wrap(draft.summary(), font.clone(), Color32::from_gray(225));
-        let dig = painter.layout_no_wrap(tr!("Dig river").to_owned(), FontId::proportional(12.5), Color32::WHITE);
+        let dig = painter.layout_no_wrap(tools::river_verb(draft, &tools.river).to_owned(), FontId::proportional(12.5), Color32::WHITE);
         let enter = painter.layout_no_wrap("⏎".to_owned(), FontId::proportional(11.0), Color32::from_white_alpha(170));
         let cancel = painter.layout_no_wrap(tr!("Cancel").to_owned(), font, Color32::from_gray(210));
         let esc = painter.layout_no_wrap("esc".to_owned(), FontId::proportional(10.5), Color32::from_gray(130));
@@ -961,6 +1003,12 @@ impl MapView {
     #[cfg(test)]
     pub fn keep_hatched(&self) -> bool {
         self.keep_hatch.is_some()
+    }
+
+    /// Whether what the brush's options let through is shaded, up to date.
+    #[cfg(test)]
+    pub fn filter_shaded(&self) -> bool {
+        self.filter_preview.settled()
     }
 
     /// Hatch the columns under the brush where "Keep away from…" stops it,
@@ -1181,7 +1229,6 @@ impl MapView {
     }
 
     /// Where block coordinates `(x, z)` were on the screen, last frame.
-    #[cfg(test)]
     pub fn screen_of(&self, x: f64, z: f64) -> Pos2 {
         self.to_screen(self.canvas, x, z)
     }
@@ -1201,7 +1248,6 @@ impl MapView {
     }
 
     /// The map's area on screen, under its bar.
-    #[cfg(test)]
     pub fn canvas(&self) -> Rect {
         self.canvas
     }
@@ -1645,8 +1691,19 @@ impl MapView {
                     let width = tools.road.width * self.zoom;
                     crate::path_draft::wheel(doc, tools, p, &screen, width, ui, response.id)
                 };
-                if bent {
-                    // The point under the pointer bends.
+                let widened = tools.tool == Tool::River && scroll.y != 0.0 && zoom_delta == 1.0 && {
+                    let hit = tools.river_draft.as_ref().and_then(|d| self.river_hit(canvas, d, &tools.river, p));
+                    match (hit, &mut tools.river_draft) {
+                        (Some(RiverHit::Anchor(k)), Some(d)) => {
+                            d.layout.widen(k, (scroll.y * 0.004).exp());
+                            d.plan(doc, &tools.river, None);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if bent || widened {
+                    // The point under the pointer bends, or its river widens.
                 } else if zoom_delta != 1.0 {
                     self.goal = None;
                     self.zoom_at(canvas, p, zoom_delta);
@@ -1753,7 +1810,7 @@ impl MapView {
                 if let Some(p) = pointer {
                     let screen = |q: (f32, f32), _: f32| Some(self.to_screen(canvas, q.0 as f64, q.1 as f64));
                     let width = tools.road.width * self.zoom;
-                    crate::path_draft::press(doc, tools, Some((x as f32, z as f32)), p, secondary, &screen, width, response.id);
+                    crate::path_draft::press(doc, tools, Some((x as f32, z as f32)), p, secondary, modifiers.shift, &screen, width, response.id);
                 }
             } else if tools.tool == Tool::River {
                 let at = (x as f32, z as f32);
@@ -1762,60 +1819,17 @@ impl MapView {
                     _ => None,
                 };
                 self.river_offset = Vec2::ZERO;
-                match (&mut tools.river_draft, hit, secondary) {
-                    // The first click: where it springs (dragged, it moves).
-                    (None, _, false) => {
-                        *feedback = tools::start_river(doc, tools, at.0, at.1);
-                        if tools.river_draft.is_some() {
-                            self.river_grab = Some(0);
-                        }
-                    }
-                    // A point taken hold of: dragged, it moves by as much as
-                    // the pointer, not to it.
-                    (Some(draft), Some(RiverHit::Anchor(k)), false) => {
-                        if let (Some(&a), Some(p)) = (draft.layout.anchors().get(k), pointer) {
-                            self.river_offset = self.to_screen(canvas, a.0 as f64, a.1 as f64) - p;
-                        }
-                        self.river_grab = Some(k);
-                    }
-                    // A point taken away.
-                    (Some(draft), Some(RiverHit::Anchor(k)), true) => {
-                        if tools::remove_river_point(draft, k) {
-                            draft.plan(doc, &tools.river, None);
-                        } else {
-                            tools.river_draft = None;
-                            *feedback = Some(tr!("River dropped").into());
-                        }
-                    }
-                    // Where it runs to by itself, held: its end, to move.
-                    (Some(draft), Some(RiverHit::Mouth), false) => {
-                        let mouth = draft.plan.course.last().copied().unwrap_or(at);
-                        if let Some(p) = pointer {
-                            self.river_offset = self.to_screen(canvas, mouth.0 as f64, mouth.1 as f64) - p;
-                        }
-                        draft.layout.end = Some(mouth);
-                        self.river_grab = Some(draft.layout.anchors().len() - 1);
-                    }
-                    // The course itself: a point it must pass, between the
-                    // two points that leg of it joins, where clicked.
-                    (Some(draft), Some(RiverHit::Course(i)), false) => {
-                        let leg = draft.stops.iter().rposition(|&s| s <= i).unwrap_or(0);
-                        let k = leg.min(draft.layout.through.len());
-                        draft.layout.through.insert(k, at);
-                        draft.plan(doc, &tools.river, Some(k + 1));
-                        self.river_grab = Some(k + 1);
-                    }
-                    // Anywhere else: a point more, where clicked, the last
-                    // one: the river ends there.
-                    (Some(draft), None, false) => {
-                        if let Some(end) = draft.layout.end.replace(at) {
-                            draft.layout.through.push(end);
-                        }
-                        let k = draft.layout.anchors().len() - 1;
-                        draft.plan(doc, &tools.river, Some(k));
-                        self.river_grab = Some(k);
-                    }
-                    _ => {}
+                // A point is dragged by as much as the pointer, not to it.
+                let from = match (&tools.river_draft, hit) {
+                    (Some(d), Some(RiverHit::Anchor(k))) => d.layout.anchors().get(k).copied(),
+                    (Some(d), Some(RiverHit::Mouth)) => d.plan.course.last().copied(),
+                    _ => None,
+                };
+                if let (Some(a), Some(p), false) = (from, pointer, secondary) {
+                    self.river_offset = self.to_screen(canvas, a.0 as f64, a.1 as f64) - p;
+                }
+                if let Some(k) = tools::press_river(doc, tools, hit, at, secondary, 4.0 / self.zoom, feedback) {
+                    self.river_grab = Some(k);
                 }
             } else if tools.tool == Tool::TravelRange {
                 // A click pins the rings' centre, the right button lets
@@ -1847,7 +1861,20 @@ impl MapView {
                 // steps of a village laid out with the Structures tool.
                 if let Some(p) = pointer {
                     let screen = |a: f64, b: f64| self.to_screen(canvas, a, b);
-                    *feedback = crate::settlements_ui::press(doc, tools, (x, z), p, &screen, modifiers.shift || modifiers.command, secondary).or(feedback.take());
+                    // The box round buildings placed by hand, or ⇧ and one
+                    // more of them, first.
+                    let flat = |q: (f32, f32), _: f32| Some(screen(q.0 as f64, q.1 as f64));
+                    let ours = if secondary || tools.tool != Tool::Selection || crate::structure_hand::group(doc, tools).is_empty() {
+                        None
+                    } else {
+                        let more = crate::structure_hand::hit(doc, bx, bz).filter(|_| modifiers.shift);
+                        crate::structure_hand::press(doc, tools, (x, z), p, &flat, more, modifiers.shift)
+                    };
+                    let note = match ours {
+                        Some(note) => note,
+                        None => crate::settlements_ui::press(doc, tools, (x, z), p, &screen, modifiers.shift || modifiers.command, secondary),
+                    };
+                    *feedback = note.or(feedback.take());
                 }
             } else if tools.tool.is_select() {
                 let op = crate::select::combine_of(modifiers, secondary, tools.select_mode);
@@ -1866,7 +1893,7 @@ impl MapView {
                 // on free land.
                 if let Some(p) = pointer {
                     let screen = |q: (f32, f32)| self.to_screen(canvas, q.0 as f64, q.1 as f64);
-                    *feedback = crate::structure_tool::press(doc, tools, (x, z), p, &screen).or(feedback.take());
+                    *feedback = crate::structure_tool::press(doc, tools, (x, z), p, &screen, modifiers.shift).or(feedback.take());
                 }
             } else if tools.tool.is_click() {
                 *feedback = tools::click(doc, tools, bx, bz, inverse);
@@ -1894,26 +1921,22 @@ impl MapView {
             && ui.ctx().memory(|m| m.focused().is_none())
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
-            *feedback = crate::structure_tool::remove(doc, tools, id).or(feedback.take());
+            let note = if crate::structure_hand::group(doc, tools).is_empty() { crate::structure_tool::remove(doc, tools, id) } else { crate::structure_hand::remove(doc, tools) };
+            *feedback = note.or(feedback.take());
         }
-        // Shift R over the map turns the structure in hand, or the building
-        // selected, a quarter clockwise; Alt Shift R the other way. A
-        // structure's outline turns at once, and Turn with it.
-        // With the Selection tool, only for a building of a structure
-        // selected: else Shift R is the settlements'.
-        if response.hovered() && (matches!(tools.tool, Tool::Structure | Tool::Building) || tools.tool == Tool::Selection && tools.building.selected.is_some()) {
-            let ctx = ui.ctx().clone();
-            let turns = if crate::keymap::take(&ctx, crate::keymap::Action::ObjectTurn).is_some() {
+        // R over the map turns the building of a village selected a quarter
+        // clockwise, Shift R the other way. (The structure in hand and those
+        // placed by hand: see `structure_hand::keys`.)
+        if response.hovered() && matches!(tools.tool, Tool::Building | Tool::Selection) && let Some(key) = tools.building.selected {
+            use crate::keymap::{Action, take};
+            let turns = if take(ui.ctx(), Action::ObjectTurn).is_some() {
                 1
-            } else if crate::keymap::take(&ctx, crate::keymap::Action::ObjectTurnBack).is_some() {
+            } else if take(ui.ctx(), Action::ObjectTurnBack).is_some() {
                 3
             } else {
                 0
             };
-            if turns > 0 && tools.tool == Tool::Structure && tools.structure.selected.is_none() {
-                tools.structure.turn = Some((tools.structure.turn.unwrap_or(0) + turns) % 4);
-                ctx.request_repaint();
-            } else if turns > 0 && matches!(tools.tool, Tool::Building | Tool::Selection) && let Some(key) = tools.building.selected {
+            if turns > 0 {
                 *feedback = crate::building_tool::turn_by(doc, tools, key, turns).or(feedback.take());
             }
         }
@@ -1981,8 +2004,8 @@ impl MapView {
                             let at = (at.0 as f32, at.1 as f32);
                             if draft.layout.anchors().get(k) != Some(&at) {
                                 draft.layout.set(k, at);
-                                draft.plan(doc, &tools.river, Some(k));
                             }
+                            draft.plan(doc, &tools.river, Some(k));
                         }
                         ui.ctx().request_repaint();
                     } else {
@@ -2135,6 +2158,10 @@ impl MapView {
                     let overworld = doc.dimension().kind == massif_core::world::DimensionKind::Overworld;
                     if ui.add_enabled(overworld, egui::Button::new(crate::theme::with_icon(Icon::MapPinHouse, tr!("Set spawn here")))).on_disabled_hover_text(tr!("The spawn point is in the Overworld")).clicked() {
                         set = Some((x, z));
+                        ui.close();
+                    }
+                    if self.linked && ui.button(crate::theme::with_icon(Icon::MapPin, tr!("Teleport here in the game"))).clicked() {
+                        self.teleport = Some((x, z));
                         ui.close();
                     }
                     ui.label(egui::RichText::new(format!("x {x}, z {z}")).small().color(Palette::of(ui).weak));
@@ -2297,13 +2324,14 @@ impl MapView {
             if keys.len() <= 4096 {
                 // While the view moves, less of each frame goes to drawing
                 // more of the map (the coarser images stand in): it keeps
-                // up with the hand.
-                if self.last_view != (self.center, self.zoom) || response.dragged() {
+                // up with the hand. (A building carried does not move it, and
+                // the 3D views beside follow it.)
+                if self.last_view != (self.center, self.zoom) || (response.dragged() && tools.structure.rt.gesture().is_none()) {
                     crate::map_render::mark_moving(ui.ctx());
                 }
                 self.last_view = (self.center, self.zoom);
                 let budget = Duration::from_millis(if crate::map_render::moved_lately(ui.ctx()) { 5 } else { 12 });
-                let more = cache.update(ui.ctx(), tools.path_preview.world(doc).map_or(dim, |w| &w.dims[doc.dim]), &doc.world.registry, doc.world.meta.sea_level as f32, style, &keys, budget);
+                let more = cache.update(ui.ctx(), tools.shown_world(doc).map_or(dim, |w| &w.dims[doc.dim]), &doc.world.registry, doc.world.meta.sea_level as f32, style, &keys, budget);
                 if more {
                     ui.ctx().request_repaint();
                 }
@@ -2370,6 +2398,19 @@ impl MapView {
                 if rect.intersects(canvas) {
                     painter.image(*tex, rect, *uv, Color32::WHITE);
                 }
+            }
+
+            // What the brush's options let through.
+            if tools.show_filter && tools.tool.uses_brush() && tools.filter.is_active() {
+                let (x0, z0) = self.to_world(canvas, canvas.min);
+                let (x1, z1) = self.to_world(canvas, canvas.max);
+                let seen = massif_core::BlockRect::new(x0.floor() as i32, z0.floor() as i32, x1.ceil() as i32, z1.ceil() as i32);
+                let land: Vec<egui::Painter> = self.land_rects(canvas, doc, canvas).into_iter().map(|r| painter.with_clip_rect(r)).collect();
+                let mut preview = std::mem::take(&mut self.filter_preview);
+                preview.show(ui.ctx(), &land, seen, self.zoom, doc, &tools.filter, pal.accent, &|x, z| self.to_screen(canvas, x as f64, z as f64));
+                self.filter_preview = preview;
+            } else {
+                self.filter_preview.clear();
             }
 
             // Map outline.
@@ -2594,6 +2635,9 @@ impl MapView {
             // No structure in hand to place while selecting or laying a
             // village out.
             let hover = pointer.filter(|_| response.hovered() && tools.tool != Tool::Selection && !crate::settlements_ui::laying(tools)).map(|p| self.to_world(canvas, p)).map(|(x, z)| (x.floor() as i32, z.floor() as i32));
+            if tools.tool == Tool::Structure && hover.is_some() {
+                tools.structure.rt.hover(hover.filter(|&(x, z)| crate::structure_tool::hit(doc, None, x, z).is_none()));
+            }
             crate::structure_tool::draw(ui.ctx(), &painter, canvas, &screen, self.zoom, hover, doc, tools);
             if hover.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);

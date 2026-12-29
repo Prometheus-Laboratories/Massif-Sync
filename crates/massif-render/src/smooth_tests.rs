@@ -150,7 +150,7 @@ fn what_a_sample_costs() {
 }
 
 /// Ask for samples as the view does, frame after frame, until `until`.
-fn settle(r: &mut Renderer, camera: &Camera, light: &Light, until: u32) {
+pub(crate) fn settle(r: &mut Renderer, camera: &Camera, light: &Light, until: u32) {
     let started = Instant::now();
     loop {
         r.follow();
@@ -159,6 +159,18 @@ fn settle(r: &mut Renderer, camera: &Camera, light: &Light, until: u32) {
         }
         assert!(started.elapsed().as_secs() < 120, "{} of {until} samples", r.samples);
         r.live(camera, light, false, until, until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Wait for what was asked once to be drawn, the view still shown: the
+/// thread stops half a second after it no longer is, and on a graphics card
+/// kept by others that would be in the middle of the image, for ever.
+pub(crate) fn finish(r: &Renderer) {
+    let started = Instant::now();
+    while r.working() {
+        assert!(started.elapsed().as_secs() < 120, "the image is drawn to its end");
+        r.still_shown();
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -210,9 +222,7 @@ fn an_image_in_bands_is_the_one_drawn_whole() {
     let whole = r.read_image().unwrap().2;
     r.reseed(50);
     r.live(&camera, &light, true, 1, 1);
-    while r.working() {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    finish(&r);
     assert!(r.read_image().unwrap().2 == whole, "moving: another image");
 }
 
