@@ -11,7 +11,7 @@ use massif_core::rules::Preset;
 type App = Harness<'static, MassifApp>;
 
 fn app(tiles: i32) -> App {
-    let mut h = Harness::builder().with_size(vec2(1600.0, 900.0)).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+    let mut h = Harness::builder().with_size(vec2(1600.0, 900.0)).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
         theme::install(&cc.egui_ctx);
         let mut app = MassifApp::for_tests(generate(&GenParams { tiles_x: tiles, tiles_z: tiles, landform: Landform::Hills, ..GenParams::default() }));
         app.settings.theme = ThemeChoice::Dark;

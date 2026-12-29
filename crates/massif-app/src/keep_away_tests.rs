@@ -124,7 +124,7 @@ fn keep_away_settings_render() {
         let reg = world.registry.clone();
         let mut keep = Some(KeepAway { near: vec![Near::Block("fence".into()), Near::Structures, Near::Column(massif_core::filter::Match::Water)], distance: 5.0, soft: 2.0 });
         let mut near = Some(KeepAway { near: vec![Near::Column(massif_core::filter::Match::Water)], distance: 6.0, soft: 4.0 });
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(340.0, 340.0)).with_pixels_per_point(ppp).with_accessibility_check(false).wgpu().build_ui(move |ui| {
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(340.0, 340.0)).with_pixels_per_point(ppp).with_accessibility_check(false).renderer(crate::test_gpu()).build_ui(move |ui| {
             crate::theme::install(ui.ctx());
             egui::Frame::new().fill(crate::theme::Palette::of(ui).panel).inner_margin(12).show(ui, |ui| {
                 crate::panels::section(ui, crate::theme::Icon::Ruler, tr!("Distance"));
@@ -138,7 +138,7 @@ fn keep_away_settings_render() {
         let map = world.dims[0].clone();
         let settings = massif_core::populate::Settings { keep_away: Some(KeepAway { near: vec![Near::Structures], ..Default::default() }), ..Default::default() };
         let mut form = crate::populate_ui::PopulateForm::new(map, world.registry.clone(), Default::default(), 62, Some(settings));
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(760.0, 760.0)).with_pixels_per_point(ppp).with_accessibility_check(false).wgpu().build_ui(move |ui| {
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(760.0, 760.0)).with_pixels_per_point(ppp).with_accessibility_check(false).renderer(crate::test_gpu()).build_ui(move |ui| {
             crate::theme::install(ui.ctx());
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 form.ui(ui, &crate::populate_ui::Villages::Ready, true);

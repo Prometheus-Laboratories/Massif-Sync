@@ -71,7 +71,7 @@ fn harness(dt: f32) -> H {
         .with_size(vec2(1600.0, 1000.0))
         .with_step_dt(dt)
         .with_accessibility_check(false)
-        .wgpu()
+        .renderer(crate::test_gpu())
         .build_eframe(move |cc| {
             theme::install(&cc.egui_ctx);
             cc.egui_ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);

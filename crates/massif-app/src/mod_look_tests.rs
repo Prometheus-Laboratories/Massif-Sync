@@ -200,7 +200,7 @@ fn a_wood_on_gentle_hills() {
         }
     }
     history.commit();
-    let mut h: Harness<'static, MassifApp> = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+    let mut h: Harness<'static, MassifApp> = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
         theme::install(&cc.egui_ctx);
         MassifApp::for_tests(world)
     });
@@ -432,7 +432,7 @@ fn a_dense_forest_costs() {
     };
     for ppp in std::env::var("MASSIF_PERF_PPP").map_or(vec![1.0f32, 2.0], |v| vec![v.parse().unwrap()]) {
         let map = world.clone();
-        let mut h: Harness<'static, MassifApp> = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).with_pixels_per_point(ppp).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+        let mut h: Harness<'static, MassifApp> = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).with_pixels_per_point(ppp).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
             theme::install(&cc.egui_ctx);
             MassifApp::for_tests(map)
         });

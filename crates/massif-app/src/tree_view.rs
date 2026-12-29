@@ -1501,7 +1501,7 @@ mod tests {
                 eprintln!("{name} {scale:?}: {} limbs, {} cards in {:?}", pl.limbs.len(), pl.cards.len(), t.elapsed());
                 let model = std::cell::OnceCell::new();
                 let views = [View::default(), View { yaw: 2.6, pitch: 0.18, ..View::default() }, View { zoom: 2.6, pitch: 0.3, ..View::default() }];
-                let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1500.0, 560.0)).with_pixels_per_point(2.0).wgpu().build_ui(move |ui| {
+                let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1500.0, 560.0)).with_pixels_per_point(2.0).renderer(crate::test_gpu()).build_ui(move |ui| {
                     let m = model.get_or_init(|| {
                         let mut m = plant(ui.ctx(), &pl, 0.0, 0.0, None);
                         m.lay_floor(ui.ctx(), None, "minecraft:grass_block");
@@ -1573,7 +1573,7 @@ mod tests {
                 let p = TreeParams { engine: Engine::Growth, ..preset.params_at(scale) };
                 for gpu in [false, true] {
                     let pl = massif_core::treegen::plant(&p);
-                    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(2000.0, 560.0)).with_pixels_per_point(ppp).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+                    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(2000.0, 560.0)).with_pixels_per_point(ppp).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
                         crate::theme::install(&cc.egui_ctx);
                         Shots { pl, models: Vec::new(), gpu, sway: false }
                     });
@@ -1635,7 +1635,7 @@ mod tests {
             let (p2, cat2) = (p.clone(), cat.clone());
             let views = [View::default(), View { pitch: -0.45, yaw: 2.2, ..View::default() }, View { zoom: 3.0, pitch: 0.15, pan: [0.0, -0.2], ..View::default() }];
             let model = std::cell::OnceCell::new();
-            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1500.0, 560.0)).with_pixels_per_point(2.0).wgpu().build_ui(move |ui| {
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1500.0, 560.0)).with_pixels_per_point(2.0).renderer(crate::test_gpu()).build_ui(move |ui| {
                 let m = model.get_or_init(|| grown(ui.ctx(), &p, cat.as_deref(), grows));
                 let full = ui.max_rect();
                 ui.painter().rect_filled(full, 0.0, crate::theme::Palette::of(ui).canvas);
@@ -1654,7 +1654,7 @@ mod tests {
                 for (theme, dark, high) in [("dark", true, false), ("light", false, false), ("high", true, true)] {
                     let model = std::cell::OnceCell::new();
                     let (p, cat) = (p2.clone(), cat2.clone());
-                    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 500.0)).with_pixels_per_point(2.0).wgpu().build_ui(move |ui| {
+                    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 500.0)).with_pixels_per_point(2.0).renderer(crate::test_gpu()).build_ui(move |ui| {
                         let m = model.get_or_init(|| {
                             crate::theme::install(ui.ctx());
                             crate::theme::set_access(ui.ctx(), high, false);

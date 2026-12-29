@@ -54,7 +54,7 @@ fn differing(a: &[u8], b: &[u8], w: usize) -> (usize, [usize; 4]) {
 
 #[test]
 fn undo_shows_what_a_whole_redraw_shows() {
-    let mut h: H = egui_kittest::Harness::builder().with_size(vec2(1100.0, 700.0)).with_pixels_per_point(1.0).with_step_dt(1.0 / 60.0).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+    let mut h: H = egui_kittest::Harness::builder().with_size(vec2(1100.0, 700.0)).with_pixels_per_point(1.0).with_step_dt(1.0 / 60.0).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
         theme::install(&cc.egui_ctx);
         MassifApp::for_tests(generate(&GenParams { tiles_x: 6, tiles_z: 6, ..GenParams::default() }))
     });
@@ -134,7 +134,7 @@ fn undo_shows_what_a_whole_redraw_shows() {
 /// it as they are drawn.
 #[test]
 fn undoing_a_stroke_leaves_the_rest_of_the_map_drawn() {
-    let mut h: H = egui_kittest::Harness::builder().with_size(vec2(1100.0, 700.0)).with_pixels_per_point(1.0).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+    let mut h: H = egui_kittest::Harness::builder().with_size(vec2(1100.0, 700.0)).with_pixels_per_point(1.0).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
         theme::install(&cc.egui_ctx);
         MassifApp::for_tests(generate(&GenParams { tiles_x: 10, tiles_z: 10, ..GenParams::default() }))
     });

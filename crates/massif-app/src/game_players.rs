@@ -616,7 +616,7 @@ mod tests {
         let skin = egui::ColorImage::from_rgba_unmultiplied([64, 64], skin.as_raw());
         let frame = Arc::new(frame);
         let mut texture: Option<TextureHandle> = None;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 300.0 * frame.players.len() as f32)).wgpu().build_ui(move |ui| {
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 300.0 * frame.players.len() as f32)).renderer(crate::test_gpu()).build_ui(move |ui| {
             let id = texture.get_or_insert_with(|| ui.ctx().load_texture("skin", skin.clone(), egui::TextureOptions::NEAREST)).id();
             let painter = ui.painter();
             painter.rect_filled(ui.max_rect(), 0, Color32::from_rgb(120, 160, 220));

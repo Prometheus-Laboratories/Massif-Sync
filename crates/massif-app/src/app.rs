@@ -13656,7 +13656,7 @@ mod tests {
             .with_size(vec2(960.0, 1500.0))
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let world = generate(&GenParams { tiles_x: 4, tiles_z: 4, landform: Landform::Islands, ..GenParams::default() });
@@ -13933,7 +13933,7 @@ mod tests {
                         .with_size(vec2(width, 600.0))
                         .with_pixels_per_point(ppp)
                         .with_accessibility_check(false)
-                        .wgpu()
+                        .renderer(crate::test_gpu())
                         .build_eframe(move |cc| {
                             theme::install(&cc.egui_ctx);
                             let world = generate(&GenParams { tiles_x: 4, tiles_z: 4, landform: Landform::Islands, ..GenParams::default() });
@@ -14416,7 +14416,7 @@ mod tests {
             .with_size(vec2(1600.0, 2600.0))
             .with_pixels_per_point(ppp)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let mut app = MassifApp::for_tests(world);
@@ -14898,7 +14898,7 @@ mod tests {
             .with_size(vec2(1600.0, 1000.0))
             .with_pixels_per_point(ppp)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let world = generate(&GenParams {
@@ -17374,7 +17374,7 @@ mod tests {
             .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams {
@@ -17441,7 +17441,7 @@ mod tests {
             .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(|cc| MassifApp::new(cc, None));
         eprintln!("harness and app: {:.1} ms", started.elapsed().as_secs_f32() * 1000.0);
         for k in 0..12 {
@@ -17530,7 +17530,7 @@ mod tests {
             .with_size(vec2(900.0, 640.0))
             .with_pixels_per_point(ppp)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() }))
@@ -17613,7 +17613,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder()
             .with_size(vec2(1280.0, 800.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams { tiles_x: 6, tiles_z: 6, landform: Landform::Islands, ..GenParams::default() }))
@@ -17758,7 +17758,7 @@ mod tests {
                 .with_size(vec2(1440.0, 900.0))
                 .with_step_dt(1.0 / 60.0)
                 .with_accessibility_check(false)
-                .wgpu()
+                .renderer(crate::test_gpu())
                 .build_eframe(move |cc| {
                     theme::install(&cc.egui_ctx);
                     MassifApp::for_tests(generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() }))
@@ -17856,7 +17856,7 @@ mod tests {
             .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() }))
@@ -17946,7 +17946,7 @@ mod tests {
             .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() }))
@@ -18080,7 +18080,7 @@ mod tests {
             .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams {
@@ -18439,7 +18439,7 @@ mod tests {
                 .with_size(size)
                 .with_pixels_per_point(ppp)
                 .with_accessibility_check(false)
-                .wgpu()
+                .renderer(crate::test_gpu())
                 .build_eframe(move |cc| {
                     theme::install(&cc.egui_ctx);
                     let world = generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() });
@@ -18697,7 +18697,7 @@ mod tests {
             .with_size(vec2(1600.0, 1000.0))
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let mut world = generate(&GenParams { tiles_x: 4, tiles_z: 4, landform: Landform::Plains, seed: 3, ..GenParams::default() });
@@ -20720,7 +20720,7 @@ mod tests {
             .with_size(vec2(1600.0, 1000.0))
             .with_pixels_per_point(1.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(world)
@@ -21192,7 +21192,7 @@ mod tests {
             .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(|cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams {
@@ -21255,7 +21255,7 @@ mod tests {
             .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(|cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams {
@@ -22094,7 +22094,7 @@ mod tests {
             .with_size(vec2(1200.0, 800.0))
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let mut world = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Plains, seed: 4, ..GenParams::default() });
@@ -23321,7 +23321,7 @@ mod tests {
                 .with_size(vec2(1600.0, 1000.0))
                 .with_pixels_per_point(ppp)
                 .with_accessibility_check(false)
-                .wgpu()
+                .renderer(crate::test_gpu())
                 .build_eframe(move |cc| {
                     theme::install(&cc.egui_ctx);
                     let world = generate(&GenParams { tiles_x: 6, tiles_z: 6, landform: Landform::Mountains, seed: 77, ..GenParams::default() });
@@ -24869,7 +24869,7 @@ mod tests {
             .with_size(vec2(1600.0, 1000.0))
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let mut app = MassifApp::for_tests(world.clone());
@@ -27832,7 +27832,7 @@ mod tests {
             .with_size(size)
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let world = generate(&GenParams { tiles_x: 8, tiles_z: 8, landform: Landform::Islands, ..GenParams::default() });
@@ -28250,7 +28250,7 @@ mod tests {
             .with_size(vec2(std::env::var("MASSIF_NARROW_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(960.0), std::env::var("MASSIF_NARROW_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(1400.0)))
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let world = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Islands, ..GenParams::default() });
@@ -28406,7 +28406,7 @@ mod tests {
         let ppp: f32 = std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
         let gen_kinds = [EditorKind::GenLibrary, EditorKind::GenViewer, EditorKind::GenGraph, EditorKind::GenProps];
         for (w, hgt, tag) in [(1600.0, 1000.0, "large"), (960.0, 640.0, "smallest")] {
-            let mut h = egui_kittest::Harness::builder().with_size(vec2(w, hgt)).with_pixels_per_point(ppp).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(w, hgt)).with_pixels_per_point(ppp).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let mut app = MassifApp::for_tests(generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() }));
                 app.settings.theme = ThemeChoice::Dark;
@@ -28494,7 +28494,7 @@ mod tests {
         }
         assert!(none.dims[0].bounds().is_none(), "no tiles");
         for world in [one, none] {
-            let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 800.0)).with_accessibility_check(false).wgpu().build_eframe(move |cc| {
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 800.0)).with_accessibility_check(false).renderer(crate::test_gpu()).build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(world.clone())
             });
@@ -28551,7 +28551,7 @@ mod tests {
             .with_accessibility_check(false)
             // The help writes the Mac's keys, whose signs few fonts have.
             .allow_missing_glyphs()
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let world = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Islands, ..GenParams::default() });
@@ -28678,7 +28678,7 @@ mod tests {
             .with_size(vec2(1280.0, 800.0))
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let world = generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() });
@@ -28873,7 +28873,7 @@ mod tests {
             .with_size(vec2(w, hgt))
             .with_pixels_per_point(std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let world = generate(&GenParams { tiles_x: 2, tiles_z: 2, landform: Landform::Islands, ..GenParams::default() });
@@ -28971,7 +28971,7 @@ mod tests {
             .with_pixels_per_point(ppp)
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 let mut app = MassifApp::for_tests(generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() }));
@@ -29148,7 +29148,7 @@ mod tests {
             .with_size(vec2(1440.0, 900.0))
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 MassifApp::for_tests(generate(&GenParams { tiles_x: 2, tiles_z: 2, ..GenParams::default() }))
@@ -29212,7 +29212,7 @@ mod tests {
             .with_size(vec2(1280.0, 800.0))
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
-            .wgpu()
+            .renderer(crate::test_gpu())
             .build_eframe(move |cc| {
                 theme::install(&cc.egui_ctx);
                 crate::graphics::set(crate::graphics::Graphics { gpu_pages: 16, ..crate::graphics::Graphics::of(crate::graphics::Preset::Low) });
@@ -29567,7 +29567,7 @@ mod tests {
                 .with_size(vec2(1600.0, 1000.0))
                 .with_pixels_per_point(ppp)
                 .with_accessibility_check(false)
-                .wgpu()
+                .renderer(crate::test_gpu())
                 .build_eframe(move |cc| {
                     theme::install(&cc.egui_ctx);
                     let mut world = generate(&GenParams { tiles_x: 8, tiles_z: 8, landform: Landform::Islands, ..GenParams::default() });
