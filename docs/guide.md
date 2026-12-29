@@ -3377,9 +3377,9 @@ A world, or a part of one, from the relief of a real place on the Earth.
   ribs into them, down the real slope and as deep as it is steep, finer
   ones down their sides to a few blocks: 0 % leaves the slopes smooth,
   50 % is the default. The real relief stays where it is: gullies are as
-  much over it as under it, none wider than about 100 m, none on flat land
-  or by the water. Where the data is as fine as the blocks there is
-  nothing to add, and the setting does nothing.
+  much over it as under it, none wider than about 150 m, none on flat land
+  or by the water. Massif measures how fine the data is: where it is as fine as the blocks there is
+  nothing to add, place by place (a country's survey is often a patchwork).
 - **Preview.** The picture under the small map is the ground it makes, in
   3D at its true proportions: drag to turn it, scroll to come nearer,
   double-click to see it whole again. It follows every setting. The line

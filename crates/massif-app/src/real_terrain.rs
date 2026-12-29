@@ -205,7 +205,9 @@ const PREVIEW: egui::Vec2 = vec2(450.0, 270.0);
 const PREVIEW_TILES: usize = 25;
 /// Where the preview is first seen from: turned from the south, looking
 /// down (degrees), and how far (see [`shade::Camera::Orbit`]).
-const EYE: (f32, f32, f32) = (25.0, 34.0, 0.85);
+const EYE: (f32, f32, f32) = (25.0, 34.0, 0.95);
+/// The sun it is lit by: low, for its slopes to show.
+const SUN: [f32; 2] = [300.0, 26.0];
 
 /// The height the window leaves the dialog's two columns, and the map of
 /// tiles and the preview as tall as fits in it with their words: the whole
@@ -1031,14 +1033,14 @@ impl RealForm {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.making = Some(rx);
-        let (job, store, ctx) = (self.job(), self.store.clone(), ctx.clone());
+        let (job, ctx) = (self.job(), ctx.clone());
         let _ = std::thread::Builder::new().name("massif real preview".into()).spawn(move || {
             let scene = match file {
-                Some(f) => Scene::make(&job, &f.grid(), f.metres_per_px, None),
+                Some(f) => Scene::make(&job, &f.grid(), None),
                 None => {
                     let tiles = Tiles::new(z, tiles);
                     let square = tiles.square_px() as f64 * metres_per_px(job.area.lat, z);
-                    Scene::make(&job, &tiles, store.data_of(&job.area).1, Some(square))
+                    Scene::make(&job, &tiles, Some(square))
                 }
             };
             let _ = tx.send(Made { key, scene: scene.map(Arc::new), complete });
@@ -1073,7 +1075,7 @@ impl RealForm {
             let relief = shade::Relief { heights: &scene.heights, colors: Some(&scene.colors), sea: (scene.fit.sea + 1.0) * scene.scale, water: None };
             let (yaw, pitch, distance) = shot.eye;
             // The ground at its own proportions: what the map will be.
-            let look = shade::Look { camera: shade::Camera::Orbit { yaw, pitch, distance }, back: shot.back, sky: false, ..Default::default() };
+            let look = shade::Look { sun: SUN, camera: shade::Camera::Orbit { yaw, pitch, distance }, back: shot.back, sky: false, ..Default::default() };
             let _ = tx.send(shade::shade(gpu.as_deref(), &relief, None, shade::Surface::Colour, &look, shot.size));
             ctx.request_repaint();
         });
@@ -1087,9 +1089,9 @@ impl RealForm {
 }
 
 impl Scene {
-    /// The ground `job` makes of `source`, whose data is `data_metres`
-    /// apart, as the job itself makes it, on fewer samples.
-    fn make(job: &RealJob, source: &dyn Elevation, data_metres: f64, square: Option<f64>) -> Option<Scene> {
+    /// The ground `job` makes of `source`, as the job itself makes it, on
+    /// fewer samples.
+    fn make(job: &RealJob, source: &dyn Elevation, square: Option<f64>) -> Option<Scene> {
         let a = &job.area;
         let step = (a.width.max(a.depth) as f64 / PREVIEW_N as f64).max(1.0);
         let mut samples = Samples::read(a, source, step);
@@ -1097,7 +1099,7 @@ impl Scene {
         let water = (job.vertical.datum > WATER_DATUM).then_some(job.vertical.datum);
         samples.prepare_at(a.blocks_per_metre, square, water);
         // Gullies narrower than a few samples would only be noise.
-        samples.erode(a.blocks_per_metre, data_metres, strength(job.erosion), water.unwrap_or(0.0), massif_core::gullies::NARROWEST.max(4.0 * step));
+        samples.erode(a.blocks_per_metre, strength(job.erosion), water.unwrap_or(0.0), massif_core::gullies::NARROWEST.max(4.0 * step));
         let span = samples.span()?;
         let fit = job.vertical.fit(span, a.blocks_per_metre);
         let mut registry = massif_core::World::new(Default::default()).registry;
@@ -1115,7 +1117,8 @@ impl Scene {
         let scale = (massif_terrain::space::Space::spacing(lod) / step) as f32;
         heights.iter_mut().for_each(|h| *h *= scale);
         let rect = massif_terrain::space::Rect::new(0, 0, nx as u32, nz as u32);
-        let colors = (0..3).flat_map(|k| ground.iter().map(move |c| shade::linear(c[k]))).collect();
+        // Darker than the blocks: snow would have no shade left to show.
+        let colors = (0..3).flat_map(|k| ground.iter().map(move |c| 0.55 * shade::linear(c[k]))).collect();
         Some(Scene { heights: Grid3d::new(lod, rect, heights), colors: Grid3d::new(lod, rect, colors), scale, span, fit })
     }
 }
@@ -1230,7 +1233,7 @@ pub mod tests {
             let area = Area { lat: v[0], lon: v[1], blocks_per_metre: v[2], width: v[3] as i32, depth: v.get(4).copied().unwrap_or(v[3]) as i32 };
             let started = std::time::Instant::now();
             let read = area.whole_tiles();
-            let (z, data_metres) = store.data_of(&read);
+            let z = store.finest(&read);
             let keys = read.tiles(z);
             let got = store.fetch(&keys, &Default::default(), &Default::default()).unwrap();
             eprintln!("{name}: {} tiles from a coarser zoom, {} of older data, {} failed", got.coarse.len(), got.lesser, got.failed());
@@ -1279,11 +1282,11 @@ pub mod tests {
             if let Some(gpu) = massif_terrain::gpu::Gpu::headless() {
                 let job = RealJob { name: name.into(), area, vertical, source: Source::Online, target: Target::NewWorld, resize: None, repaint: true, palette: BlockPalette::vanilla(), coast: massif_core::real::SMOOTH_COAST, erosion, biomes: false };
                 let began = std::time::Instant::now();
-                let scene = Scene::make(&job, &source, data_metres, Some(square)).unwrap();
+                let scene = Scene::make(&job, &source, Some(square)).unwrap();
                 eprintln!("{name}: the preview's ground in {:.2} s", began.elapsed().as_secs_f32());
                 for (file, distance) in [("3d", EYE.2), ("3d-near", 0.3)] {
                     let relief = shade::Relief { heights: &scene.heights, colors: Some(&scene.colors), sea: (scene.fit.sea + 1.0) * scene.scale, water: None };
-                    let look = shade::Look { camera: shade::Camera::Orbit { yaw: EYE.0, pitch: EYE.1, distance }, back: [30, 30, 30], sky: false, ..Default::default() };
+                    let look = shade::Look { sun: SUN, camera: shade::Camera::Orbit { yaw: EYE.0, pitch: EYE.1, distance }, back: [30, 30, 30], sky: false, ..Default::default() };
                     let began = std::time::Instant::now();
                     let px = shade::shade(Some(&gpu), &relief, None, shade::Surface::Colour, &look, [1350, 810]);
                     eprintln!("{name}: its picture in {:.3} s", began.elapsed().as_secs_f32());
@@ -1305,7 +1308,7 @@ pub mod tests {
                 samples.prepare_at(area.blocks_per_metre, Some(square), (vertical.datum > WATER_DATUM).then_some(vertical.datum))
             };
             eprintln!("{name}: {prepared:?}");
-            samples.erode(area.blocks_per_metre, data_metres, strength(erosion), 0.0, massif_core::gullies::NARROWEST);
+            samples.erode(area.blocks_per_metre, strength(erosion), 0.0, massif_core::gullies::NARROWEST);
             let fit = vertical.fit(samples.span().unwrap(), area.blocks_per_metre);
             let mut world = massif_core::real::new_world("real", &samples, &fit, &read, 62, -64, 320);
             let rules = massif_core::auto::AutoRules::default();
@@ -1412,7 +1415,7 @@ pub mod tests {
             world.dims[0].resize(rect, || massif_core::tile::Tile::ground(sea as f32 + 1.0, 0, massif_core::tile::NO_FLUID));
             let started = std::time::Instant::now();
             let cpu = cpu_time();
-            let z = store.data_of(&area).0;
+            let z = store.finest(&area);
             let keys = area.tiles(z);
             let got = store.fetch(&keys, &Default::default(), &Default::default()).unwrap();
             let patched = got.patched();

@@ -36,11 +36,9 @@ pub const TILE_PX: usize = 256;
 /// country shares a survey so fine (see [`WORLD_ZOOM`]).
 pub const MAX_ZOOM: u8 = 18;
 /// The finest zoom Mapterhorn covers the whole world at, in tiles of
-/// [`TILE_PX`]; past it, only where finer data than [`WORLD_METRES`] is open.
+/// [`TILE_PX`] (Copernicus GLO-30); past it, only where a finer survey is
+/// open.
 pub const WORLD_ZOOM: u8 = 13;
-/// How far apart the heights Mapterhorn covers the whole world with are, in
-/// metres (Copernicus GLO-30), whatever its pixels are.
-pub const WORLD_METRES: f64 = 30.0;
 /// The finest zoom of the Terrain Tiles.
 pub const TERRAIN_TILES_ZOOM: u8 = 15;
 /// The zoom the sea floor is read at, at most: its data is some 450 m apart.
@@ -829,13 +827,13 @@ impl Samples {
         [(i, j), (i1, j), (i, j1), (i1, j1)].iter().filter_map(|&(i, j)| self.lakes.level(j * self.nx + i)).reduce(f32::max)
     }
 
-    /// Cut gullies and ribs into the slopes, below what the data tells: the
-    /// data `data_metres` apart, `strength` 0 (none) to 1 and more. The
+    /// Cut gullies and ribs into the slopes, below what the data tells (see
+    /// [`crate::gullies`]), `strength` 0 (none) to 1 and more. The
     /// samples ready ([`Samples::prepare_at`]), their water at real height
     /// `water`; none narrower than `narrowest` blocks ([`crate::gullies::NARROWEST`]
     /// for a map).
-    pub fn erode(&mut self, blocks_per_metre: f64, data_metres: f64, strength: f32, water: f32, narrowest: f64) {
-        self.gullies = crate::gullies::Gullies::new(self, blocks_per_metre, data_metres, strength, water, narrowest);
+    pub fn erode(&mut self, blocks_per_metre: f64, strength: f32, water: f32, narrowest: f64) {
+        self.gullies = crate::gullies::Gullies::new(self, blocks_per_metre, strength, water, narrowest);
     }
 
     /// Samples without data.

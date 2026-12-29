@@ -312,10 +312,12 @@ impl TileStore {
         Ok(cut(&square.metres, square.side, from, key))
     }
 
-    /// The finest zoom, `wanted` at most, there is data of its own at over
-    /// `area`: past [`WORLD_ZOOM`], where Mapterhorn has a square at one of
-    /// five points of it.
-    pub fn finest(&self, area: &massif_core::real::Area, wanted: u8) -> u8 {
+    /// The zoom to make a map of `area` from: the one its blocks call for,
+    /// or the finest there is data of its own at over it: past
+    /// [`WORLD_ZOOM`], where Mapterhorn has a square at one of five points
+    /// of it.
+    pub fn finest(&self, area: &massif_core::real::Area) -> u8 {
+        let wanted = area.zoom(massif_core::real::MAX_TILES);
         let (w, d) = area.metres();
         let points = [(0.0, 0.0), (-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3)].map(|(e, s)| area.lat_lon(e * w, s * d));
         let there = |z: u8| {
@@ -329,14 +331,6 @@ impl TileStore {
         (WORLD_ZOOM + 1..=wanted).take_while(|&z| there(z)).last().unwrap_or(wanted.min(WORLD_ZOOM))
     }
 
-    /// The zoom to make a map of `area` from, and how far apart its data's
-    /// heights are there, in metres (a coarse survey's pixels are finer than
-    /// it).
-    pub fn data_of(&self, area: &massif_core::real::Area) -> (u8, f64) {
-        let z = self.finest(area, area.zoom(massif_core::real::MAX_TILES));
-        let px = massif_core::real::metres_per_px(area.lat, z);
-        (z, if z > WORLD_ZOOM { px } else { px.max(massif_core::real::WORLD_METRES) })
-    }
 
     /// The square of `from` over tile `key`, from memory, the disk or the
     /// web: asked for once, whoever else waits for it.

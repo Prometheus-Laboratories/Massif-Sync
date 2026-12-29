@@ -1114,10 +1114,9 @@ impl Job {
             p.steps.store(if snapshot.is_some() { 3 } else { 2 }, Relaxed);
             let mut fetched = None;
             let mut square = None;
-            // How far apart the data's pixels are, and its heights.
-            let (source, px_metres, data_metres): (Box<dyn Elevation>, f64, f64) = match &job.source {
+            let (source, data_metres): (Box<dyn Elevation>, f64) = match &job.source {
                 crate::real_terrain::Source::Online => {
-                    let (z, data_metres) = store.data_of(&area);
+                    let z = store.finest(&area);
                     let keys = area.tiles(z);
                     p.tiles.store(keys.len(), Relaxed);
                     match store.fetch(&keys, &p.fetched, &p.pass.cancel) {
@@ -1126,7 +1125,7 @@ impl Job {
                             let tiles = Tiles::patched(z, got.tiles, &patched);
                             fetched = Some((keys.len(), failed, got.lost, got.why, tiles.missing_px(), got.lesser));
                             square = Some(tiles.square_px() as f64 * metres_per_px(area.lat, z));
-                            (Box::new(tiles), metres_per_px(area.lat, z), data_metres)
+                            (Box::new(tiles), metres_per_px(area.lat, z))
                         }
                         Err(e) => return Outcome::Failed(tr!("Relief of a real place: {e}", e)),
                     }
@@ -1134,7 +1133,7 @@ impl Job {
                 crate::real_terrain::Source::File(f) => {
                     p.tiles.store(1, Relaxed);
                     p.fetched.store(1, Relaxed);
-                    (Box::new(f.grid()), f.metres_per_px, f.metres_per_px)
+                    (Box::new(f.grid()), f.metres_per_px)
                 }
             };
             if p.pass.cancel.load(Relaxed) {
@@ -1164,7 +1163,7 @@ impl Job {
                 return Outcome::Cancelled;
             }
             p.step.store(1, Relaxed);
-            let mut samples = Samples::read(&area, source.as_ref(), spacing(&area, px_metres));
+            let mut samples = Samples::read(&area, source.as_ref(), spacing(&area, data_metres));
             samples.smooth = job.coast;
             drop(source);
             // Gaps in the data given the heights around them, and the coasts
@@ -1173,7 +1172,7 @@ impl Job {
             // sea's: a lake's (the Great Lakes' 176 m).
             let water = (job.vertical.datum > crate::real_terrain::WATER_DATUM).then_some(job.vertical.datum);
             let prepared = samples.prepare_at(area.blocks_per_metre, square, water);
-            samples.erode(area.blocks_per_metre, data_metres, crate::real_terrain::strength(job.erosion), water.unwrap_or(0.0), massif_core::gullies::NARROWEST);
+            samples.erode(area.blocks_per_metre, crate::real_terrain::strength(job.erosion), water.unwrap_or(0.0), massif_core::gullies::NARROWEST);
             let note = real_note(&job.name, fetched, &prepared, samples.metres.len());
             let note = match (note, cover_note) {
                 (Some(a), Some(b)) => Some(format!("{a}. {b}")),
