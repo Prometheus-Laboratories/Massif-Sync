@@ -3570,11 +3570,10 @@ fn fs_trace(in: TraceOut) -> TraceFrag {
     var start = t0;
     if (g.cam_f.w > 0.5) {
         // The eyes in the ground (in 3D Sculpt, a ghost's): it is seen
-        // through, up to where the ray comes out into air; deeper, the dark
-        // of the ground.
+        // through, up to where the ray comes out into air, or out of the map.
         let out_at = come_out(o, d, t0, t1);
         if (out_at.x < 0.0) {
-            out.color = vec4<f32>(background(view_d) * 0.25, 1.0);
+            out.color = vec4<f32>(background(view_d), 1.0);
             out.depth = 0.0;
             return out;
         }
@@ -6950,27 +6949,6 @@ fn along(ring: &[(f32, f32)], step: f32, most: usize) -> Vec<(f32, f32)> {
     out
 }
 
-/// The edges of the view darkened, the middle clear: the eyes are in the
-/// ground, seen through.
-fn vignette(painter: &egui::Painter, rect: Rect) {
-    let inner = rect.shrink2(rect.size() * 0.22);
-    let (dark, clear) = (Color32::from_black_alpha(110), Color32::TRANSPARENT);
-    let mut mesh = egui::Mesh::default();
-    for (p, c) in [(rect.left_top(), dark), (rect.right_top(), dark), (rect.right_bottom(), dark), (rect.left_bottom(), dark)] {
-        mesh.colored_vertex(p, c);
-    }
-    for (p, c) in [(inner.left_top(), clear), (inner.right_top(), clear), (inner.right_bottom(), clear), (inner.left_bottom(), clear)] {
-        mesh.colored_vertex(p, c);
-    }
-    // A band of two triangles along each side, outer corners to inner.
-    for k in 0..4u32 {
-        let (a, b) = (k, (k + 1) % 4);
-        mesh.add_triangle(a, b, b + 4);
-        mesh.add_triangle(a, b + 4, a + 4);
-    }
-    painter.add(mesh);
-}
-
 /// The ray through screen point `p` of a view `rect` seen by `camera`, its
 /// vertical field of view `fov`: origin and direction in block coordinates.
 fn camera_ray(camera: &Camera, fov: f32, rect: Rect, p: egui::Pos2) -> ([f64; 3], [f64; 3]) {
@@ -9353,9 +9331,6 @@ impl View3d {
         if let Some((id, shown)) = drive.and_then(|d| d.traced) {
             painter.image(id, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(shown));
         }
-        if inside {
-            vignette(&painter, rect);
-        }
         if paths {
             let sight = self.sight(rect);
             #[cfg(test)]
@@ -11441,6 +11416,20 @@ mod tests {
         }
         let green = rgba.as_chunks::<4>().0.iter().filter(|p| p[1] as i32 > p[0] as i32 + 12 && p[1] as i32 > p[2] as i32 + 12).count();
         assert_eq!(green, 0, "the grass's top seen from under it");
+
+        // Looking down, and out by the map's side: what lies past the map,
+        // as from outside, not the dark.
+        for (name, pitch) in [("down", 1.3), ("side", 0.1)] {
+            let mut globals = Camera { pitch, ..ghost }.globals((0, 0), 1.0, 256.0, Sky::flat(sky), 400);
+            globals.cam_f[3] = 1.0;
+            renderer.render(&globals, (0, 0), &tiles, w.dims[0].min_y, substrate(&w), [8192, 8192]);
+            let (width, height, rgba) = renderer.read_image().unwrap();
+            if let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR") {
+                image::save_buffer(std::path::Path::new(&dir).join(format!("trace-ghost-{name}.png")), &rgba, width, height, image::ColorType::Rgba8).unwrap();
+            }
+            let past = rgba.as_chunks::<4>().0.iter().filter(|p| (0..3).all(|k| p[k].abs_diff(sky[k]) < 12)).count();
+            assert!(past > 400 * 400 * 9 / 10, "{name}: past the map shows in {past} pixels of 160000");
+        }
     }
 
     /// Render the island world offscreen: the tracer and the meshed island

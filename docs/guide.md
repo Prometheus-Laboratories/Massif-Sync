@@ -2774,8 +2774,8 @@ to the shared one.)
     Settings ▸ Keyboard), flies through everything, as the game's spectator
     mode does: into caves, under overhangs, along tunnels, to sculpt or paint
     there. Space goes up, Shift (or Q) down, Ctrl faster, at the flight
-    speed. With the eyes in the ground, the view sees through it — its edges
-    darkened, **In the ground** said in the bar — to the air beyond and what
+    speed. With the eyes in the ground, the view sees through it
+    (**In the ground** said in the bar) to the air beyond and what
     stands in it, a cave's walls and floor, and the cursor and the brush
     work on that surface, the one shown. G or N again, or Flying, flies out
     of Ghost; inside the ground, the player comes up to the first air above.
