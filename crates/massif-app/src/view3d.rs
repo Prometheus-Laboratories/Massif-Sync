@@ -9094,6 +9094,9 @@ impl View3d {
         self.last_camera = Some(shown);
         let moving = self.reduce_while_moving && now < self.moving_until;
         let scale = graphics.render_scale * if !moving { 1.0 } else if ppp >= 1.5 { MOVING_SCALE_DENSE } else { MOVING_SCALE };
+        // The far ground fades by the still image's pixels, moving too: by the
+        // smaller image's own, the hills changed colour at each stop.
+        let still_height = ((px[1] as f32 * graphics.render_scale).round() as u32).max(1);
         let region = [((px[0] as f32 * scale).round() as u32).clamp(1, px[0].max(1)), ((px[1] as f32 * scale).round() as u32).clamp(1, px[1].max(1))];
         if moving {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((self.moving_until - now).max(0.0) + 0.01));
@@ -9139,7 +9142,7 @@ impl View3d {
                 near
             }
         };
-        let mut globals = self.camera.globals_with(fov, near, origin, rect.width() / rect.height().max(1.0), extent, sky, region[1].max(1));
+        let mut globals = self.camera.globals_with(fov, near, origin, rect.width() / rect.height().max(1.0), extent, sky, still_height);
         if let Some(sun) = drive.and_then(|d| d.sun) {
             globals.sun[0..3].copy_from_slice(&sun);
         }
@@ -13647,5 +13650,77 @@ mod shaders_shots {
                 }
             }
         }
+    }
+}
+
+/// The view keeps its light as the camera stops: the same view of hills
+/// seen from near the ground, drawn as while the camera moves (a smaller
+/// image, a ray a pixel) and still (a ray a sample), compared by the mean
+/// light of its squares. Needs a GPU; skipped without one.
+#[cfg(test)]
+mod steady_light {
+    use super::*;
+    use massif_core::generate::{GenParams, Landform, generate};
+
+    #[test]
+    fn the_light_stays_as_the_camera_stops() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: skipping");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).unwrap();
+        let w = generate(&GenParams { tiles_x: 16, tiles_z: 16, landform: Landform::Hills, seed: 7, ..GenParams::default() });
+        let (cancel, done) = Default::default();
+        let (mut view, _) = Still3d::build(&device, &queue, &w, 0, None, &cancel, &done).unwrap();
+        let extent = 16.0 * TILE_SIZE as f32;
+        let ground = |x: i32, z: i32| w.dims[0].ground().view(TilePos::new(x.div_euclid(TILE_SIZE), z.div_euclid(TILE_SIZE))).map_or(70.0, |v| v.top.get(local_index(x, z)));
+        let sky = Sky::of(&crate::theme::Palette::LIGHT);
+        const SIDE: u32 = 40;
+        let [mut before, mut after] = [0.0f32; 2];
+        for yaw in [0.6f32, 2.2, 3.8, 5.4] {
+            // `height`: the image's whose pixels the far ground fades by.
+            let mut shot = |name: &str, fine: bool, size: [u32; 2], height: u32, nudge: f32| {
+                let camera = Camera { target: [0.0, ground(0, 0) as f64 + 8.0, 0.0], distance: 30.0, yaw: yaw + nudge, pitch: 0.12 };
+                view.renderer.fine = fine;
+                view.renderer.shaders = true;
+                view.renderer.ensure_target(size);
+                let globals = camera.globals((0, 0), 1.5, extent, sky, height);
+                let started = Instant::now();
+                view.renderer.render(&globals, (0, 0), &view.tiles, view.min_y, view.substrate, size);
+                view.renderer.wait();
+                let ms = started.elapsed().as_secs_f32() * 1000.0;
+                let (width, high, rgba) = view.renderer.read_image().unwrap();
+                let img = image::RgbaImage::from_raw(width, high, rgba).unwrap();
+                if let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR") {
+                    img.save(std::path::Path::new(&dir).join(format!("steady-{yaw}-{name}.png"))).unwrap();
+                }
+                (img, ms)
+            };
+            // The mean light of each row of squares, linear, in 255ths.
+            let rows = |img: &image::RgbaImage| {
+                let side = SIDE * img.width() / 1200;
+                let mut sums = vec![0.0f32; (img.height() / side) as usize];
+                for (_, y, p) in img.enumerate_pixels() {
+                    sums[(y / side) as usize] += (0..3).map(|i| (p[i] as f32 / 255.0).powf(2.2)).sum::<f32>() * 85.0 / (side * img.width()) as f32;
+                }
+                sums
+            };
+            let worst = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let flicker = |a: &image::RgbaImage, b: &image::RgbaImage| a.pixels().zip(b.pixels()).map(|(p, q)| p[1].abs_diff(q[1]) as f32).sum::<f32>() / (a.width() * a.height()) as f32;
+            let still = rows(&shot("still", true, [1200, 800], 800, 0.0).0);
+            for (scale, size) in [("0.8", [960, 640]), ("0.6", [720, 480])] {
+                let own = shot(&format!("own-{scale}"), false, size, size[1], 0.0).0;
+                let fixed = shot(&format!("fixed-{scale}"), false, size, 800, 0.0).0;
+                let (own2, fixed2) = (shot("nudged", false, size, size[1], 0.0004).0, shot("nudged", false, size, 800, 0.0004).0);
+                let (a, b) = (worst(&still, &rows(&own)), worst(&still, &rows(&fixed)));
+                let mut best = |height| (0..12).map(|_| shot("timed", false, size, height, 0.0).1).fold(f32::MAX, f32::min);
+                eprintln!("yaw {yaw}, scale {scale}: light {a:.2} -> {b:.2}, flicker {:.2} -> {:.2}, ms {:.2} -> {:.2}", flicker(&own, &own2), flicker(&fixed, &fixed2), best(size[1]), best(800));
+                before = before.max(a);
+                after = after.max(b);
+            }
+        }
+        eprintln!("worst row {before:.2} -> {after:.2}");
+        assert!(after < before * 0.6, "the far ground keeps its light as the camera stops: {before:.2} -> {after:.2}");
     }
 }
