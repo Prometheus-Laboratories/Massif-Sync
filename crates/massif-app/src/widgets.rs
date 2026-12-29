@@ -630,8 +630,8 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     response
 }
 
-/// How far a piece of work is, as the loaders show that Massif works: two
-/// rows of small dots filling from the left in the accent, the few at the
+/// How far a piece of work is, as the loaders show that Massif works: a
+/// row of small dots filling from the left in the accent, the few at the
 /// edge twinkling, and the share done beside them. With no fraction (the
 /// end not known) a wave runs along the dots and no share is written.
 /// `width` takes in the share.
@@ -640,14 +640,14 @@ pub fn progress(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response {
     let font = FontId::proportional(11.5);
     // Room for "100%" whatever the share, so that the dots do not shift.
     let label_w = fraction.map_or(0.0, |_| ui.fonts_mut(|f| f.layout_no_wrap("100%".into(), font.clone(), pal.weak).size().x) + 8.0);
-    let h = ui.fonts_mut(|f| f.row_height(&font)).max(crate::loader::BAR_H);
+    let h = ui.fonts_mut(|f| f.row_height(&font)).max(crate::loader::BAR_DOT);
     let (rect, response) = ui.allocate_exact_size(vec2(width.max(label_w + 20.0), h), Sense::hover());
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, tr!("Progress"));
         info.value = fraction.map(|f| (f.clamp(0.0, 1.0) * 100.0) as f64);
         info
     });
-    let bar = Rect::from_min_max(pos2(rect.left(), rect.center().y - crate::loader::BAR_H / 2.0), pos2(rect.right() - label_w, rect.center().y + crate::loader::BAR_H / 2.0));
+    let bar = Rect::from_min_max(rect.min, pos2(rect.right() - label_w, rect.bottom()));
     // What the work reports, eased and kept moving between its figures.
     let now = ui.input(|i| i.time);
     let shown = fraction.map(|f| {
@@ -674,7 +674,7 @@ pub fn progress_left(ui: &Ui, bar: &Response) -> Option<String> {
 
 /// A progress bar of dots drawn over `rect`, without its share: see [`progress`].
 pub fn paint_progress(ui: &Ui, rect: Rect, fraction: Option<f32>) {
-    crate::loader::paint_bar(ui, Rect::from_center_size(rect.center(), vec2(rect.width(), crate::loader::BAR_H)), fraction);
+    crate::loader::paint_bar(ui, rect, fraction);
 }
 
 /// The height of a row of a well.
@@ -2055,9 +2055,8 @@ mod tests {
     }
 
     /// Progress bars as the busy dialog shows them, at 0, 27 and 100 % and
-    /// with no end known, light and dark, in high contrast and not, and the
-    /// bar in one, two and three rows of dots to compare. Needs a GPU: runs
-    /// with MASSIF_SNAPSHOT_DIR (MASSIF_SNAPSHOT_PPP for the scale).
+    /// with no end known, light and dark, in high contrast and not. Needs a GPU: runs with
+    /// MASSIF_SNAPSHOT_DIR (MASSIF_SNAPSHOT_PPP for the scale).
     #[test]
     fn progress_bars_render() {
         let Some(dir) = std::env::var_os("MASSIF_SNAPSHOT_DIR").map(std::path::PathBuf::from) else {
@@ -2065,7 +2064,7 @@ mod tests {
         };
         let ppp: f32 = std::env::var("MASSIF_SNAPSHOT_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
         for (name, dark, high, still) in [("light", false, false, false), ("dark", true, false, false), ("light-high", false, true, false), ("dark-high", true, true, false), ("dark-still", true, false, true)] {
-            let mut h = Harness::builder().with_size(vec2(420.0, 470.0)).with_pixels_per_point(ppp).with_accessibility_check(false).wgpu().build_ui(move |ui| {
+            let mut h = Harness::builder().with_size(vec2(420.0, 360.0)).with_pixels_per_point(ppp).with_accessibility_check(false).wgpu().build_ui(move |ui| {
                 theme::install(ui.ctx());
                 ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
                 theme::set_access(ui.ctx(), high, still);
@@ -2081,13 +2080,6 @@ mod tests {
                         ui.add_space(6.0);
                         progress(ui, f, ui.available_width());
                         ui.add_space(14.0);
-                    }
-                    ui.label(egui::RichText::new("One, two and three rows, at 27 %").size(11.0).color(pal.weak));
-                    for rows in 1..=3 {
-                        let hgt = rows as f32 * (crate::loader::BAR_DOT + crate::loader::BAR_GAP) - crate::loader::BAR_GAP;
-                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), hgt), Sense::hover());
-                        crate::loader::paint_bar(ui, r, Some(0.27));
-                        ui.add_space(8.0);
                     }
                 });
             });

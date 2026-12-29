@@ -4400,7 +4400,7 @@ their own:
   any other), the **Loader** shown while Massif works (eight grids of dots
   lighting in patterns — Orbit, Ripple, Scan, Rain, Bars, Spiral, Sweep,
   Twinkle — each alive in its tile, still with Reduce motion; progress bars
-  are two rows of the same dots, filling in the accent colour with the share
+  are a row of the same dots, filling in the accent colour with the share
   done beside them, a few twinkling at the edge, or a wave running along
   them while the end is not known, a plain fill with Reduce motion; a bar
   glides to each new figure and, between two, creeps on slowly and glints so
