@@ -69,6 +69,7 @@ fn real_biomes_drawn() {
                 repaint: true,
                 palette: Default::default(),
                 coast: massif_core::real::SMOOTH_COAST,
+                erosion: crate::real_terrain::EROSION,
                 biomes: stage != "plain",
             };
             let ctx = h.ctx.clone();

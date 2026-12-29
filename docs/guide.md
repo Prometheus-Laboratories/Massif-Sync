@@ -3295,9 +3295,12 @@ A world, or a part of one, from the relief of a real place on the Earth.
   size and all. (In the Terrain Generator, the graph's **Terrain size**
   is the terrain's own scale, not the map's: Apply stretches the terrain
   over the map whatever its size.)
-- **Source.** **Terrain Tiles** are the heights of the whole Earth, about
-  30 m apart (finer where better data exists), ocean floors included,
-  downloaded as needed. **A file** reads one you downloaded: a GeoTIFF
+- **Source.** **Online** are the heights of the whole Earth, downloaded as
+  needed: the land's from [Mapterhorn](https://mapterhorn.com/), 30 m apart
+  everywhere (Copernicus GLO-30) and down to a metre or less where a
+  country shares its own survey, read as fine as the blocks call for; the
+  sea floor's from Mapzen's Terrain Tiles, which also stand in for the land
+  if Mapterhorn does not answer (the status bar says so). **A file** reads one you downloaded: a GeoTIFF
   (16-bit or 32-bit, its pixel size read from its tags), a 16-bit PNG or
   a raw `.r16` / `.r32`, for which you say how many metres a pixel covers
   and the heights black and white stand for. A file is centred on the map.
@@ -3369,17 +3372,33 @@ A world, or a part of one, from the relief of a real place on the Earth.
   steps and all) to 100 %; the default, 50 %, takes the steps off and
   keeps the narrow inlets. The shores of lakes and the sand along the
   water follow the same curve.
-- **Preview.** The picture under the small map shows the ground it makes,
-  and the line under the heights the real heights it reads and the
-  heights of blocks they become.
-- **Downloads.** Tiles come from Amazon's open data, a few at a time, in
+- **Erosion.** At a block every metre or two, slopes read between heights
+  30 m apart are smooth sheets, like dunes. **Erosion** cuts gullies and
+  ribs into them, down the real slope and as deep as it is steep, finer
+  ones down their sides to a few blocks: 0 % leaves the slopes smooth,
+  50 % is the default. The real relief stays where it is: gullies are as
+  much over it as under it, none wider than about 100 m, none on flat land
+  or by the water. Where the data is as fine as the blocks there is
+  nothing to add, and the setting does nothing.
+- **Preview.** The picture under the small map is the ground it makes, in
+  3D at its true proportions: drag to turn it, scroll to come nearer,
+  double-click to see it whole again. It follows every setting. The line
+  under the heights gives the real heights it reads and the heights of
+  blocks they become.
+- **Downloads.** Tiles come from Mapterhorn and Amazon's open data, a few at a time, in
   the background with their progress and a Cancel, and are kept on disk
   (`~/Library/Caches/Massif`, `%LOCALAPPDATA%\Massif\cache`,
   `~/.cache/massif`; up to 2 GB, the oldest dropped first): a place seen
   once works offline. Massif sends nothing about you, only its name and
   version. Offline, a place not seen before cannot be had, and Massif says
   so rather than writing a hole.
-- **Credits.** Elevation: Terrain Tiles by Mapzen (Tilezen), on AWS Open
+- **Credits.** Elevation: [Mapterhorn](https://mapterhorn.com/attribution/),
+  from Copernicus GLO-30 (produced using Copernicus WorldDEM-30 © DLR e.V.
+  2010-2014 and © Airbus Defence and Space GmbH 2014-2018, provided under
+  COPERNICUS by the European Union and ESA; all rights reserved) and the
+  surveys its page lists with their licences, among them Terrengmodell
+  Svalbard © Norwegian Polar Institute (CC BY 4.0). Sea floor, and land in
+  its stead: Terrain Tiles by Mapzen (Tilezen), on AWS Open
   Data. ArcticDEM terrain data DEM(s) were created from DigitalGlobe, Inc.,
   imagery and funded under National Science Foundation awards 1043681,
   1559691, and 1542736; Australia terrain data © Commonwealth of Australia
@@ -3489,7 +3508,7 @@ the map's Reference images button shows, fades, moves or removes it like
 any other. With several images, the one shown when **Import** is pressed
 stays.
 
-**Real biomes and vegetation** (on at first, with Terrain Tiles, when the
+**Real biomes and vegetation** (on at first, with **Online**, when the
 land is painted) reads the place's land cover from
 [ESA WorldCover](https://esa-worldcover.org/) 10 m 2021: only the squares
 of 1024 pixels the area needs are downloaded, at the resolution its scale

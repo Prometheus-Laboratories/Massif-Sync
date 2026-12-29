@@ -135,7 +135,7 @@ struct Uniforms {
 
 const SHADER: &str = include_str!("shade.wgsl");
 
-fn linear(c: u8) -> f32 {
+pub fn linear(c: u8) -> f32 {
     let v = c as f32 / 255.0;
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }

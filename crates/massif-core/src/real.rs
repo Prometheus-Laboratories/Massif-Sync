@@ -1,12 +1,14 @@
 //! Relief of real places: elevation data read into heights of the map.
 //!
-//! The data comes as *Terrarium* tiles (the Terrain Tiles of Mapzen, kept
-//! on AWS: 256 × 256 PNG tiles of the Web Mercator grid, the height in the
-//! colour of each pixel, ocean floors included), or as a file the user
-//! downloaded (a GeoTIFF, a 16-bit PNG, a raw grid). Fetching the tiles is
-//! the app's; this module decodes them, works out which ones an area needs,
-//! projects the map's columns onto the Earth and turns metres into heights
-//! of blocks, then writes them into the ground.
+//! The data comes as *Terrarium* tiles, the height in the colour of each
+//! pixel: the land's from Mapterhorn (512 × 512 WebP tiles of the Web
+//! Mercator grid, Copernicus GLO-30 the world over and the surveys of the
+//! countries that share theirs), the ocean floors from the Terrain Tiles of
+//! Mapzen, kept on AWS (256 × 256 PNG tiles; see [`with_sea`]); or as a file
+//! the user downloaded (a GeoTIFF, a 16-bit PNG, a raw grid). Fetching the
+//! tiles is the app's; this module decodes them, works out which ones an
+//! area needs, projects the map's columns onto the Earth and turns metres
+//! into heights of blocks, then writes them into the ground.
 //!
 //! An area is a rectangle of the map laid on the Earth around a centre: its
 //! columns are offsets east and south of it, in metres at the chosen scale,
@@ -30,8 +32,19 @@ use std::sync::{Arc, Mutex};
 
 /// Pixels a side of a tile.
 pub const TILE_PX: usize = 256;
-/// The finest zoom of the tiles.
-pub const MAX_ZOOM: u8 = 15;
+/// The finest zoom of the tiles (about 0.4 m a pixel at 45°): only where a
+/// country shares a survey so fine (see [`WORLD_ZOOM`]).
+pub const MAX_ZOOM: u8 = 18;
+/// The finest zoom Mapterhorn covers the whole world at, in tiles of
+/// [`TILE_PX`]; past it, only where finer data than [`WORLD_METRES`] is open.
+pub const WORLD_ZOOM: u8 = 13;
+/// How far apart the heights Mapterhorn covers the whole world with are, in
+/// metres (Copernicus GLO-30), whatever its pixels are.
+pub const WORLD_METRES: f64 = 30.0;
+/// The finest zoom of the Terrain Tiles.
+pub const TERRAIN_TILES_ZOOM: u8 = 15;
+/// The zoom the sea floor is read at, at most: its data is some 450 m apart.
+pub const SEA_ZOOM: u8 = 10;
 /// The most tiles one area reads: a coarser zoom past that (about 256 MB
 /// of heights).
 pub const MAX_TILES: usize = 1024;
@@ -45,8 +58,15 @@ pub const EARTH_RADIUS: f64 = 6_378_137.0;
 /// Where the tiles are, by `{z}`, `{x}` and `{y}`.
 pub const TERRARIUM_URL: &str = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
 
-/// The credit the tiles' sources ask for (Tilezen's `attribution.md`).
+/// Where Mapterhorn's tiles are, by `{z}`, `{x}` and `{y}`.
+pub const MAPTERHORN_URL: &str = "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp";
+
+/// The credit the tiles' sources ask for (Mapterhorn's, and Tilezen's
+/// `attribution.md`).
 pub const ATTRIBUTION: &[&str] = &[
+    "Land: Mapterhorn (© Mapterhorn; every survey it is made of, with its licence: mapterhorn.com/attribution)",
+    "Copernicus GLO-30: produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS by the European Union and ESA; all rights reserved",
+    "Svalbard terrain data (Terrengmodell Svalbard) © Norwegian Polar Institute, CC BY 4.0",
     "Terrain Tiles by Mapzen (Tilezen), hosted on AWS Open Data",
     "ArcticDEM terrain data DEM(s) were created from DigitalGlobe, Inc., imagery and funded under National Science Foundation awards 1043681, 1559691, and 1542736",
     "Australia terrain data © Commonwealth of Australia (Geoscience Australia) 2017",
@@ -70,8 +90,10 @@ pub struct TileKey {
 }
 
 impl TileKey {
-    pub fn url(&self) -> String {
-        TERRARIUM_URL.replace("{z}", &self.z.to_string()).replace("{x}", &self.x.to_string()).replace("{y}", &self.y.to_string())
+    /// The tile's address among those of `template` ([`TERRARIUM_URL`] or
+    /// [`MAPTERHORN_URL`]).
+    pub fn url(&self, template: &str) -> String {
+        template.replace("{z}", &self.z.to_string()).replace("{x}", &self.x.to_string()).replace("{y}", &self.y.to_string())
     }
 }
 
@@ -108,6 +130,38 @@ pub fn decode_terrarium(png: &[u8]) -> Result<DemTile, String> {
     Ok(DemTile {
         metres: img.pixels().map(|p| terrarium(p[0], p[1], p[2])).collect(),
     })
+}
+
+/// A square of Terrarium pixels as a server gives it, of any size: its
+/// heights in metres, row by row, and its side in pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Square {
+    pub side: usize,
+    pub metres: Vec<f32>,
+}
+
+/// Decode a square of Terrarium pixels from its PNG or lossless WebP.
+pub fn decode_square(bytes: &[u8]) -> Result<Square, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("not a tile: {e}"))?;
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height) = (Some(1024), Some(1024));
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("not a tile: {e}"))?.into_rgb8();
+    let side = img.width() as usize;
+    if side != img.height() as usize || !side.is_power_of_two() || side < TILE_PX {
+        return Err(format!("a tile of {} × {} pixels", img.width(), img.height()));
+    }
+    Ok(Square { side, metres: img.pixels().map(|p| terrarium(p[0], p[1], p[2])).collect() })
+}
+
+/// The land's heights with the sea floor under them: where the land's data
+/// has the sea, exactly 0 m, the depth `sea` gives, when it gives one.
+pub fn with_sea(land: &mut DemTile, sea: &DemTile) {
+    for (l, &s) in land.metres.iter_mut().zip(&sea.metres) {
+        if *l == 0.0 && s < 0.0 {
+            *l = s;
+        }
+    }
 }
 
 /// Encode heights as a Terrarium PNG: for tests and fixtures.
@@ -513,25 +567,27 @@ pub fn cubic(x: f64, y: f64, px: impl Fn(i64, i64) -> Option<f32>) -> Option<f32
     Some(total.clamp(a.min(b).min(c).min(d), a.max(b).max(c).max(d)))
 }
 
-/// Tile `key` made from `parent`, a tile of a coarser zoom over it, its
-/// pixels read between the parent's (bilinear): what stands for a tile that
-/// could not be had.
+/// Tile `key` made from `parent`, a tile of a coarser zoom over it: what
+/// stands for a tile that could not be had. See [`cut`].
 pub fn from_coarser(parent: &DemTile, parent_key: TileKey, key: TileKey) -> DemTile {
-    let shift = key.z.saturating_sub(parent_key.z) as u32;
-    let scale = (1u32 << shift) as f64;
-    let n = TILE_PX;
-    // The tile's corner in the parent's pixels.
-    let (ox, oy) = ((key.x as f64 - parent_key.x as f64 * scale) * n as f64 / scale, (key.y as f64 - parent_key.y as f64 * scale) * n as f64 / scale);
-    let at = |x: i64, y: i64| parent.at(x.clamp(0, n as i64 - 1) as usize, y.clamp(0, n as i64 - 1) as usize);
-    let metres = (0..n * n)
+    cut(&parent.metres, TILE_PX, parent_key, key)
+}
+
+/// Tile `key` cut out of `parent`, the square of `side` pixels of a coarser
+/// zoom over it: its own pixels where the square has as many (a quarter of a
+/// 512-pixel square is a tile of the next zoom), else read between them
+/// (see [`cubic`]).
+pub fn cut(parent: &[f32], side: usize, parent_key: TileKey, key: TileKey) -> DemTile {
+    let scale = (1u32 << key.z.saturating_sub(parent_key.z)) as f64;
+    // Pixels of the square a pixel of the tile covers.
+    let step = side as f64 / (scale * TILE_PX as f64);
+    let (ox, oy) = ((key.x as f64 - parent_key.x as f64 * scale) * step * TILE_PX as f64, (key.y as f64 - parent_key.y as f64 * scale) * step * TILE_PX as f64);
+    let most = side as i64 - 1;
+    let at = |x: i64, y: i64| Some(parent[y.clamp(0, most) as usize * side + x.clamp(0, most) as usize]).filter(|v| v.is_finite());
+    let metres = (0..TILE_PX * TILE_PX)
         .map(|k| {
-            let (x, y) = (ox + ((k % n) as f64 + 0.5) / scale - 0.5, oy + ((k / n) as f64 + 0.5) / scale - 0.5);
-            let (i, j) = (x.floor() as i64, y.floor() as i64);
-            let (fx, fy) = ((x - i as f64) as f32, (y - j as f64) as f32);
-            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
-            let top = a + (b - a) * fx;
-            let bottom = c + (d - c) * fx;
-            top + (bottom - top) * fy
+            let (x, y) = (ox + ((k % TILE_PX) as f64 + 0.5) * step - 0.5, oy + ((k / TILE_PX) as f64 + 0.5) * step - 0.5);
+            if step == 1.0 { at(x as i64, y as i64) } else { cubic(x, y, at) }.unwrap_or(f32::NAN)
         })
         .collect();
     DemTile { metres }
@@ -675,6 +731,9 @@ pub struct Samples {
     /// samples by a cubic through them at 0, rounder toward 1 (see
     /// [`SMOOTH_COAST`]).
     pub smooth: f32,
+    /// The gullies cut below what the data tells (see
+    /// [`Samples::erode`]).
+    pub gullies: Option<crate::gullies::Gullies>,
 }
 
 impl Samples {
@@ -692,7 +751,7 @@ impl Samples {
                 source.metres(area, bx / area.blocks_per_metre, bz / area.blocks_per_metre).unwrap_or(f32::NAN)
             })
             .collect();
-        Samples { spacing, nx, nz, metres, lakes: Default::default(), smooth: SMOOTH_COAST }
+        Samples { spacing, nx, nz, metres, lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None }
     }
 
     /// The lowest and highest real heights read, `None` when none was.
@@ -770,6 +829,15 @@ impl Samples {
         [(i, j), (i1, j), (i, j1), (i1, j1)].iter().filter_map(|&(i, j)| self.lakes.level(j * self.nx + i)).reduce(f32::max)
     }
 
+    /// Cut gullies and ribs into the slopes, below what the data tells: the
+    /// data `data_metres` apart, `strength` 0 (none) to 1 and more. The
+    /// samples ready ([`Samples::prepare_at`]), their water at real height
+    /// `water`; none narrower than `narrowest` blocks ([`crate::gullies::NARROWEST`]
+    /// for a map).
+    pub fn erode(&mut self, blocks_per_metre: f64, data_metres: f64, strength: f32, water: f32, narrowest: f64) {
+        self.gullies = crate::gullies::Gullies::new(self, blocks_per_metre, data_metres, strength, water, narrowest);
+    }
+
     /// Samples without data.
     pub fn missing(&self) -> usize {
         self.metres.iter().filter(|m| !m.is_finite()).count()
@@ -779,8 +847,14 @@ impl Samples {
     /// corner, bicubic over the 4 × 4 samples around it (see [`Kernel`]),
     /// so that the coastline, where the heights cross the sea's level, is a
     /// smooth curve rather than the samples' steps; `None` where there is
-    /// no data.
+    /// no data. The gullies cut in ([`Samples::erode`]).
     pub fn at(&self, bx: f64, bz: f64) -> Option<f32> {
+        let m = self.plain(bx, bz)?;
+        Some(self.gullies.as_ref().map_or(m, |g| g.cut(self, bx, bz, m)))
+    }
+
+    /// [`Samples::at`] without the gullies: the data alone.
+    pub fn plain(&self, bx: f64, bz: f64) -> Option<f32> {
         let k = Kernel::new(self, bx, bz);
         let at = |i: usize, j: usize| self.metres[j * self.nx + i];
         let (a, b, c, d) = (at(k.i[1], k.j[1]), at(k.i[2], k.j[1]), at(k.i[1], k.j[2]), at(k.i[2], k.j[2]));
@@ -1158,6 +1232,28 @@ impl<'a> Ground<'a> {
     }
 }
 
+/// The ground the samples make seen from afar, read every `step` blocks,
+/// `nx` × `nz`: its heights in blocks, the level of its lakes (`f32::MIN`
+/// where there is none), and the colours of its terrains (sRGB), by the
+/// rules a new world is first painted with.
+pub fn glance(samples: &Samples, fit: &Fit, area: &Area, registry: &crate::registry::Registry, step: f64, nx: usize, nz: usize) -> (Vec<f32>, Vec<f32>, Vec<[u8; 3]>) {
+    let ground = Ground::new(samples, fit, area, crate::generate::Theme::new(registry), fit.sea, (0, 0), (fit.low, fit.high));
+    let block = |i: usize| ((i as f64 + 0.5) * step) as i32;
+    let columns: Vec<(f32, f32)> = (0..nx * nz).into_par_iter().map(|k| ground.column(block(k % nx), block(k / nx))).collect();
+    let rest: Vec<(f32, [u8; 3])> = (0..nx * nz)
+        .into_par_iter()
+        .map(|k| {
+            let (i, j) = (k % nx, k / nx);
+            let h = |i: usize, j: usize| columns[j.min(nz - 1) * nx + i.min(nx - 1)].1;
+            let slope = (h(i + 1, j) - h(i.saturating_sub(1), j)).abs().max((h(i, j + 1) - h(i, j.saturating_sub(1))).abs()) / (2.0 * step as f32);
+            let (x, z) = (block(i), block(j));
+            let terrain = ground.terrain(x, z, columns[k].0, columns[k].1, slope);
+            (ground.lake(x, z).map_or(f32::MIN, |l| l as f32), registry.terrain(terrain).color)
+        })
+        .collect();
+    (columns.iter().map(|c| c.1).collect(), rest.iter().map(|r| r.0).collect(), rest.iter().map(|r| r.1).collect())
+}
+
 /// The surface of a lake `metres` high, in blocks: the water's level, no
 /// higher than the lake (its shore is higher, and holds it).
 pub fn lake_level(fit: &Fit, metres: f32) -> i16 {
@@ -1466,6 +1562,30 @@ mod tests {
         assert!(decode_terrarium(b"not a png").is_err());
     }
 
+    /// A 512-pixel square of Mapterhorn is the four tiles of the next zoom,
+    /// pixel for pixel; finer tiles are read between its pixels; its sea
+    /// takes the depths of the other data, and its land none of them.
+    #[test]
+    fn tiles_are_cut_out_of_larger_squares() {
+        let side = 2 * TILE_PX;
+        let square: Vec<f32> = (0..side * side).map(|k| (k % side) as f32 + 1000.0 * (k / side) as f32).collect();
+        let parent = TileKey { z: 12, x: 5, y: 9 };
+        let quarter = cut(&square, side, parent, TileKey { z: 13, x: 11, y: 18 });
+        assert_eq!((quarter.at(0, 0), quarter.at(255, 3)), (256.0, 3511.0));
+        let finer = cut(&square, side, parent, TileKey { z: 14, x: 21, y: 36 });
+        assert!((finer.at(100, 101) - (128.0 + 49.75 + 1000.0 * 50.25)).abs() < 0.1, "{}", finer.at(100, 101));
+        let mut land = DemTile { metres: vec![0.0, 12.0, 0.0, -3.0] };
+        with_sea(&mut land, &DemTile { metres: vec![-40.0, -40.0, 5.0, -40.0] });
+        assert_eq!(land.metres, [-40.0, 12.0, 0.0, -3.0]);
+        // As the server sends them: lossless WebP.
+        let mut webp = Vec::new();
+        let rgb: Vec<u8> = (0..side * side).flat_map(|k| terrarium_rgb((k % side) as f32 * 2.0)).collect();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp).encode(&rgb, side as u32, side as u32, image::ExtendedColorType::Rgb8).unwrap();
+        let read = decode_square(&webp).unwrap();
+        assert_eq!((read.side, read.metres[side + 300]), (side, 600.0));
+        assert!(decode_square(b"not a tile").is_err());
+    }
+
     #[test]
     fn mercator_goes_there_and_back() {
         assert_eq!(to_px(0.0, 0.0, 0), (128.0, 128.0));
@@ -1493,9 +1613,8 @@ mod tests {
         assert!((same.width - 2000).abs() <= 1 && (same.depth - 1000).abs() <= 1 && (same.lat - 45.0).abs() < 1e-9);
         let scaled = Area { width: 4000, ..area }.fit_bounds(b, true);
         assert!((scaled.blocks_per_metre - 2.0).abs() < 1e-3, "{scaled:?}");
-        // A block a metre wants zoom 15 at 45° (3.4 m a pixel at 15: the
-        // finest there is).
-        assert_eq!(area.zoom(MAX_TILES), MAX_ZOOM);
+        // A block a metre wants zoom 17 at 45° (0.84 m a pixel).
+        assert_eq!(area.zoom(MAX_TILES), 17);
         // A block every 30 m: zoom 12 (27.6 m a pixel).
         let coarse = Area { blocks_per_metre: 1.0 / 30.0, ..area };
         assert_eq!(coarse.zoom(MAX_TILES), 12);
@@ -1577,12 +1696,12 @@ mod tests {
         let (x, y) = ((501 * 256 + 20) as f64 + 0.5, (300 * 256 + 20) as f64 + 0.5);
         let (lat, lon) = from_px(x, y, z);
         assert_eq!(tiles.at(lat, lon), None);
-        let mut s = Samples { spacing: 1.0, nx: 4, nz: 3, metres: vec![1.0, 2.0, 3.0, 4.0, 1.0, f32::NAN, f32::NAN, 4.0, 1.0, 2.0, 3.0, 4.0], lakes: Default::default(), smooth: SMOOTH_COAST };
+        let mut s = Samples { spacing: 1.0, nx: 4, nz: 3, metres: vec![1.0, 2.0, 3.0, 4.0, 1.0, f32::NAN, f32::NAN, 4.0, 1.0, 2.0, 3.0, 4.0], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None };
         s.fill_gaps();
         assert_eq!(s.missing(), 0);
         assert!(s.metres[5] > 1.0 && s.metres[5] < 3.5 && s.metres[6] > 2.0 && s.metres[6] < 4.0, "{:?}", s.metres);
         // A grid without any data is left as it is.
-        let mut none = Samples { spacing: 1.0, nx: 2, nz: 2, metres: vec![f32::NAN; 4], lakes: Default::default(), smooth: SMOOTH_COAST };
+        let mut none = Samples { spacing: 1.0, nx: 2, nz: 2, metres: vec![f32::NAN; 4], lakes: Default::default(), smooth: SMOOTH_COAST, gullies: None };
         none.fill_gaps();
         assert_eq!(none.missing(), 4);
     }

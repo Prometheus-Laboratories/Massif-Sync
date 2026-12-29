@@ -1,11 +1,12 @@
 //! A map, or a part of one, from the relief of a real place: the dialog.
 //! Where on the Earth (a map of tiles to drag, a place to search, or
-//! coordinates and bounds typed), at what scale, how high; a preview of
-//! what the ground will be. The work itself is a job (`Job::real`).
+//! coordinates and bounds typed), at what scale, how high; what the ground
+//! will be, in 3D. The work itself is a job (`Job::real`).
 
 use crate::theme::{self, Icon, Palette, RichTextExt};
 use crate::tiles::{Place, TileStore, parse_coords};
 use crate::widgets::{Field, button_group, row, switch, well};
+use crate::terrain::shade;
 use egui::{Color32, ColorImage, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use massif_core::coords::BlockRect;
 use massif_core::heightmap::Heightmap;
@@ -15,6 +16,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+/// A grid of the lighting's.
+type Grid3d = massif_terrain::kernel::Grid;
 
 /// What the relief goes into.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,6 +109,9 @@ pub struct RealJob {
     pub palette: BlockPalette,
     /// How smooth the coasts are (see [`massif_core::real::Samples::smooth`]).
     pub coast: f32,
+    /// How deep the slopes are cut by gullies below what the data tells, 0
+    /// to 1 (see [`strength`]).
+    pub erosion: f32,
     /// The land's biomes and a vegetation layer from ESA WorldCover (see
     /// [`massif_core::landcover`]), where the land is painted.
     pub biomes: bool,
@@ -123,6 +129,14 @@ pub struct Remembered {
     pub area: Area,
     pub vertical: Vertical,
     pub coast: f32,
+    pub erosion: f32,
+}
+
+/// The erosion of a real place by default, and the strength of its gullies
+/// for a setting of 0 to 1: whole ones in the middle.
+pub const EROSION: f32 = 0.5;
+pub fn strength(erosion: f32) -> f32 {
+    2.0 * erosion
 }
 
 /// What the dialog wants done.
@@ -178,17 +192,20 @@ fn memory_note(ui: &mut Ui, w: i32, d: i32, was: u64) {
     }
 }
 
-/// Samples a side of the preview.
 /// A real height at the map's sea level over this many metres is a lake's
 /// shore, the map's water standing at it (see
 /// [`massif_core::real::Samples::prepare_at`]).
 pub const WATER_DATUM: f32 = massif_core::coast::LAKE_LEVEL;
-const PREVIEW_N: usize = 160;
+/// Samples a side of the preview.
+const PREVIEW_N: usize = 512;
 /// The map of tiles and the preview, in points.
-const PICKER: egui::Vec2 = vec2(330.0, 230.0);
-const PREVIEW: egui::Vec2 = vec2(330.0, 190.0);
+const PICKER: egui::Vec2 = vec2(450.0, 190.0);
+const PREVIEW: egui::Vec2 = vec2(450.0, 270.0);
 /// Tiles of elevation the preview reads at most.
-const PREVIEW_TILES: usize = 16;
+const PREVIEW_TILES: usize = 25;
+/// Where the preview is first seen from: turned from the south, looking
+/// down (degrees), and how far (see [`shade::Camera::Orbit`]).
+const EYE: (f32, f32, f32) = (25.0, 34.0, 0.85);
 
 /// The height the window leaves the dialog's two columns, and the map of
 /// tiles and the preview as tall as fits in it with their words: the whole
@@ -199,12 +216,31 @@ fn room(ctx: &egui::Context) -> (f32, egui::Vec2, egui::Vec2) {
     (room, vec2(PICKER.x, (PICKER.y * k).round()), vec2(PREVIEW.x, (PREVIEW.y * k).round()))
 }
 
-struct Picture {
-    made_for: String,
-    texture: TextureHandle,
-    span: Option<Span>,
+/// The ground the settings make, small, to look at in 3D.
+struct Scene {
+    /// Heights in blocks, both they and the grid's spacing times `scale`.
+    heights: Grid3d,
+    colors: Grid3d,
+    scale: f32,
+    span: Span,
     fit: Fit,
+}
+
+/// The scene made, and what it was made for.
+struct Made {
+    key: String,
+    scene: Option<Arc<Scene>>,
     complete: bool,
+}
+
+/// What a picture of the scene shows: the scene's key, where from, its size
+/// in pixels, over what.
+#[derive(Debug, Clone, PartialEq)]
+struct Shot {
+    key: String,
+    eye: (f32, f32, f32),
+    size: [usize; 2],
+    back: [u8; 3],
 }
 
 pub struct RealForm {
@@ -214,6 +250,8 @@ pub struct RealForm {
     pub vertical: Vertical,
     /// How smooth the coasts are, 0 to 1.
     pub coast: f32,
+    /// How deep gullies are cut below what the data tells, 0 to 1.
+    pub erosion: f32,
     pub file: Option<FileSource>,
     pub online: bool,
     /// Over the whole map: whether it keeps its size, else the size it is
@@ -242,7 +280,15 @@ pub struct RealForm {
     view_zoom: f64,
     fitted_for: (f64, f64),
     textures: HashMap<TileKey, TextureHandle>,
-    picture: Option<Picture>,
+    made: Option<Made>,
+    making: Option<Receiver<Made>>,
+    picture: Option<(Shot, TextureHandle)>,
+    drawing: Option<(Shot, Receiver<Vec<u8>>)>,
+    /// Where the preview is seen from (see [`EYE`]).
+    eye: (f32, f32, f32),
+    /// The graphics card the preview is lit on: without one, it is seen
+    /// from above.
+    pub gpu: Option<Arc<massif_terrain::gpu::Gpu>>,
     sources: bool,
     store: Arc<TileStore>,
 }
@@ -264,6 +310,7 @@ impl RealForm {
             area,
             vertical,
             coast: kept.map_or(massif_core::real::SMOOTH_COAST, |k| k.coast),
+            erosion: kept.map_or(EROSION, |k| k.erosion),
             file: None,
             online: true,
             keep_size: true,
@@ -281,14 +328,19 @@ impl RealForm {
             view_zoom: 10.0,
             fitted_for: (0.0, 0.0),
             textures: HashMap::new(),
+            made: None,
+            making: None,
             picture: None,
+            drawing: None,
+            eye: EYE,
+            gpu: None,
             sources: false,
             store,
         }
     }
 
     pub fn remembered(&self) -> Remembered {
-        Remembered { area: self.area, vertical: self.vertical, coast: self.coast }
+        Remembered { area: self.area, vertical: self.vertical, coast: self.coast, erosion: self.erosion }
     }
 
     fn new_world(&self) -> bool {
@@ -322,7 +374,7 @@ impl RealForm {
     pub fn ui(&mut self, ui: &mut Ui) -> Choice {
         let pal = Palette::of(ui);
         let mut choice = Choice::Keep;
-        ui.set_width(720.0);
+        ui.set_width(840.0);
         self.take_search();
         ui.horizontal(|ui| {
             ui.label(RichText::new(theme::glyph(Icon::Earth).to_string()).size(17.0).color(pal.accent));
@@ -356,6 +408,7 @@ impl RealForm {
                 ui.label(RichText::new(tr!("The ground it makes")).size(11.5).color(pal.weak).medium());
                 ui.add_space(2.0);
                 self.preview(ui);
+                ui.label(RichText::new(tr!("Drag to turn, scroll to zoom, double-click to see it whole again.")).size(11.0).color(pal.weak));
             });
         });
         ui.add_space(10.0);
@@ -401,6 +454,7 @@ impl RealForm {
             repaint: self.repaint,
             palette: self.palette.clone(),
             coast: self.coast,
+            erosion: self.erosion,
             biomes: self.biomes && self.online && (self.new_world() || self.repaint),
         }
     }
@@ -432,9 +486,9 @@ impl RealForm {
         head(ui, tr!("Heights from"));
         well(ui, |ui| {
             row(ui, tr!("Source"), |ui| {
-                if let Some(k) = button_group(ui, "real source", &[tr!("Terrain Tiles"), tr!("A file")], &[self.online, !self.online]) {
+                if let Some(k) = button_group(ui, "real source", &[tr!("Online"), tr!("A file")], &[self.online, !self.online]) {
                     self.online = k == 0;
-                    self.picture = None;
+                    self.made = None;
                 }
             });
             if !self.online {
@@ -493,7 +547,7 @@ impl RealForm {
                     Ok(f) => {
                         self.file = Some(f);
                         self.note = None;
-                        self.picture = None;
+                        self.made = None;
                         if self.new_world() {
                             self.fit_file();
                         }
@@ -601,7 +655,7 @@ impl RealForm {
     fn go_to(&mut self, lat: f64, lon: f64) {
         self.area.lat = lat.clamp(-85.0, 85.0);
         self.area.lon = lon;
-        self.picture = None;
+        self.made = None;
     }
 
     fn search(&mut self) {
@@ -766,14 +820,20 @@ impl RealForm {
                 *coast = percent as f32 / 100.0;
             }
         });
+        let erosion = &mut self.erosion;
+        row(ui, tr!("Erosion"), |ui| {
+            let mut percent = (*erosion * 100.0).round() as i32;
+            if ui.add(Field::new(&mut percent, 0..=100).suffix(" %")).on_hover_text(tr!("How deep gullies are cut down the slopes, finer than the data shows (30 m apart over most of the world): 0 leaves the slopes smooth between its heights. The real relief stays where it is")).changed() {
+                *erosion = percent as f32 / 100.0;
+            }
+        });
         let v = &mut self.vertical;
         if v.high < v.low + 2 {
             v.high = v.low + 2;
         }
         v.sea_level = v.sea_level.clamp(v.low + 1, v.high - 1);
-        if let Some(p) = &self.picture
-            && let Some(span) = p.span
-        {
+        if let Some(p) = self.made.as_ref().and_then(|m| m.scene.as_ref()) {
+            let span = p.span;
             let (a, b) = (p.fit.height(span.low), p.fit.height(span.high));
             let cut = !v.fit && (span.high - v.datum) * self.area.blocks_per_metre as f32 * v.exaggeration > (v.high - 1 - v.sea_level) as f32;
             let tail = if cut { tr!(", cut at the top") } else { "" };
@@ -785,7 +845,7 @@ impl RealForm {
         let pal = Palette::of(ui);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let lead = if self.online { tr!("Elevation: Terrain Tiles by Mapzen on AWS Open Data, from SRTM, GMTED2010, ETOPO1, 3DEP, EU-DEM and others; land cover: ESA WorldCover 10 m 2021 (CC BY 4.0); place search: Nominatim, © OpenStreetMap contributors.") } else { tr!("Heights from your file.") };
+            let lead = if self.online { tr!("Elevation: Mapterhorn, from Copernicus GLO-30 and the open surveys of many countries; sea floor: Terrain Tiles by Mapzen on AWS Open Data, from ETOPO1 and others; land cover: ESA WorldCover 10 m 2021 (CC BY 4.0); place search: Nominatim, © OpenStreetMap contributors.") } else { tr!("Heights from your file.") };
             ui.label(RichText::new(lead).size(11.0).color(pal.weak));
             if self.online && ui.add(egui::Button::new(RichText::new(if self.sources { tr!("Hide the sources") } else { tr!("All the sources") }).size(11.0).color(pal.accent)).frame(false)).clicked() {
                 self.sources = !self.sources;
@@ -881,28 +941,40 @@ impl RealForm {
         painter.rect_stroke(rect, theme::TILE_RADIUS, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
     }
 
-    /// What the ground will be, small, made again when the settings or the
-    /// tiles at hand change.
+    /// What the ground will be, in 3D, made again when the settings or the
+    /// tiles at hand change; dragged to turn, scrolled to come nearer.
     fn preview(&mut self, ui: &mut Ui) {
         let pal = Palette::of(ui);
         let ctx = ui.ctx().clone();
-        let (rect, _) = ui.allocate_exact_size(room(&ctx).2, Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(room(&ctx).2, Sense::click_and_drag());
+        if response.dragged() {
+            let d = response.drag_delta();
+            self.eye.0 = (self.eye.0 - d.x * 0.4).rem_euclid(360.0);
+            self.eye.1 = (self.eye.1 + d.y * 0.3).clamp(6.0, 86.0);
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.zoom_delta().log2() * 200.0);
+            self.eye.2 = (self.eye.2 * 2f32.powf(-scroll / 200.0)).clamp(0.12, 1.4);
+        }
+        if response.double_clicked() {
+            self.eye = EYE;
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, theme::TILE_RADIUS, pal.well());
-        // The picture keeps the area's shape, in the box.
-        let (w, d) = (self.area.width as f32, self.area.depth as f32);
-        let s = (rect.width() / w).min(rect.height() / d);
-        let at = Rect::from_center_size(rect.center(), vec2(w * s, d * s));
-        let made = self.make_picture(&ctx, &pal);
-        match (&self.picture, made) {
-            (Some(p), _) => {
-                painter.image(p.texture.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                if !p.complete {
+        let why = self.make_scene(&ctx);
+        let ppp = ctx.pixels_per_point();
+        let back = pal.well();
+        self.draw_scene(&ctx, [(rect.width() * ppp).round() as usize, (rect.height() * ppp).round() as usize], [back.r(), back.g(), back.b()]);
+        let whole = self.made.as_ref().is_some_and(|m| m.complete) && self.making.is_none();
+        match (&self.picture, why) {
+            (_, Some(why)) => {
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, why, egui::FontId::proportional(11.5), pal.weak);
+            }
+            (Some((_, texture)), None) => {
+                painter.image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if !whole {
                     crate::loader::paint(ui, Rect::from_center_size(rect.right_top() + vec2(-15.0, 15.0), vec2(16.0, 16.0)), crate::loader::pattern(ui.ctx()));
                 }
-            }
-            (None, Some(why)) => {
-                painter.text(rect.center(), egui::Align2::CENTER_CENTER, why, egui::FontId::proportional(11.5), pal.weak);
             }
             (None, None) => {
                 crate::loader::paint(ui, Rect::from_center_size(rect.center(), vec2(24.0, 24.0)), crate::loader::pattern(ui.ctx()));
@@ -911,19 +983,30 @@ impl RealForm {
         painter.rect_stroke(rect, theme::TILE_RADIUS, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
     }
 
-    /// The picture of the ground, made again when needed; why there is
-    /// none, when there is none.
-    fn make_picture(&mut self, ctx: &egui::Context, pal: &Palette) -> Option<String> {
+    /// The scene of the settings, made on a thread of its own when they or
+    /// the tiles at hand changed, one at a time; why there is none, when
+    /// there can be none.
+    fn make_scene(&mut self, ctx: &egui::Context) -> Option<String> {
+        if let Some(rx) = &self.making {
+            match rx.try_recv() {
+                Ok(made) => {
+                    self.made = Some(made);
+                    self.making = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(_) => self.making = None,
+            }
+        }
         let a = self.area;
-        let n = PREVIEW_N.max(2);
-        let spacing = a.width.max(a.depth) as f64 / n as f64;
-        let (source, complete): (Box<dyn Elevation>, bool) = if self.online {
+        let mut tiles = HashMap::new();
+        let mut complete = true;
+        let mut z = 0;
+        if self.online {
             // Pixels about the preview's samples, a few tiles at most.
-            let (e, _) = a.metres();
-            let fine = (0..=MAX_ZOOM).find(|&z| metres_per_px(a.lat, z) <= e / n as f64).unwrap_or(MAX_ZOOM);
-            let z = fine.min(a.zoom(PREVIEW_TILES));
+            let (e, s) = a.metres();
+            let fine = (0..=MAX_ZOOM).find(|&z| metres_per_px(a.lat, z) <= e.max(s) / PREVIEW_N as f64).unwrap_or(MAX_ZOOM);
+            z = fine.min(a.zoom(PREVIEW_TILES));
             let keys = a.tiles(z);
-            let mut tiles = HashMap::new();
             let mut failed = 0;
             for key in &keys {
                 match self.store.get(*key, ctx) {
@@ -936,32 +1019,104 @@ impl RealForm {
             if tiles.is_empty() {
                 return (failed > 0).then(|| if self.store.offline() { tr!("Offline, and this place\nwas not downloaded before").to_owned() } else { tr!("The elevation could not be had").to_owned() });
             }
-            let complete = tiles.len() == keys.len();
-            (Box::new(Tiles { z, tiles }) as Box<dyn Elevation>, complete)
-        } else {
-            match &self.file {
-                Some(f) => (Box::new(f.grid()) as Box<dyn Elevation>, true),
-                None => return Some(tr!("Choose a file of heights").to_owned()),
-            }
-        };
-        let file_key = self.file.as_ref().map(|f| (f.path.clone(), f.metres_per_px, f.low, f.high));
-        let key = format!("{a:?}{:?}{}{file_key:?}{complete}{}", self.vertical, self.online, pal.dark);
-        if self.picture.as_ref().is_some_and(|p| p.made_for == key) {
+            complete = tiles.len() == keys.len();
+        } else if self.file.is_none() {
+            return Some(tr!("Choose a file of heights").to_owned());
+        }
+        let file = self.file.clone().filter(|_| !self.online);
+        let file_key = file.as_ref().map(|f| (f.path.clone(), f.metres_per_px, f.low, f.high));
+        let key = format!("{a:?}{:?}{}{}{file_key:?}{complete}{}", self.vertical, self.coast, self.erosion, self.palette.name);
+        if self.made.as_ref().is_some_and(|m| m.key == key) {
             return None;
         }
-        let samples = Samples::read(&a, source.as_ref(), spacing);
-        let span = samples.span();
-        let fit = self.vertical.fit(span.unwrap_or(Span { low: 0.0, high: 0.0 }), a.blocks_per_metre);
-        let image = ground_picture(&samples, &fit, water_colour(pal));
-        let texture = ctx.load_texture("real preview", image, TextureOptions::LINEAR);
-        self.picture = Some(Picture { made_for: key, texture, span, fit, complete });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.making = Some(rx);
+        let (job, store, ctx) = (self.job(), self.store.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("massif real preview".into()).spawn(move || {
+            let scene = match file {
+                Some(f) => Scene::make(&job, &f.grid(), f.metres_per_px, None),
+                None => {
+                    let tiles = Tiles::new(z, tiles);
+                    let square = tiles.square_px() as f64 * metres_per_px(job.area.lat, z);
+                    Scene::make(&job, &tiles, store.data_of(&job.area).1, Some(square))
+                }
+            };
+            let _ = tx.send(Made { key, scene: scene.map(Arc::new), complete });
+            ctx.request_repaint();
+        });
         None
     }
 
-    /// Whether the preview is there (tests).
+    /// The picture of the scene from where it is seen, lit on a thread of
+    /// its own when that or the scene changed, one at a time.
+    fn draw_scene(&mut self, ctx: &egui::Context, size: [usize; 2], back: [u8; 3]) {
+        if let Some((shot, rx)) = &self.drawing {
+            match rx.try_recv() {
+                Ok(px) => {
+                    let image = ColorImage::from_rgba_unmultiplied(shot.size, &px);
+                    self.picture = Some((shot.clone(), ctx.load_texture("real preview", image, TextureOptions::LINEAR)));
+                    self.drawing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => self.drawing = None,
+            }
+        }
+        let Some(Made { key, scene: Some(scene), .. }) = &self.made else { return };
+        let shot = Shot { key: key.clone(), eye: self.eye, size, back };
+        if self.picture.as_ref().is_some_and(|(s, _)| *s == shot) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.drawing = Some((shot.clone(), rx));
+        let (scene, gpu, ctx) = (scene.clone(), self.gpu.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("massif real picture".into()).spawn(move || {
+            let relief = shade::Relief { heights: &scene.heights, colors: Some(&scene.colors), sea: (scene.fit.sea + 1.0) * scene.scale, water: None };
+            let (yaw, pitch, distance) = shot.eye;
+            // The ground at its own proportions: what the map will be.
+            let look = shade::Look { camera: shade::Camera::Orbit { yaw, pitch, distance }, back: shot.back, sky: false, ..Default::default() };
+            let _ = tx.send(shade::shade(gpu.as_deref(), &relief, None, shade::Surface::Colour, &look, shot.size));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Whether the preview is there, whole and as last asked (tests).
     #[cfg(test)]
     pub fn has_picture(&self) -> bool {
-        self.picture.as_ref().is_some_and(|p| p.complete)
+        self.made.as_ref().is_some_and(|m| m.complete && self.picture.as_ref().is_some_and(|(s, _)| s.key == m.key)) && self.making.is_none() && self.drawing.is_none()
+    }
+}
+
+impl Scene {
+    /// The ground `job` makes of `source`, whose data is `data_metres`
+    /// apart, as the job itself makes it, on fewer samples.
+    fn make(job: &RealJob, source: &dyn Elevation, data_metres: f64, square: Option<f64>) -> Option<Scene> {
+        let a = &job.area;
+        let step = (a.width.max(a.depth) as f64 / PREVIEW_N as f64).max(1.0);
+        let mut samples = Samples::read(a, source, step);
+        samples.smooth = job.coast;
+        let water = (job.vertical.datum > WATER_DATUM).then_some(job.vertical.datum);
+        samples.prepare_at(a.blocks_per_metre, square, water);
+        // Gullies narrower than a few samples would only be noise.
+        samples.erode(a.blocks_per_metre, data_metres, strength(job.erosion), water.unwrap_or(0.0), massif_core::gullies::NARROWEST.max(4.0 * step));
+        let span = samples.span()?;
+        let fit = job.vertical.fit(span, a.blocks_per_metre);
+        let mut registry = massif_core::World::new(Default::default()).registry;
+        massif_core::materials::apply(&mut registry, &job.palette);
+        let (nx, nz) = (samples.nx, samples.nz);
+        let (mut heights, lakes, mut ground) = massif_core::real::glance(&samples, &fit, a, &registry, step, nx, nz);
+        // A lake is its surface, blue: the light draws the sea alone.
+        for ((h, &level), c) in heights.iter_mut().zip(&lakes).zip(&mut ground) {
+            if level > *h {
+                (*h, *c) = (level, [38, 78, 110]);
+            }
+        }
+        // The grids of the lighting are a power of two apart.
+        let lod = step.log2().floor() as i8;
+        let scale = (massif_terrain::space::Space::spacing(lod) / step) as f32;
+        heights.iter_mut().for_each(|h| *h *= scale);
+        let rect = massif_terrain::space::Rect::new(0, 0, nx as u32, nz as u32);
+        let colors = (0..3).flat_map(|k| ground.iter().map(move |c| shade::linear(c[k]))).collect();
+        Some(Scene { heights: Grid3d::new(lod, rect, heights), colors: Grid3d::new(lod, rect, colors), scale, span, fit })
     }
 }
 
@@ -1015,30 +1170,6 @@ fn tile_picture(tile: &DemTile, water: Color32) -> ColorImage {
     ColorImage::new([n, n], pixels)
 }
 
-/// The ground the samples make: lit relief in greys, the sea over it.
-fn ground_picture(s: &Samples, fit: &Fit, water: Color32) -> ColorImage {
-    let (nx, nz) = (s.nx, s.nz);
-    let h = |i: usize, j: usize| {
-        let m = s.metres[j.min(nz - 1) * nx + i.min(nx - 1)];
-        if m.is_finite() { Some(fit.height(m)) } else { None }
-    };
-    let span = (fit.high - fit.low).max(1.0);
-    let mut pixels = Vec::with_capacity(nx * nz);
-    for j in 0..nz {
-        for i in 0..nx {
-            let Some(y) = h(i, j) else {
-                pixels.push(Color32::TRANSPARENT);
-                continue;
-            };
-            let dx = h(i + 1, j).unwrap_or(y) - h(i.saturating_sub(1), j).unwrap_or(y);
-            let dz = h(i, j + 1).unwrap_or(y) - h(i, j.saturating_sub(1)).unwrap_or(y);
-            let shade = (1.0 + (dx + dz) / (2.0 * s.spacing as f32) * 0.9).clamp(0.3, 1.6);
-            let wet = (y < fit.sea).then(|| (fit.sea - y) / 40.0);
-            pixels.push(shaded((y - fit.low) / span, shade, wet, water));
-        }
-    }
-    ColorImage::new([nx, nz], pixels)
-}
 
 /// A small note under a setting, in `colour`.
 fn note(ui: &mut Ui, text: &str, colour: Color32) {
@@ -1099,9 +1230,11 @@ pub mod tests {
             let area = Area { lat: v[0], lon: v[1], blocks_per_metre: v[2], width: v[3] as i32, depth: v.get(4).copied().unwrap_or(v[3]) as i32 };
             let started = std::time::Instant::now();
             let read = area.whole_tiles();
-            let z = read.zoom(massif_core::real::MAX_TILES);
+            let (z, data_metres) = store.data_of(&read);
             let keys = read.tiles(z);
             let got = store.fetch(&keys, &Default::default(), &Default::default()).unwrap();
+            eprintln!("{name}: {} tiles from a coarser zoom, {} of older data, {} failed", got.coarse.len(), got.lesser, got.failed());
+            let patched = got.patched();
             let tiles = got.tiles;
             // MASSIF_REAL_DATUM: the real height at the sea level, as the
             // dialog's (176 for the Great Lakes).
@@ -1138,8 +1271,25 @@ pub mod tests {
                 image::save_buffer(std::path::Path::new(&out).join(format!("{name}-raw.png")), &rgba, n as u32, n as u32, image::ColorType::Rgba8).unwrap();
                 continue;
             }
-            let source = Tiles::patched(z, tiles, &got.coarser);
+            let source = Tiles::patched(z, tiles, &patched);
             let square = source.square_px() as f64 * metres_per_px(read.lat, z);
+            // MASSIF_REAL_EROSION: the dialog's, 0 to 1. What the dialog
+            // shows is drawn too, from its first eye and nearer.
+            let erosion = std::env::var("MASSIF_REAL_EROSION").ok().and_then(|v| v.parse().ok()).unwrap_or(EROSION);
+            if let Some(gpu) = massif_terrain::gpu::Gpu::headless() {
+                let job = RealJob { name: name.into(), area, vertical, source: Source::Online, target: Target::NewWorld, resize: None, repaint: true, palette: BlockPalette::vanilla(), coast: massif_core::real::SMOOTH_COAST, erosion, biomes: false };
+                let began = std::time::Instant::now();
+                let scene = Scene::make(&job, &source, data_metres, Some(square)).unwrap();
+                eprintln!("{name}: the preview's ground in {:.2} s", began.elapsed().as_secs_f32());
+                for (file, distance) in [("3d", EYE.2), ("3d-near", 0.3)] {
+                    let relief = shade::Relief { heights: &scene.heights, colors: Some(&scene.colors), sea: (scene.fit.sea + 1.0) * scene.scale, water: None };
+                    let look = shade::Look { camera: shade::Camera::Orbit { yaw: EYE.0, pitch: EYE.1, distance }, back: [30, 30, 30], sky: false, ..Default::default() };
+                    let began = std::time::Instant::now();
+                    let px = shade::shade(Some(&gpu), &relief, None, shade::Surface::Colour, &look, [1350, 810]);
+                    eprintln!("{name}: its picture in {:.3} s", began.elapsed().as_secs_f32());
+                    image::save_buffer(std::path::Path::new(&out).join(format!("{name}-{file}.png")), &px, 1350, 810, image::ColorType::Rgba8).unwrap();
+                }
+            }
             eprintln!("{name}: the low land in squares of {:.1} m", square);
             eprintln!("{name}: z{z}, {} tiles, {:.1} m a pixel, {:.2} m a block", keys.len(), metres_per_px(read.lat, z), 1.0 / area.blocks_per_metre);
             let mut samples = Samples::read(&read, &source, spacing(&read, metres_per_px(read.lat, z)));
@@ -1155,6 +1305,7 @@ pub mod tests {
                 samples.prepare_at(area.blocks_per_metre, Some(square), (vertical.datum > WATER_DATUM).then_some(vertical.datum))
             };
             eprintln!("{name}: {prepared:?}");
+            samples.erode(area.blocks_per_metre, data_metres, strength(erosion), 0.0, massif_core::gullies::NARROWEST);
             let fit = vertical.fit(samples.span().unwrap(), area.blocks_per_metre);
             let mut world = massif_core::real::new_world("real", &samples, &fit, &read, 62, -64, 320);
             let rules = massif_core::auto::AutoRules::default();
@@ -1261,10 +1412,11 @@ pub mod tests {
             world.dims[0].resize(rect, || massif_core::tile::Tile::ground(sea as f32 + 1.0, 0, massif_core::tile::NO_FLUID));
             let started = std::time::Instant::now();
             let cpu = cpu_time();
-            let z = area.zoom(massif_core::real::MAX_TILES);
+            let z = store.data_of(&area).0;
             let keys = area.tiles(z);
             let got = store.fetch(&keys, &Default::default(), &Default::default()).unwrap();
-            let source = Tiles::patched(z, got.tiles, &got.coarser);
+            let patched = got.patched();
+            let source = Tiles::patched(z, got.tiles, &patched);
             let square = source.square_px() as f64 * metres_per_px(area.lat, z);
             let fetched = started.elapsed().as_secs_f32();
             let mut samples = Samples::read(&area, &source, spacing(&area, metres_per_px(area.lat, z)));

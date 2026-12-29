@@ -41,7 +41,7 @@ pub struct Noise {
 }
 
 #[inline]
-fn hash(ix: i64, iy: i64, seed: u64) -> u64 {
+pub(crate) fn hash(ix: i64, iy: i64, seed: u64) -> u64 {
     let mut h = (ix as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ (iy as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
         ^ seed;

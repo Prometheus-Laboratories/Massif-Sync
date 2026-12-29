@@ -1,0 +1,3 @@
+**Real places: true mountains, and a preview in 3D**
+
+A world made from a real place has the relief of the place: its heights now come from Mapterhorn, 30 m apart all over the Earth and down to a metre or less where a country shares its survey, where they came from older data patched together, whose seams stood as jagged cliffs and whose errors as lone towers in the sea and on the shores (around Svalbard, for one). Slopes are no longer smooth as dunes: a new **Erosion** setting cuts gullies and ribs down them, finer than the data shows, without moving the real relief. And the dialog shows the ground it will make in 3D: drag to turn it, scroll to come nearer; it follows every setting before you make the map.

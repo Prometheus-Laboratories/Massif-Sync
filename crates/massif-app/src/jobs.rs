@@ -1114,18 +1114,19 @@ impl Job {
             p.steps.store(if snapshot.is_some() { 3 } else { 2 }, Relaxed);
             let mut fetched = None;
             let mut square = None;
-            let (source, data_metres): (Box<dyn Elevation>, f64) = match &job.source {
+            // How far apart the data's pixels are, and its heights.
+            let (source, px_metres, data_metres): (Box<dyn Elevation>, f64, f64) = match &job.source {
                 crate::real_terrain::Source::Online => {
-                    let z = area.zoom(massif_core::real::MAX_TILES);
+                    let (z, data_metres) = store.data_of(&area);
                     let keys = area.tiles(z);
                     p.tiles.store(keys.len(), Relaxed);
                     match store.fetch(&keys, &p.fetched, &p.pass.cancel) {
                         Ok(got) => {
-                            let failed = got.failed();
-                            let tiles = Tiles::patched(z, got.tiles, &got.coarser);
-                            fetched = Some((keys.len(), failed, got.lost, got.why, tiles.missing_px()));
+                            let (failed, patched) = (got.failed(), got.patched());
+                            let tiles = Tiles::patched(z, got.tiles, &patched);
+                            fetched = Some((keys.len(), failed, got.lost, got.why, tiles.missing_px(), got.lesser));
                             square = Some(tiles.square_px() as f64 * metres_per_px(area.lat, z));
-                            (Box::new(tiles), metres_per_px(area.lat, z))
+                            (Box::new(tiles), metres_per_px(area.lat, z), data_metres)
                         }
                         Err(e) => return Outcome::Failed(tr!("Relief of a real place: {e}", e)),
                     }
@@ -1133,7 +1134,7 @@ impl Job {
                 crate::real_terrain::Source::File(f) => {
                     p.tiles.store(1, Relaxed);
                     p.fetched.store(1, Relaxed);
-                    (Box::new(f.grid()), f.metres_per_px)
+                    (Box::new(f.grid()), f.metres_per_px, f.metres_per_px)
                 }
             };
             if p.pass.cancel.load(Relaxed) {
@@ -1163,7 +1164,7 @@ impl Job {
                 return Outcome::Cancelled;
             }
             p.step.store(1, Relaxed);
-            let mut samples = Samples::read(&area, source.as_ref(), spacing(&area, data_metres));
+            let mut samples = Samples::read(&area, source.as_ref(), spacing(&area, px_metres));
             samples.smooth = job.coast;
             drop(source);
             // Gaps in the data given the heights around them, and the coasts
@@ -1172,6 +1173,7 @@ impl Job {
             // sea's: a lake's (the Great Lakes' 176 m).
             let water = (job.vertical.datum > crate::real_terrain::WATER_DATUM).then_some(job.vertical.datum);
             let prepared = samples.prepare_at(area.blocks_per_metre, square, water);
+            samples.erode(area.blocks_per_metre, data_metres, crate::real_terrain::strength(job.erosion), water.unwrap_or(0.0), massif_core::gullies::NARROWEST);
             let note = real_note(&job.name, fetched, &prepared, samples.metres.len());
             let note = match (note, cover_note) {
                 (Some(a), Some(b)) => Some(format!("{a}. {b}")),
@@ -1338,19 +1340,23 @@ impl Job {
 /// What the relief of real place `name` lacked and how it was made good,
 /// written to the log; returned to be said when tiles could not be had
 /// (`fetched`: the tiles asked, failed, lost, why the first failed,
-/// pixels without data) or samples had no data.
-fn real_note(name: &str, fetched: Option<(usize, usize, usize, Option<String>, usize)>, prepared: &massif_core::real::Prepared, samples: usize) -> Option<String> {
+/// pixels without data, tiles older data stands in for) or samples had no
+/// data.
+fn real_note(name: &str, fetched: Option<(usize, usize, usize, Option<String>, usize, usize)>, prepared: &massif_core::real::Prepared, samples: usize) -> Option<String> {
     let c = &prepared.coast;
     let mut log = format!(
         "real place “{name}”: {samples} samples, {} without data filled; coast: data in squares of {:.1} samples, {} samples of a coarse fill mended, {} under the sea ({} with a depth of the data)",
         prepared.missing, c.square, c.coarse, c.sea, c.known
     );
     let mut said = None;
-    if let Some((asked, failed, lost, why, px)) = fetched {
+    if let Some((asked, failed, lost, why, px, lesser)) = fetched {
         let coarser = failed - lost;
-        log += &format!("; {asked} tiles, {failed} failed: {coarser} made from a coarser zoom, {lost} lost; {px} pixels without data");
+        log += &format!("; {asked} tiles, {failed} failed: {coarser} made from a coarser zoom, {lost} lost, {lesser} of older data; {px} pixels without data");
         if let Some(why) = &why {
             log += &format!(" (first failure: {why})");
+        }
+        if lesser > 0 {
+            said = Some(tr!("The best elevation data did not answer for {n} of {total} tiles: older, coarser data stands in there", n = lesser, total = asked));
         }
         if failed > 0 {
             said = Some(tr!("{n} of {total} tiles of elevation could not be downloaded: {coarser} were made from coarser data, {lost} filled from the land around them", n = failed, total = asked, coarser, lost));

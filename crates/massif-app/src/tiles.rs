@@ -1,12 +1,14 @@
-//! Elevation tiles fetched from the web, kept on disk: the Terrain Tiles of
-//! Mapzen on AWS (see `massif_core::real`), and a place search.
+//! Elevation tiles fetched from the web, kept on disk: the land's from
+//! Mapterhorn, the sea floor's from the Terrain Tiles of Mapzen on AWS,
+//! which also stand in for the land when Mapterhorn does not answer (see
+//! `massif_core::real`); and a place search.
 //!
 //! Polite to the servers: a few requests at a time, a User-Agent naming
 //! Massif and nothing about the user, every tile asked for once and then
 //! read from the disk, a pause after a refusal, and none at all for a
 //! while once the network is down. Offline, what is on disk still serves.
 
-use massif_core::real::{DemTile, TileKey, decode_terrarium};
+use massif_core::real::{DemTile, MAPTERHORN_URL, SEA_ZOOM, Square, TERRAIN_TILES_ZOOM, TERRARIUM_URL, TileKey, WORLD_ZOOM, cut, decode_square, parent_of, with_sea};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,8 +47,36 @@ pub fn cache_dir() -> Option<PathBuf> {
     root.map(|r| r.join("terrarium"))
 }
 
+/// Whose tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Server {
+    Mapterhorn,
+    TerrainTiles,
+}
+
+/// Squares of the servers kept as they came: a square of Mapterhorn is four
+/// tiles, and several threads ask for it at once.
+const RECENT: usize = 48;
+
+/// A square had from a server (`None`: it has none there), or why not.
+type Answer = Result<Option<Arc<Square>>, String>;
+type Recent = ((Server, TileKey), Arc<OnceLock<Answer>>);
+
+/// A tile as it could be had.
+#[derive(Clone)]
+struct Had {
+    tile: Arc<DemTile>,
+    /// Made from Mapterhorn's square of a coarser zoom, the finest there is.
+    coarser: bool,
+    /// Mapterhorn did not answer, or the sea floor could not be had: older
+    /// data stands in, or the sea's plain level.
+    lesser: bool,
+}
+
 enum Slot {
-    Ready(Arc<DemTile>),
+    /// A tile, and whether it is as good as can be (`lesser` ones show in
+    /// the dialog, and are asked again to make the map).
+    Ready(Arc<DemTile>, bool),
     Asked,
     /// Could not be had (at that moment).
     Failed(Instant),
@@ -59,6 +89,7 @@ pub struct TileStore {
     slots: Mutex<HashMap<TileKey, Slot>>,
     /// Order the tiles in memory came in, to forget the oldest.
     order: Mutex<VecDeque<TileKey>>,
+    recent: Mutex<VecDeque<Recent>>,
     queue: Mutex<Vec<TileKey>>,
     wake: Condvar,
     workers: OnceLock<()>,
@@ -79,6 +110,7 @@ impl TileStore {
             online,
             slots: Mutex::default(),
             order: Mutex::default(),
+            recent: Mutex::default(),
             queue: Mutex::default(),
             wake: Condvar::new(),
             workers: OnceLock::new(),
@@ -111,7 +143,7 @@ impl TileStore {
     /// Put a tile in memory (tests, fixtures).
     #[cfg(test)]
     pub fn insert(&self, key: TileKey, tile: Arc<DemTile>) {
-        self.slots.lock().expect("not poisoned").insert(key, Slot::Ready(tile));
+        self.slots.lock().expect("not poisoned").insert(key, Slot::Ready(tile, true));
         self.used(key);
     }
 
@@ -134,7 +166,7 @@ impl TileStore {
         {
             let mut slots = self.slots.lock().expect("not poisoned");
             match slots.get(&key) {
-                Some(Slot::Ready(t)) => {
+                Some(Slot::Ready(t, _)) => {
                     self.used(key);
                     return Some(t.clone());
                 }
@@ -184,8 +216,8 @@ impl TileStore {
                     queue = self.wake.wait(queue).expect("not poisoned");
                 }
             };
-            let slot = match self.load(key) {
-                Ok(t) => Slot::Ready(t),
+            let slot = match self.have(key) {
+                Ok(had) => Slot::Ready(had.tile, !had.lesser),
                 Err(e) => {
                     log::info!("tile {}/{}/{}: {e}", key.z, key.x, key.y);
                     Slot::Failed(Instant::now())
@@ -195,7 +227,7 @@ impl TileStore {
                 let mut slots = self.slots.lock().expect("not poisoned");
                 // A tile put in memory meanwhile is never undone by a
                 // failure to have it.
-                if matches!(slots.get(&key), Some(Slot::Ready(_))) && matches!(slot, Slot::Failed(_)) {
+                if matches!(slots.get(&key), Some(Slot::Ready(..))) && matches!(slot, Slot::Failed(_)) {
                     continue;
                 }
                 slots.insert(key, slot);
@@ -213,42 +245,151 @@ impl TileStore {
         }
     }
 
-    fn path(&self, key: TileKey) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(key.z.to_string()).join(key.x.to_string()).join(format!("{}.png", key.y)))
+    fn path(&self, from: Server, key: TileKey) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        let (dir, ext) = match from {
+            Server::Mapterhorn => (dir.join("mapterhorn"), "webp"),
+            Server::TerrainTiles => (dir.clone(), "png"),
+        };
+        Some(dir.join(key.z.to_string()).join(key.x.to_string()).join(format!("{}.{ext}", key.y)))
     }
 
     /// A tile from memory, the disk or the web, waiting for it.
+    #[cfg(test)]
     pub fn load(&self, key: TileKey) -> Result<Arc<DemTile>, String> {
-        if let Some(Slot::Ready(t)) = self.slots.lock().expect("not poisoned").get(&key) {
-            return Ok(t.clone());
+        self.have(key).map(|h| h.tile)
+    }
+
+    fn have(&self, key: TileKey) -> Result<Had, String> {
+        if let Some(Slot::Ready(t, true)) = self.slots.lock().expect("not poisoned").get(&key) {
+            return Ok(Had { tile: t.clone(), coarser: false, lesser: false });
         }
-        let path = self.path(key);
-        if let Some(p) = &path
-            && let Ok(bytes) = std::fs::read(p)
-        {
-            match decode_terrarium(&bytes) {
-                Ok(t) => return Ok(Arc::new(t)),
-                Err(_) => {
-                    let _ = std::fs::remove_file(p);
+        match self.land(key) {
+            Ok(Some((mut tile, coarser))) => {
+                let mut lesser = false;
+                // Mapterhorn's sea is flat, at exactly 0 m.
+                if tile.metres.contains(&0.0) {
+                    match self.terrain_tile(key, SEA_ZOOM) {
+                        Ok(sea) => with_sea(&mut tile, &sea),
+                        Err(_) => lesser = true,
+                    }
+                }
+                Ok(Had { tile: Arc::new(tile), coarser, lesser })
+            }
+            // Nothing there, or no answer: the Terrain Tiles whole.
+            other => match self.terrain_tile(key, TERRAIN_TILES_ZOOM) {
+                Ok(tile) => Ok(Had { tile: Arc::new(tile), coarser: false, lesser: other.is_err() }),
+                Err(e) => Err(other.err().unwrap_or(e)),
+            },
+        }
+    }
+
+    /// Tile `key` of the land from Mapterhorn, whose squares are 512 pixels
+    /// (four tiles of the next zoom), and whether it is made from a coarser
+    /// zoom than its own, the finest it has there; `None` when it has none.
+    fn land(&self, key: TileKey) -> Result<Option<(DemTile, bool)>, String> {
+        if key.z == 0 {
+            return Ok(None);
+        }
+        let mut from = parent_of(key, key.z - 1);
+        loop {
+            if let Some(square) = self.square(Server::Mapterhorn, from)? {
+                return Ok(Some((cut(&square.metres, square.side, from, key), from.z + 1 < key.z)));
+            }
+            // Past the zoom it covers the world at, only where it has finer
+            // data.
+            if from.z < WORLD_ZOOM {
+                return Ok(None);
+            }
+            from = parent_of(from, from.z - 1);
+        }
+    }
+
+    /// Tile `key` from the Terrain Tiles, read at zoom `most` at the finest.
+    fn terrain_tile(&self, key: TileKey, most: u8) -> Result<DemTile, String> {
+        let from = parent_of(key, key.z.min(most));
+        let square = self.square(Server::TerrainTiles, from)?.ok_or_else(|| tr!("the server answered {code}", code = 404))?;
+        Ok(cut(&square.metres, square.side, from, key))
+    }
+
+    /// The finest zoom, `wanted` at most, there is data of its own at over
+    /// `area`: past [`WORLD_ZOOM`], where Mapterhorn has a square at one of
+    /// five points of it.
+    pub fn finest(&self, area: &massif_core::real::Area, wanted: u8) -> u8 {
+        let (w, d) = area.metres();
+        let points = [(0.0, 0.0), (-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3)].map(|(e, s)| area.lat_lon(e * w, s * d));
+        let there = |z: u8| {
+            points.iter().any(|&(lat, lon)| {
+                let side = massif_core::real::TILE_PX as f64;
+                let (x, y) = massif_core::real::to_px(lat, lon, z);
+                let key = TileKey { z, x: (x / side) as u32, y: (y / side) as u32 };
+                matches!(self.square(Server::Mapterhorn, parent_of(key, z - 1)), Ok(Some(_)))
+            })
+        };
+        (WORLD_ZOOM + 1..=wanted).take_while(|&z| there(z)).last().unwrap_or(wanted.min(WORLD_ZOOM))
+    }
+
+    /// The zoom to make a map of `area` from, and how far apart its data's
+    /// heights are there, in metres (a coarse survey's pixels are finer than
+    /// it).
+    pub fn data_of(&self, area: &massif_core::real::Area) -> (u8, f64) {
+        let z = self.finest(area, area.zoom(massif_core::real::MAX_TILES));
+        let px = massif_core::real::metres_per_px(area.lat, z);
+        (z, if z > WORLD_ZOOM { px } else { px.max(massif_core::real::WORLD_METRES) })
+    }
+
+    /// The square of `from` over tile `key`, from memory, the disk or the
+    /// web: asked for once, whoever else waits for it.
+    fn square(&self, from: Server, key: TileKey) -> Answer {
+        let mine = {
+            let mut recent = self.recent.lock().expect("not poisoned");
+            match recent.iter().find(|r| r.0 == (from, key)) {
+                Some(r) => r.1.clone(),
+                None => {
+                    let new = Arc::new(OnceLock::new());
+                    recent.push_back(((from, key), new.clone()));
+                    if recent.len() > RECENT {
+                        recent.pop_front();
+                    }
+                    new
+                }
+            }
+        };
+        let answer = mine.get_or_init(|| self.read_square(from, key)).clone();
+        if answer.is_err() {
+            self.recent.lock().expect("not poisoned").retain(|r| !Arc::ptr_eq(&r.1, &mine));
+        }
+        answer
+    }
+
+    fn read_square(&self, from: Server, key: TileKey) -> Answer {
+        let path = self.path(from, key);
+        let mut again = true;
+        loop {
+            let bytes = self.kept(path.clone(), || self.download(from, key))?;
+            let Some(bytes) = bytes else { return Ok(None) };
+            match decode_square(&bytes) {
+                Ok(s) => return Ok(Some(Arc::new(s))),
+                // A broken file: dropped, and asked for once more.
+                Err(e) => {
+                    if let Some(p) = &path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if !std::mem::take(&mut again) {
+                        return Err(e);
+                    }
                 }
             }
         }
-        if !self.online {
-            return Err("offline".into());
-        }
-        if self.offline() {
-            return Err(tr!("the network did not answer a moment ago").into());
-        }
-        let bytes = self.download(key)?;
-        let tile = decode_terrarium(&bytes)?;
-        if let Some(p) = &path {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, p);
-            }
+    }
+
+    fn download(&self, from: Server, key: TileKey) -> Result<Option<Vec<u8>>, String> {
+        let got = match from {
+            Server::Mapterhorn => self.request(&key.url(MAPTERHORN_URL), None, &[404])?,
+            Server::TerrainTiles => self.request(&key.url(TERRARIUM_URL), None, &[403, 404])?,
+        };
+        if got.is_some() {
+            self.downloaded.fetch_add(1, Ordering::Relaxed);
             if let Some(root) = &self.dir
                 && !self.trimmed.swap(true, Ordering::Relaxed)
             {
@@ -256,19 +397,38 @@ impl TileStore {
                 let _ = std::thread::Builder::new().name("massif tile cache".into()).spawn(move || trim(&root, CACHE_BYTES));
             }
         }
-        Ok(Arc::new(tile))
+        Ok(got)
     }
 
-    fn download(&self, key: TileKey) -> Result<Vec<u8>, String> {
+    /// The file at `url`, or bytes `(from, to)` of it, from the web; `None`
+    /// where the server answers one of `absent`: it has no such file.
+    fn request(&self, url: &str, range: Option<(u64, u64)>, absent: &[u16]) -> Result<Option<Vec<u8>>, String> {
+        if !self.online {
+            return Err(tr!("offline").into());
+        }
+        if self.offline() {
+            return Err(tr!("the network did not answer a moment ago").into());
+        }
         let _turn = Turn::take(self);
         let mut wait = Duration::from_secs(2);
         for attempt in 0..3 {
-            match agent().get(&key.url()).call() {
+            let mut ask = agent().get(url);
+            if let Some((a, b)) = range {
+                ask = ask.header("Range", format!("bytes={a}-{b}"));
+            }
+            match ask.call() {
                 Ok(mut answer) => {
-                    let bytes = answer.body_mut().with_config().limit(4 << 20).read_to_vec().map_err(|e| e.to_string())?;
-                    self.downloaded.fetch_add(1, Ordering::Relaxed);
-                    return Ok(bytes);
+                    let bytes = answer.body_mut().with_config().limit(32 << 20).read_to_vec().map_err(|e| e.to_string())?;
+                    // A server that sent the whole file: the part asked for.
+                    if let Some((a, b)) = range
+                        && answer.status() == 200
+                        && bytes.len() as u64 > b + 1 - a
+                    {
+                        return Ok(Some(bytes[(a as usize).min(bytes.len())..(b as usize + 1).min(bytes.len())].to_vec()));
+                    }
+                    return Ok(Some(bytes));
                 }
+                Err(ureq::Error::StatusCode(code)) if absent.contains(&code) => return Ok(None),
                 // Busy or refusing for now: wait, then once more.
                 Err(ureq::Error::StatusCode(code)) if (code == 429 || code >= 500) && attempt < 2 => {
                     std::thread::sleep(wait);
@@ -289,7 +449,6 @@ impl TileStore {
         }
         Err(tr!("the server stayed busy").into())
     }
-
 }
 
 /// The tiles of an area as [`TileStore::fetch`] had them.
@@ -297,6 +456,10 @@ pub struct Fetched {
     pub tiles: HashMap<TileKey, Arc<DemTile>>,
     /// The tiles that could not be had, made from a coarser zoom's.
     pub coarser: std::collections::HashSet<TileKey>,
+    /// The tiles whose data is no finer than a coarser zoom's.
+    pub coarse: std::collections::HashSet<TileKey>,
+    /// Tiles older data stands in for (see `Had::lesser`).
+    pub lesser: usize,
     /// Tiles that could not be had at any zoom: left without data.
     pub lost: usize,
     /// Why the first tile that failed did.
@@ -307,6 +470,12 @@ impl Fetched {
     /// Tiles that could not be had at the zoom asked.
     pub fn failed(&self) -> usize {
         self.coarser.len() + self.lost
+    }
+
+    /// The tiles made one way or the other from a coarser zoom's, to bend to
+    /// those beside them.
+    pub fn patched(&self) -> std::collections::HashSet<TileKey> {
+        self.coarser.union(&self.coarse).copied().collect()
     }
 }
 
@@ -321,11 +490,11 @@ impl TileStore {
     /// data (the heights around them fill them in). An error only when not
     /// a tile could be had.
     pub fn fetch(&self, keys: &[TileKey], progress: &AtomicUsize, cancel: &AtomicBool) -> Result<Fetched, String> {
-        let (mut tiles, failed, why) = self.load_some(keys, progress, cancel);
+        let (mut had, failed, why) = self.load_some(keys, progress, cancel);
         if cancel.load(Ordering::Relaxed) {
-            return Ok(Fetched { tiles, coarser: Default::default(), lost: 0, why });
+            return Ok(Fetched { tiles: HashMap::new(), coarser: Default::default(), coarse: Default::default(), lesser: 0, lost: 0, why });
         }
-        if tiles.is_empty() && !keys.is_empty() {
+        if had.is_empty() && !keys.is_empty() {
             let first = why.unwrap_or_default();
             let offline = !self.online || self.offline();
             let why = if offline { tr!("offline, and not downloaded before ({first})", first) } else { first };
@@ -337,20 +506,23 @@ impl TileStore {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            match self.load(key) {
+            match self.have(key) {
                 Ok(t) => {
-                    tiles.insert(key, t);
+                    had.insert(key, t);
                 }
                 Err(_) => lost.push(key),
             }
         }
+        let lesser = had.values().filter(|h| h.lesser).count();
+        let coarse = had.iter().filter(|(_, h)| h.coarser).map(|(k, _)| *k).collect();
+        let mut tiles: HashMap<TileKey, Arc<DemTile>> = had.into_iter().map(|(k, h)| (k, h.tile)).collect();
         let mut coarser = std::collections::HashSet::new();
         let mut parents: HashMap<TileKey, Option<Arc<DemTile>>> = HashMap::new();
         let mut gone = 0;
         for key in lost {
             let made = (1..=COARSER.min(key.z)).find_map(|up| {
                 let parent = massif_core::real::parent_of(key, key.z - up);
-                let tile = parents.entry(parent).or_insert_with(|| self.load(parent).ok()).clone()?;
+                let tile = parents.entry(parent).or_insert_with(|| self.have(parent).ok().map(|h| h.tile)).clone()?;
                 Some(Arc::new(massif_core::real::from_coarser(&tile, parent, key)))
             });
             match made {
@@ -361,12 +533,12 @@ impl TileStore {
                 None => gone += 1,
             }
         }
-        Ok(Fetched { tiles, coarser, lost: gone, why })
+        Ok(Fetched { tiles, coarser, coarse, lesser, lost: gone, why })
     }
 
     /// The tiles of `keys` that could be had, those that could not, and why
     /// the first could not.
-    fn load_some(&self, keys: &[TileKey], progress: &AtomicUsize, cancel: &AtomicBool) -> (HashMap<TileKey, Arc<DemTile>>, Vec<TileKey>, Option<String>) {
+    fn load_some(&self, keys: &[TileKey], progress: &AtomicUsize, cancel: &AtomicBool) -> (HashMap<TileKey, Had>, Vec<TileKey>, Option<String>) {
         let next = AtomicUsize::new(0);
         let out = Mutex::new(HashMap::with_capacity(keys.len()));
         let failed = Mutex::new(Vec::new());
@@ -380,7 +552,7 @@ impl TileStore {
                         }
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&key) = keys.get(k) else { return };
-                        match self.load(key) {
+                        match self.have(key) {
                             Ok(t) => {
                                 out.lock().expect("not poisoned").insert(key, t);
                             }
@@ -428,38 +600,7 @@ impl TileStore {
     /// asked for alone), `None` where it has no such file (a tile all
     /// sea).
     fn range(&self, url: &str, at: u64, len: usize) -> Result<Option<Vec<u8>>, String> {
-        if !self.online || self.offline() {
-            return Err(tr!("offline").into());
-        }
-        let _turn = Turn::take(self);
-        let mut wait = Duration::from_secs(2);
-        for attempt in 0..3 {
-            match agent().get(url).header("Range", format!("bytes={}-{}", at, at + len as u64 - 1)).call() {
-                Ok(mut answer) => {
-                    let bytes = answer.body_mut().with_config().limit(32 << 20).read_to_vec().map_err(|e| e.to_string())?;
-                    // A server that sent the whole file: the part asked for.
-                    if answer.status() == 200 && bytes.len() > len {
-                        return Ok(Some(bytes[(at as usize).min(bytes.len())..(at as usize + len).min(bytes.len())].to_vec()));
-                    }
-                    return Ok(Some(bytes));
-                }
-                Err(ureq::Error::StatusCode(403 | 404)) => return Ok(None),
-                Err(ureq::Error::StatusCode(code)) if (code == 429 || code >= 500) && attempt < 2 => {
-                    std::thread::sleep(wait);
-                    wait *= 2;
-                }
-                Err(ureq::Error::StatusCode(code)) => return Err(tr!("the server answered {code}", code)),
-                Err(_) if attempt < 2 => {
-                    std::thread::sleep(wait);
-                    wait *= 2;
-                }
-                Err(e) => {
-                    *self.offline_since.lock().expect("not poisoned") = Some(Instant::now());
-                    return Err(e.to_string());
-                }
-            }
-        }
-        Err(tr!("the server stayed busy").into())
+        self.request(url, Some((at, at + len as u64 - 1)), &[403, 404])
     }
 
     /// The bytes kept at `path`, or fetched with `get` and kept there.
@@ -807,8 +948,32 @@ mod tests {
         assert!(got.coarser.contains(&lost) && got.tiles[&lost].at(10, 10) == 77.0);
         // None to be had at any zoom: an error.
         assert!(store.fetch(&[TileKey { z: 12, x: 0, y: 0 }], &had, &cancel).is_err());
+        // Mapterhorn's square over it on disk: its land, the sea floor from
+        // the Terrain Tiles; one it has not at its zoom is made from the
+        // zoom it covers the world at.
+        let put = |k: TileKey, metres: &dyn Fn(usize) -> f32| {
+            let side = 2 * TILE_PX;
+            let rgb: Vec<u8> = (0..side * side).flat_map(|i| massif_core::real::terrarium_rgb(metres(i % side))).collect();
+            let p = store.path(Server::Mapterhorn, k).unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            image::RgbImage::from_raw(side as u32, side as u32, rgb).unwrap().save(p).unwrap();
+        };
+        std::fs::write(&path, encode_terrarium(&vec![-25.0; TILE_PX * TILE_PX])).unwrap();
+        put(TileKey { z: 9, x: 265, y: 180 }, &|x| if x < 100 { 0.0 } else { 500.0 });
+        let fresh = TileStore::new(Some(dir.clone()), false);
+        let tile = fresh.load(key).unwrap();
+        assert_eq!((tile.at(50, 9), tile.at(150, 9)), (-25.0, 500.0));
+        put(TileKey { z: 12, x: 8, y: 8 }, &|_| 321.0);
+        let fine = TileKey { z: 14, x: 33, y: 33 };
+        let none = fresh.path(Server::Mapterhorn, TileKey { z: 13, x: 16, y: 16 }).unwrap();
+        std::fs::create_dir_all(none.parent().unwrap()).unwrap();
+        std::fs::write(&none, b"").unwrap();
+        let got = fresh.fetch(&[fine], &had, &cancel).unwrap();
+        assert!(got.coarse.contains(&fine) && got.failed() == 0 && got.lesser == 0 && got.tiles[&fine].at(9, 9) == 321.0);
         // A broken file on disk is dropped.
         std::fs::write(&path, b"broken").unwrap();
+        std::fs::remove_dir_all(dir.join("mapterhorn")).unwrap();
+        let store = TileStore::new(Some(dir.clone()), false);
         assert!(store.load(key).is_err() && !path.exists());
         let _ = std::fs::remove_dir_all(dir);
     }

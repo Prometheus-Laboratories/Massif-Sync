@@ -11150,6 +11150,12 @@ impl eframe::App for MassifApp {
         if self.gpu.is_none() {
             self.gpu = frame.wgpu_render_state().map(|rs| crate::report::Gpu::of(&rs.adapter.get_info()));
         }
+        // A real place's preview is lit on the app's graphics card.
+        if let Some(Dialog::Real(form)) = &mut self.dialog
+            && form.gpu.is_none()
+        {
+            form.gpu = frame.wgpu_render_state().map(crate::terrain::panel::engine_gpu);
+        }
         crate::tree_gpu::keep(ui.ctx(), frame);
         if self.wgpu.is_none() {
             self.wgpu = frame.wgpu_render_state().map(|rs| (rs.device.clone(), rs.queue.clone()));

@@ -44,6 +44,7 @@ pub mod generate;
 pub mod geometry;
 pub mod gradient;
 pub mod graph;
+pub mod gullies;
 pub mod heightmap;
 pub mod house;
 pub mod keep_away;
