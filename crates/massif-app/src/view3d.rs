@@ -707,8 +707,8 @@ fn runs_with(dim: &Dimension, s: Standing, models: Option<&crate::view3d_models:
 /// block lowers the column in `grid` a block. Pieces of a terrain's mix
 /// take the column's own top block's, as the export does.
 fn smooth_pieces(dim: &Dimension, reg: &Registry, seed: i64, settings: &massif_core::shapes::SmoothSettings, tile: TilePos, grid: &mut Grid) -> Vec<(usize, usize, i32, u8, [u8; 3], u16)> {
-    use massif_core::shapes::{Shape, ShapeSet, choose, family, plan_tile, surface_block};
-    let plan = plan_tile(dim, settings, tile);
+    use massif_core::shapes::{Piece, Shape, ShapeSet, choose, family, laid_over, plan_tile, surface_block};
+    let plan = plan_tile(dim, reg, seed as u64, settings, tile);
     if plan.is_empty() {
         return Vec::new();
     }
@@ -744,7 +744,7 @@ fn smooth_pieces(dim: &Dimension, reg: &Registry, seed: i64, settings: &massif_c
         // only, in the cover's colour.
         let cell = grid.cell(x, z);
         let cover = reg.cover(grid.cover[cell]);
-        if let Some(d) = cover {
+        if let Some(d) = cover.filter(|_| c.over.is_none()) {
             // The game's plants cannot sit on layers: the top stays whole
             // under them, as the export leaves it.
             if !d.is_laid() && !d.changes_water() && !d.on_water && !d.plants.iter().all(|(s, _)| s.contains("layers=")) {
@@ -752,7 +752,12 @@ fn smooth_pieces(dim: &Dimension, reg: &Registry, seed: i64, settings: &massif_c
             }
             may = may.and(ShapeSet::of(&[Shape::Layers, Shape::Slab]));
         }
-        let Some(piece) = choose(&c, may, f.slab_layers) else { continue };
+        let added = c.over.map(|n| laid_over(n, may, f.slab_layers));
+        let first = match added {
+            Some([kind, _]) => kind.map(|kind| Piece { y: c.y1, kind, replaces: false }),
+            None => choose(&c, may, f.slab_layers),
+        };
+        let Some(piece) = first else { continue };
         // The ground's own span whose top is the column's, wherever the
         // objects stand over it: a tree's crown over the column (its leaves,
         // the blocks of an object beside) leaves the ground under it smooth,
@@ -798,6 +803,9 @@ fn smooth_pieces(dim: &Dimension, reg: &Registry, seed: i64, settings: &massif_c
         };
         let mat = material(block.0 as u32);
         out.push((i, j, piece.y, piece.kind.eighths(), color, mat));
+        if let Some([_, Some(rest)]) = added {
+            out.push((i, j, piece.y + 1, rest.eighths(), color, mat));
+        }
     }
     out
 }
@@ -2886,43 +2894,70 @@ fn game_fragment(in: VertexOut, n: vec3<f32>, d: f32) -> vec4<f32> {
     return vec4<f32>(mix(c, cl.rgb, cl.a), in.color.a);
 }
 
-/// A random number in -1..1 for each cell `c` of a grid.
-fn cell_hash(c: vec2<i32>) -> f32 {
-    var h = (bitcast<u32>(c.x) * 0x8da6b343u) ^ (bitcast<u32>(c.y) * 0xd8163841u);
-    h = (h ^ (h >> 13u)) * 0x2c1b3c6du;
-    h = h ^ (h >> 16u);
-    return f32(h & 0xffffu) / 32767.5 - 1.0;
+// A slope at a corner of the waves' grid: a hash, for each corner its own.
+fn wave_corner(c: vec2<i32>, seed: u32) -> vec2<f32> {
+    var h = (u32(c.x) * 0x8da6b343u) ^ (u32(c.y) * 0xd8163841u) ^ seed;
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    h ^= h >> 15u;
+    return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 32767.5 - 1.0;
 }
 
-/// Value noise at `p` (in cells), smooth between the random numbers of the
-/// cells' corners: its value, then its slope across and down.
-fn ripple(p: vec2<f32>) -> vec3<f32> {
-    let i = floor(p);
-    let f = p - i;
-    let u = f * f * (3.0 - 2.0 * f);
-    let du = 6.0 * f * (1.0 - f);
-    let c = vec2<i32>(i);
-    let a = cell_hash(c);
-    let b = cell_hash(c + vec2<i32>(1, 0));
-    let d = cell_hash(c + vec2<i32>(0, 1));
-    let k = a - b - d + cell_hash(c + vec2<i32>(1, 1));
-    return vec3<f32>(a + (b - a) * u.x + (d - a) * u.y + k * u.x * u.y, du.x * (b - a + k * u.y), du.y * (d - a + k * u.x));
+// The slope of gradient noise at `p`, about 0.47 on average (root mean
+// square) along each axis.
+fn wave_slope(p: vec2<f32>, seed: u32) -> vec2<f32> {
+    let c = floor(p);
+    let i = vec2<i32>(c);
+    let f = p - c;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    let ga = wave_corner(i, seed);
+    let gb = wave_corner(i + vec2<i32>(1, 0), seed);
+    let gc = wave_corner(i + vec2<i32>(0, 1), seed);
+    let gd = wave_corner(i + vec2<i32>(1, 1), seed);
+    let va = dot(ga, f);
+    let vb = dot(gb, f - vec2<f32>(1.0, 0.0));
+    let vc = dot(gc, f - vec2<f32>(0.0, 1.0));
+    let vd = dot(gd, f - vec2<f32>(1.0, 1.0));
+    return ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd)
+        + du * (u.yx * (va - vb - vc + vd) + vec2<f32>(vb, vc) - va);
 }
 
-/// The slope of the water's small waves at `q` (blocks), each of their three
-/// sizes weighed by `w`: noise, each size turned from the last so that no
-/// grid shows. Regular waves (sines) made a lattice of the sky and the sun
-/// mirrored in them.
-fn ripples(q: vec2<f32>, w: vec3<f32>) -> vec2<f32> {
-    let m0 = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
-    let m1 = mat2x2<f32>(-0.5, 0.866, -0.866, -0.5);
-    let m2 = mat2x2<f32>(0.28, -0.96, 0.96, 0.28);
-    // Heights of about 0.13, 0.04 and 0.015 blocks over 6, 2.6 and 1.3
-    // blocks: slopes of some 0.04 in all, as gentle as the game's water.
-    let a = transpose(m0) * ripple(m0 * q / 6.0).yz;
-    let b = transpose(m1) * ripple(m1 * q / 2.6).yz;
-    let c = transpose(m2) * ripple(m2 * q / 1.3).yz;
-    return w.x * 0.022 * a + w.y * 0.016 * b + w.z * 0.011 * c;
+// One train of waves: crests `len` blocks apart, longer than they are wide,
+// running along `dir`, of slope `steep`. x, y: its slope, as far as pixels
+// `fw` blocks across show it; z: the variance of the slopes they do not.
+fn wave_train(p: vec2<f32>, dir: vec2<f32>, len: f32, steep: f32, fw: f32, seed: u32) -> vec3<f32> {
+    let k = 7.0 * fw / len;
+    let seen = max(1.1 / (1.0 + k * k + k * k * k * k) - 0.1, 0.0);
+    let hidden = steep * steep * (1.0 - seen * seen);
+    if (seen <= 0.0) {
+        return vec3<f32>(0.0, 0.0, hidden);
+    }
+    let q = vec2<f32>(dot(p, dir), 0.55 * dot(p, vec2<f32>(-dir.y, dir.x))) / len;
+    let s = wave_slope(q, seed) * vec2<f32>(1.0, 0.55) * (seen * steep / 0.47);
+    return vec3<f32>(dir * s.x + vec2<f32>(-dir.y, dir.x) * s.y, hidden);
+}
+
+// The slopes of the sea at `at` (from the frame's origin), under a pixel
+// `fw` blocks across. Hashed, not a sum of sines: those line up again every
+// few blocks, and the sun lit a lattice of dots. Trains of four directions
+// and unrelated lengths, stronger and weaker by patches as gusts leave them.
+fn sea(at: vec2<f32>, fw: f32) -> vec3<f32> {
+    // On the map, not the frame: the waves stay put as the view moves. The
+    // remainder keeps the fractions of a block far from the map's middle.
+    let origin = vec2<i32>(i32(g.eye.w), i32(g.cam_k.w)) & vec2<i32>(0xffff);
+    let p = at + vec2<f32>(origin);
+    var wind = 1.0;
+    // From far above the patches would show as swells under the water.
+    if (fw < 1.5) {
+        let gust = wave_slope(p * vec2<f32>(0.0061, 0.0083), 0x51u);
+        wind += 0.3 * clamp(gust.x + gust.y, -1.0, 1.0) * (1.0 - smoothstep(0.5, 1.5, fw));
+    }
+    let w = wave_train(p, vec2<f32>(0.832, 0.555), 11.3, 0.026, fw, 0x1f3u)
+        + wave_train(p, vec2<f32>(0.391, 0.920), 5.3, 0.038, fw, 0x2a7u)
+        + wave_train(p, vec2<f32>(0.985, -0.174), 2.39, 0.044, fw, 0x3c1u)
+        + wave_train(p, vec2<f32>(-0.342, 0.940), 1.07, 0.040, fw, 0x4e5u);
+    return w * vec3<f32>(wind, wind, wind * wind);
 }
 
 @fragment
@@ -2950,20 +2985,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         // Water: its own colour seen from above, the sky mirrored where it
         // is seen at a grazing angle, a glint of the sun.
         let v = normalize(g.eye.xyz - in.world);
-        // Small waves on its surface: the sky and the sun break up in them.
-        // Each wave fades out where a pixel spans more than half of it:
-        // finer than the screen, waves only make moiré (rings far off).
+        // Waves on its surface: the sky and the sun break up in them; those
+        // too fine for the screen roughen it instead (see `sea`).
         var nw = n;
-        var calm = 1.0;
+        var rough = 0.0;
         if (n.y > 0.5) {
-            let w0 = 1.0 - smoothstep(0.6, 1.6, 0.6 * fw);
-            let w1 = 1.0 - smoothstep(0.6, 1.6, 1.5 * fw);
-            let w2 = 1.0 - smoothstep(0.6, 1.6, 3.0 * fw);
-            // From the world's origin, not the frame's: the waves stay put
-            // as the view moves.
-            let s = ripples(in.world.xz + vec2<f32>(g.eye.w, g.cam_k.w), vec3<f32>(w0, w1, w2));
-            nw = normalize(vec3<f32>(-s.x, 1.0, -s.y));
-            calm = w0;
+            let w = sea(in.world.xz, fw);
+            nw = normalize(n + vec3<f32>(-w.x, 0.0, -w.y));
+            rough = w.z;
         }
         var fres = pow(1.0 - max(dot(nw, v), 0.0), 3.0);
         var c = to_linear(in.color.rgb) * (g.fog.z + 0.3 * g.fog.w);
@@ -2973,12 +3002,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (g.sun.w > 0.5 && dot(nw, v) > 0.0) {
             let sky = sky_color(reflect(-v, nw));
             let h = normalize(v + g.sun.xyz);
-            // The sun's glint: a soft patch the waves only ruffle. Their
-            // sines are regular, so a sharp glint on their crests made a
-            // lattice of white dots; kept under white, and broad far off.
-            let ng = normalize(mix(n, nw, 0.4));
-            let sharp = mix(40.0, 300.0, calm);
-            let glint = pow(max(dot(ng, h), 0.0), sharp) * mix(0.15, 0.35, calm) * max(n.y, 0.0);
+            // The sun's glint: the share of the surface under the pixel
+            // that mirrors it. Close by, sparks on the waves; far off, the
+            // same light spread in an even sheen, faint enough for the
+            // water's colour to show through.
+            let a2 = 0.0016 + 1.2 * rough;
+            let nh = max(dot(nw, h), 0.05);
+            let lobe = exp((nh * nh - 1.0) / (nh * nh * a2)) / a2;
+            let glint = 1.15 * (1.0 - exp(-0.0075 * lobe * (1.0 + 2.0 * fres))) * (1.0 - 0.6 * smoothstep(0.4, 0.95, fw)) * max(n.y, 0.0);
             c = mix(c, sky, 0.1 + 0.7 * fres) + vec3<f32>(glint);
         } else {
             fres = 0.0;
@@ -8784,7 +8815,7 @@ impl View3d {
         };
         // The far land's columns, read as the 2D map reads them: the water
         // over the layers under its waterline on a smoothed map.
-        let smooth_changed = crate::map_render::set_layered_water(doc.world.meta.smooth.on) | set_smooth(&doc.world.meta.smooth) | set_cover_steep(doc.world.meta.cover_steep);
+        let smooth_changed = crate::map_render::set_layered_water(doc.world.meta.smooth.cuts()) | set_smooth(&doc.world.meta.smooth) | set_cover_steep(doc.world.meta.cover_steep);
         if self.style != Some(style) || smooth_changed {
             self.style = Some(style);
             self.invalidate_all();
@@ -10673,6 +10704,141 @@ mod tests {
         }
     }
 
+    /// A sea of `side` × `side` tiles, 23 blocks deep.
+    fn open_sea(side: i32) -> World {
+        use massif_core::world::{Dimension, DimensionKind, WorldMeta};
+        let mut w = World::new(WorldMeta::default());
+        let mut dim = Dimension::new(DimensionKind::Overworld, -64, 320);
+        for z in 0..side {
+            for x in 0..side {
+                dim.ground_mut().insert(TilePos::new(x, z), massif_core::tile::Tile::ground(40.0, TerrainId::ROCK.0, 63));
+            }
+        }
+        w.dims = vec![dim];
+        w
+    }
+
+    /// The camera that sees the sun mirrored in the water at `target`, a
+    /// pixel of an image `height` pixels high being `block` blocks across.
+    fn in_the_glint(target: [f64; 3], block: f32, height: u32) -> Camera {
+        let s = sun();
+        let c = Camera { target, yaw: (-s.x).atan2(-s.z), pitch: s.y.asin(), distance: 1.0 };
+        Camera { distance: block * height as f32 / (2.0 * (c.fov() * 0.5).tan()), ..c }
+    }
+
+    /// How much the finer light of `image` repeats itself: the highest
+    /// autocorrelation of its middle 7 to 45 pixels away, less what is left
+    /// of it halfway there. A lattice comes near 1, out of step in between
+    /// and in step again; waves with no order stay near 0, a wave being
+    /// like itself only a little way along its crest.
+    fn repeats(image: &image::RgbaImage) -> f32 {
+        const N: i32 = 300;
+        const REACH: i32 = 32;
+        const BLUR: i32 = 20;
+        let (w, h) = (image.width() as i32, image.height() as i32);
+        let (x0, y0) = ((w - N) / 2, (h - N) / 2);
+        let light = |x: i32, y: i32| image.get_pixel((x0 + x) as u32, (y0 + y) as u32).0[..3].iter().map(|&v| v as f32).sum::<f32>();
+        // Less the light around, so that the glint's own shape weighs
+        // nothing.
+        let mut sums = vec![0.0f64; ((N + 1) * (N + 1)) as usize];
+        let at = |x: i32, y: i32| (y * (N + 1) + x) as usize;
+        for y in 0..N {
+            for x in 0..N {
+                sums[at(x + 1, y + 1)] = light(x, y) as f64 + sums[at(x, y + 1)] + sums[at(x + 1, y)] - sums[at(x, y)];
+            }
+        }
+        let m = N - 2 * BLUR;
+        let fine: Vec<f32> = (0..m * m)
+            .map(|i| {
+                let (x, y) = (i % m, i / m);
+                let mean = (sums[at(x + 2 * BLUR, y + 2 * BLUR)] - sums[at(x, y + 2 * BLUR)] - sums[at(x + 2 * BLUR, y)] + sums[at(x, y)]) / (4 * BLUR * BLUR) as f64;
+                light(x + BLUR, y + BLUR) - mean as f32
+            })
+            .collect();
+        let alike = |dx: i32, dy: i32| {
+            let (mut ab, mut aa, mut bb) = (0.0f32, 1.0f32, 1.0f32);
+            for y in (0..m - dy).step_by(2) {
+                for x in (dx.min(0).abs()..m - dx.max(0)).step_by(2) {
+                    let (a, b) = (fine[(y * m + x) as usize], fine[((y + dy) * m + x + dx) as usize]);
+                    (ab, aa, bb) = (ab + a * b, aa + a * a, bb + b * b);
+                }
+            }
+            ab / (aa * bb).sqrt()
+        };
+        let mut best = 0.0f32;
+        for dy in 0..=REACH {
+            for dx in -REACH..=REACH {
+                if dx * dx + dy * dy >= 49 {
+                    best = best.max(alike(dx, dy) - alike(dx / 2, dy / 2).max(0.0));
+                }
+            }
+        }
+        best
+    }
+
+    /// The sun on the sea seen from above was a lattice of white dots: the
+    /// waves were a sum of three sines, in step again every few blocks. No
+    /// order is left in them at any distance, and they stay on the map as
+    /// the frame's origin follows the view.
+    #[test]
+    fn the_suns_glint_on_the_sea_has_no_lattice() {
+        let Some((device, queue)) = card() else { return };
+        let world = open_sea(6);
+        let tiles: Vec<TilePos> = world.dims[0].ground().positions().collect();
+        let mut renderer = laid(&device, &queue, &world, &tiles, STYLE);
+        let size = [480, 360];
+        for block in [0.1, 0.3, 0.7, 1.2, 2.0] {
+            let camera = in_the_glint([400.0, 63.0, 380.0], block, size[1]);
+            let image = seen(&mut renderer, &world, &tiles, camera, size, false);
+            keep_shot(&image, &format!("glint-{block}"));
+            let r = repeats(&image);
+            eprintln!("{block} blocks a pixel: the glint repeats itself at {r:.2}");
+            assert!(r < 0.4, "{block} blocks a pixel: a regular pattern in the glint ({r:.2})");
+        }
+        let camera = in_the_glint([400.0, 63.0, 380.0], 0.3, size[1]);
+        let [a, b] = [(400, 380), (347, 451)].map(|origin| {
+            let globals = camera.globals(origin, size[0] as f32 / size[1] as f32, 512.0, Sky::GAME, size[1]);
+            renderer.render(&globals, origin, &tiles, -64, Substrate { stone: [128; 3], deepslate: [80; 3], whole: false }, size);
+            renderer.wait();
+            renderer.read_image().expect("the image").2
+        });
+        let moved = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 12).count();
+        assert!(moved < a.len() / 200, "the waves moved with the frame's origin: {moved} of {}", a.len());
+    }
+
+    /// The sea around islands with the sun in it, from high above down to
+    /// the surface, in the views' look and the game's; with MASSIF_PERF,
+    /// the times of a frame full of it. Runs with MASSIF_SNAPSHOT_DIR.
+    #[test]
+    fn the_sun_on_the_sea_renders() {
+        if std::env::var_os("MASSIF_SNAPSHOT_DIR").is_none() {
+            return;
+        }
+        let Some((device, queue)) = card() else { return };
+        let world = generate(&GenParams { tiles_x: 12, tiles_z: 12, landform: Landform::Islands, seed: 5, ..GenParams::default() });
+        let tiles: Vec<TilePos> = world.dims[0].ground().positions().collect();
+        let (lo, hi) = world.dims[0].bounds().unwrap();
+        let middle = [(lo.x + hi.x + 1) as f64 * 64.0, 63.0, (lo.z + hi.z + 1) as f64 * 64.0];
+        let mut renderer = laid(&device, &queue, &world, &tiles, STYLE);
+        let size = [1600, 900];
+        let high = in_the_glint(middle, 1.0, size[1]);
+        for (name, camera) in [
+            ("whole", in_the_glint(middle, 2.2, size[1])),
+            ("high", high),
+            ("middle", Camera { pitch: 0.55, ..in_the_glint(middle, 0.35, size[1]) }),
+            ("low", Camera { pitch: 0.16, target: [middle[0], 64.0, middle[2]], distance: 60.0, ..high }),
+        ] {
+            keep_shot(&seen(&mut renderer, &world, &tiles, camera, size, false), &format!("sea-{name}"));
+            if name == "high" {
+                keep_shot(&seen(&mut renderer, &world, &tiles, camera, size, true), &format!("sea-{name}-game"));
+            }
+            if std::env::var_os("MASSIF_PERF").is_some() {
+                let (best, mid) = graphics_perf::frames(&mut renderer, &camera, 1536.0, &tiles, -64, [2560, 1440], &|_| {});
+                eprintln!("{name}: best {best:.2} ms, middle {mid:.2} ms");
+            }
+        }
+    }
+
     /// A map of 5 × 4 tiles: the sea in the west, and a river coming down to
     /// it from the east in steps of 3 blocks and one fall of 14, through a
     /// lake that stands higher.
@@ -10991,7 +11157,7 @@ mod tests {
         let tile = TilePos::new(0, 0);
         // Half a block over the top block: a slab on each.
         w.dims[0].ground_mut().insert(tile, massif_core::tile::Tile::ground(64.6, t, massif_core::NO_FLUID));
-        let settings = massif_core::shapes::SmoothSettings { on: true, terrains: [("Mixed".to_owned(), massif_core::shapes::ShapeSet::of(&[massif_core::shapes::Shape::Slab]))].into() };
+        let settings = massif_core::shapes::SmoothSettings { on: true, added: false, terrains: [("Mixed".to_owned(), massif_core::shapes::ShapeSet::of(&[massif_core::shapes::Shape::Slab]))].into() };
         let mut grid = compose_area(&w.dims[0], -1, -1, 130, 130, MapMode::Terrain, false, massif_core::compose::Caves::Openings, None);
         let pieces = smooth_pieces(&w.dims[0], &w.registry, w.meta.seed, &settings, tile, &mut grid);
         assert!(pieces.len() > 10_000, "{}", pieces.len());
@@ -11010,7 +11176,7 @@ mod tests {
         let t = w.registry.terrain_by_name("Stone").unwrap();
         let tile = TilePos::new(0, 0);
         w.dims[0].ground_mut().insert(tile, massif_core::tile::Tile::ground(64.6, t.0, massif_core::NO_FLUID));
-        let settings = massif_core::shapes::SmoothSettings { on: true, terrains: [("Stone".to_owned(), massif_core::shapes::ShapeSet::of(&[massif_core::shapes::Shape::Slab]))].into() };
+        let settings = massif_core::shapes::SmoothSettings { on: true, added: false, terrains: [("Stone".to_owned(), massif_core::shapes::ShapeSet::of(&[massif_core::shapes::Shape::Slab]))].into() };
         let mut grid = compose_area(&w.dims[0], -1, -1, 130, 130, MapMode::Terrain, false, massif_core::compose::Caves::Openings, None);
         // A Conquest trunk whose foot reaches down into the block under it.
         w.registry.objects.push(massif_core::objects::ObjectDef::new("Alder", [1, 7, 1], vec!["minecraft:air".into(), "conquest:alder_log_pillar[down=true,layer=3]".into()], vec![1; 7]));
@@ -11027,6 +11193,26 @@ mod tests {
         assert!(pieces.iter().any(|p| (p.0, p.1) == (10, 10)), "the ground under a crown is smooth");
         assert!(!pieces.iter().any(|p| (p.0, p.1) == (20, 20)), "the ground under a trunk stays whole");
         assert!(pieces.iter().any(|p| (p.0, p.1) == (30, 30)), "a trunk reaching down stands on the layers");
+    }
+
+    /// A map only added to (Never lower the ground): the view lays the
+    /// pieces over the whole blocks, as the export does, and takes none
+    /// away.
+    #[test]
+    fn a_map_only_added_to_keeps_its_whole_blocks_in_the_view() {
+        let mut w = World::new(massif_core::world::WorldMeta::default());
+        let snow = w.registry.terrain_by_name("Snow").unwrap();
+        let tile = TilePos::new(0, 0);
+        w.dims[0].ground_mut().insert(tile, massif_core::tile::Tile::ground(63.7, snow.0, massif_core::NO_FLUID));
+        let area = || compose_area(&w.dims[0], -1, -1, 130, 130, MapMode::Terrain, false, massif_core::compose::Caves::Openings, None);
+        let tops = |g: &Grid| g.spans.iter().map(|s| s.y1).collect::<Vec<_>>();
+        let (before, mut grid) = (tops(&area()), area());
+        let settings = massif_core::shapes::SmoothSettings { on: true, added: true, ..Default::default() };
+        let pieces = smooth_pieces(&w.dims[0], &w.registry, w.meta.seed, &settings, tile, &mut grid);
+        // 0.3 of a block under its top, half a block over that: 2 eighths.
+        assert_eq!(pieces.len(), massif_core::TILE_AREA);
+        assert!(pieces.iter().all(|p| (p.2, p.3) == (64, 2)), "{:?}", pieces.first());
+        assert_eq!(tops(&grid), before, "no top taken away");
     }
 
     /// Jack (1.5.0): ground covers hidden in the Layers panel still showed
@@ -12391,7 +12577,7 @@ mod graphics_perf {
     use super::*;
     use crate::graphics::{Graphics, Preset};
 
-    fn frames(renderer: &mut Renderer3d, camera: &Camera, extent: f32, tiles: &[TilePos], bottom: i32, region: [u32; 2], tweak: &dyn Fn(&mut Globals)) -> (f32, f32) {
+    pub(super) fn frames(renderer: &mut Renderer3d, camera: &Camera, extent: f32, tiles: &[TilePos], bottom: i32, region: [u32; 2], tweak: &dyn Fn(&mut Globals)) -> (f32, f32) {
         let substrate = Substrate { stone: [128; 3], deepslate: [80; 3], bedrock: [60; 3], bedrock_mat: 0, whole: false };
         let mut times = Vec::new();
         let mut camera = *camera;
@@ -12579,7 +12765,7 @@ mod gradient_shots {
             ops::flood_fill(e, 0, 0, ops::Flood::Fill(65), usize::MAX).unwrap();
         });
         assert_eq!(ops::water_at(&w.dims[0], 0, 0), Some(65));
-        let settings = massif_core::shapes::SmoothSettings { on: true, terrains: [("Snow".to_owned(), massif_core::shapes::ShapeSet::of(&[massif_core::shapes::Shape::Layers]))].into() };
+        let settings = massif_core::shapes::SmoothSettings { on: true, added: false, terrains: [("Snow".to_owned(), massif_core::shapes::ShapeSet::of(&[massif_core::shapes::Shape::Layers]))].into() };
         SMOOTH_HERE.with(|s| *s.borrow_mut() = Some(std::sync::Arc::new(settings.clone())));
         let mut grid = compose_area(&w.dims[0], -1, -1, 130, 130, MapMode::Terrain, true, massif_core::compose::Caves::Openings, None);
         let pieces = smooth_pieces(&w.dims[0], &w.registry, w.meta.seed, &settings, TilePos::new(0, 0), &mut grid);

@@ -595,6 +595,8 @@ fn animated<'a>(light: &'a mut Light, time: &'a mut Time, name: &str) -> Option<
         "cloud_density" => &mut light.cloud_density,
         "cloud_size" => &mut light.cloud_size,
         "wind" => &mut light.wind[0],
+        "rain" => &mut light.rain,
+        "rain_wind" => &mut light.rain_wind,
         "exposure" => &mut light.exposure,
         "aperture" => &mut light.aperture,
         "focus" => &mut light.focus,
@@ -1506,10 +1508,10 @@ impl RenderSide {
                     }
                     let image = match samples {
                         Some(mut s) => match massif_render::oidn::denoise(&mut s.color, Some(&s.albedo), Some(&s.normal), s.width as usize, s.height as usize) {
-                            Ok(()) => Some((s.width, s.height, s.tone.map(&s.color))),
+                            Ok(()) => Some((s.width, s.height, s.image())),
                             Err(e) => {
                                 log::warn!("denoising the image: {e}");
-                                Some((s.width, s.height, s.tone.map(&s.color)))
+                                Some((s.width, s.height, s.image()))
                             }
                         },
                         None => image,
@@ -1907,6 +1909,39 @@ impl RenderSide {
                 crate::widgets::switch(ui, &mut light.sea);
             });
         });
+        // One amount for all the rain does; its wind only once some falls.
+        let drawn = massif_render::style::base(self.style) != massif_render::style::NATURAL;
+        title(ui, tr!("Rain"));
+        well(ui, |ui| {
+            row(ui, tr!("Amount"), |ui| {
+                let r = ui.add(Field::new(&mut light.rain, 0.0..=1.0).max_decimals(2));
+                keys.diamond(ui, "rain", light.rain, &r);
+            });
+            let labels = [tr!("Drizzle"), tr!("Shower"), tr!("Storm")];
+            let on: [bool; massif_render::camera::RAINS] = std::array::from_fn(|k| {
+                let l = massif_render::camera::rain_preset(k, light);
+                (l.rain, l.rain_wind) == (light.rain, light.rain_wind)
+            });
+            if let Some(k) = crate::widgets::button_group(ui, "render rain", &labels, &on) {
+                *light = massif_render::camera::rain_preset(k, light);
+            }
+            ui.add_space(6.0);
+            if light.rain > 0.0 {
+                row(ui, tr!("Wind"), |ui| {
+                    let r = ui.add(Field::new(&mut light.rain_wind, 0.0..=1.0).max_decimals(2));
+                    keys.diamond(ui, "rain_wind", light.rain_wind, &r);
+                });
+                row(ui, tr!("Wind from"), |ui| {
+                    let mut from = light.rain_from.to_degrees().rem_euclid(360.0);
+                    if ui.add(Field::new(&mut from, 0.0..=360.0).suffix("°").max_decimals(0)).changed() {
+                        light.rain_from = from.to_radians();
+                    }
+                });
+            }
+        });
+        if light.rain > 0.0 && drawn {
+            ui.label(RichText::new(tr!("The drawn styles leave the rain out: Natural shows it.")).size(11.5).color(Palette::of(ui).weak));
+        }
         title(ui, tr!("Clouds"));
         well(ui, |ui| {
             row(ui, tr!("Cover"), |ui| {
@@ -2089,6 +2124,9 @@ impl RenderSide {
                     self.still_exr = k == 1;
                 }
             });
+            if self.still_exr && self.light.rain > 0.0 {
+                ui.label(RichText::new(tr!("OpenEXR keeps the wet ground and the rings on the water, not the falling drops.")).size(11.5).color(pal.weak));
+            }
             row(ui, tr!("Save to"), |ui| {
                 let name = self.still_folder.as_ref().and_then(|f| f.file_name()).map_or_else(|| tr!("Ask each time").to_owned(), |n| n.to_string_lossy().into_owned());
                 if self.still_folder.is_some() && ui.add(egui::Button::new(RichText::new(theme::glyph(Icon::X).to_string()).color(pal.weak)).frame_when_inactive(false)).on_hover_text(tr!("Ask each time")).clicked() {
@@ -2464,7 +2502,7 @@ impl RenderSide {
                             if let Err(e) = massif_render::oidn::denoise_next(&mut s.color, Some(&s.albedo), Some(&s.normal), s.width as usize, s.height as usize) {
                                 log::warn!("denoising a frame: {e}");
                             }
-                            (s.width, s.height, s.tone.map(&s.color))
+                            (s.width, s.height, s.image())
                         }
                     };
                     if failed.is_none()
@@ -2837,6 +2875,10 @@ impl RenderSide {
         if let Some(pose) = follow {
             self.put(&pose);
             ui.ctx().request_repaint();
+        }
+        if moved && self.light.rain > 0.0 {
+            // The rain falls with the playhead, as in the film.
+            self.light.time = at;
         }
         if moved && !anim.tracks.is_empty() {
             apply_tracks(&anim, at, &mut self.light, &mut self.time);

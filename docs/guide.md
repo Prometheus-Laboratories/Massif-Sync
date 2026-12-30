@@ -229,7 +229,7 @@ The menus hold every command, each item with its shortcut beside it (⌘ on a Ma
 - **File**: **New World…** (⌘N), **Open…** (⌘O), **Import WorldPainter World…**, **Import Minecraft World…**, **Merge Massif Map…**, **New World from Height Map…**, **New World from a Real Place…**, **Open Recent**; **Save** (⌘S), **Save As…**, **Save Point…**, **World Information…**, **Import Report…** (after importing a WorldPainter world), **Game & mods…**; **Share Image…**, **Export Height Map…**, **Export Region…**, **Export Selection as Schematic…**, **Export to Minecraft…** (⌘E); **Run Script…**; **Import Pack…**, **Export Pack…**.
 - **Edit**: **Undo** and **Redo** (naming the step), **Select All**, **Deselect**, **Invert Selection**; **Auto biome: whole map**, **Auto paint: whole map…** (asks the style), **Automatic rules…**, **Smooth terrain…**, **Covers of Layers to Ground…**; **Whole map ▸** (Erosion, Thermal erosion, Rivers, Lakes, Smooth, Sharpen, Terraces, Strata, Scale and raise, then Snowfall… and Caves…), **Replace terrain…**, **Relief of a Real Place…**, **Import Mask…**, **Add Reference Image…**; **Ores…**, **Analyse the map…**.
 - **View**: the theme (**Follow the system**, **Light**, **Dark**), **Fit the whole map**, **Show Annotations**, **Show Water** (⌥W), **Reset workspaces**.
-- **Help**: **Massif Help** (F1), **Keyboard shortcuts**, **Take the tour**, **Where are my WorldPainter tools?**, **Report a Problem…**, **Record Performance…**, **Join the Discord…**, **Home screen**.
+- **Help**: **Massif Help** (F1), **Keyboard shortcuts**, **Take the tour**, **Where are my WorldPainter tools?**, **What's new** (what the last version brought), **Report a Problem…**, **Record Performance…**, **Join the Discord…**, **Home screen**.
 
 ## The map view
 
@@ -1339,6 +1339,14 @@ mod's full range of models did, without a layer to keep in step with the
 terrain by hand. One switch, **Smooth the whole map**, turns it on; then
 each column takes the pieces of the block painted there, and repainting
 grass as sand makes the smoothing follow.
+
+**Never lower the ground** keeps every whole block and every cover where it is
+with the map not smoothed, for a map whose blocks must stay where another
+program or a build has them. Layers and slabs are then only added, over the
+ground with nothing on it: up to seven eighths of a block, and a little more in
+the three columns beside a smooth cover of layers, to meet it within an eighth.
+Stairs, vertical slabs and corners are not used, and the ground under plants,
+frost, objects and water stays as it is.
 
 - **Layers** (eighths of a block, as snow's): the land's height between two
   blocks picks how many, in place of the top block or over it, so that the
@@ -4094,6 +4102,20 @@ area draws the viewport at a time; a second one says where it is.
   through them with a strong forward glow, the light scattered many times
   inside, the sky's light more on their tops and open sides, the land's
   from below.
+- **Rain**: one **Amount** (0: none), or a **Drizzle**, a **Shower** or a
+  **Storm** ready made. It greys the sky and fades the sun behind it (raise
+  the **Sun** for a sunny shower), lays a mist unless a thicker **Fog** is
+  set, darkens and glosses every floor under the open sky, fills puddles,
+  spreads rings on the sea, the rivers and the puddles, throws up a small
+  crown of water where a drop lands near the camera, and draws the drops
+  themselves, over the image once it is denoised. The **Wind** slants them,
+  from where **Wind from** says. Nothing falls under a roof or a tree or in a
+  cave. The drops stand still in the view and fall as the Timeline plays, the
+  same ones in the animation saved; the diamonds key the amount and the wind.
+  The drawn styles (Comic, Neon…) leave the rain out, and an OpenEXR image
+  keeps the wet ground and the rings but not the falling drops. A rainy image
+  takes longer to trace; without rain nothing changes, in the image or its
+  time.
 - **Camera** ▸ **Lens**: the **Field of view**. **Depth of field**: the
   **Blur** of what is not in focus (0: all sharp) and the distance it is
   **Sharp at**, which **Pick the sharp point** then a click in the view
@@ -4782,6 +4804,11 @@ as it is out and put in place when you quit. Massif never closes by itself.
 program you may be in the middle of a map with; the dialog of any update
 offers the other. The same page turns the check off, or tells of a skipped
 version again. Betas are offered to those who run a beta only.
+
+**After an update**, however it was made, Massif shows **What's new** once: a
+line on each change since the version you had, and the full notes one click
+away. It comes after a map being opened or a backup to restore, and needs no
+connection. **Help ▸ What's new** shows it again.
 
 **What is checked.** The file comes over https, from Massif's own releases on
 GitHub, and its size and SHA-256 must be those GitHub gives for it. It is
