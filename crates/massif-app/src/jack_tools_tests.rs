@@ -907,7 +907,9 @@ fn travel_times_and_the_travel_range_tool() {
         h.event(egui::Event::PointerMoved(end + egui::vec2(92.0, -14.0)));
         h.run_steps(30);
         save(&mut h, "measure-travel-label", ppp);
-        // The rings, round the pointer.
+        // The rings, round the pointer; without the 3D View's mark, which a
+        // click there would take instead.
+        h.state_mut().tools.show_player = false;
         h.state_mut().tools.select(Tool::TravelRange);
         h.state_mut().tools.travel.rings.insert(0, crate::travel::Ring { amount: 5.0, unit: crate::travel::Unit::Minutes, mode: crate::travel::Mode::Walk, terrain: false });
         h.state_mut().tools.travel.rings.push(crate::travel::Ring { amount: 3.0, unit: crate::travel::Unit::Minutes, mode: crate::travel::Mode::Elytra, terrain: false });
