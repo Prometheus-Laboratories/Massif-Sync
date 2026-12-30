@@ -1,0 +1,3 @@
+**The 3D view from far off, and its far land**
+
+Flown far off the map, the 3D View shows the whole sea, which ended in a line across the map, and the land no longer fades into the haze as a whole. Far hillsides keep their light: a line crossed them, darker beyond, where the view starts to draw several blocks in a pixel. Past the view distance the land follows its slopes instead of large steps, and the sea there is the same water as near you, no longer a flat blue. And the 3D view's mark on the 2D map stands where the camera is: it showed a point ahead of it, which moving the view with the mouse or the keys left far from it. Drag the mark to take the camera there.

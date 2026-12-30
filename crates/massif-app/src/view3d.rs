@@ -2092,10 +2092,10 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
     // flowing water less, a block with water over it a whole block), the
     // water's own blocks weighing ten times more; its sides go up to it.
     if style.water {
-        let blue = if style.lava { [238, 112, 22, 255] } else { [26, 92, 150, 205] };
+        let blue = if style.lava { LAVA } else { WATER_BLUE };
         // Under a frost cover, the top of the water is ice; under a lava
         // cover, the water is lava.
-        let (ice, lava) = ([168, 200, 240, 255], [238, 112, 22, 255]);
+        let (ice, lava) = (ICE, LAVA);
         let frozen = |c: usize| match reg.cover(grid.cover[c]) {
             Some(d) if !style.lava && !d.hidden && d.frost => 1u8,
             Some(d) if !style.lava && !d.hidden && d.lava => 2,
@@ -2269,7 +2269,7 @@ fn build_tile_part(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, tile: T
         // it, merged into rectangles for the first pool of each column;
         // its sides wherever what is beside it at those heights is air.
         let still = colour(if style.lava { 2 } else { 0 });
-        let source_drops = 0x2222;
+        let source_drops = SOURCE_DROPS;
         let open_top = |c: usize, hi: i32| -> bool {
             let x = grid.x0 + (c % gw) as i32;
             let z = grid.z0 + (c / gw) as i32;
@@ -3656,9 +3656,24 @@ fn fs_trace(in: TraceOut) -> TraceFrag {
         // as the view moves, its light that of the hillside.
         let size = f32(1 << u32(hit.level));
         let corner = vec2<f32>(hit.cell) * size;
+        let mid = corner + vec2<f32>(size * 0.5);
+        let hl = ground_height(mid - vec2<f32>(size, 0.0));
+        let hr = ground_height(mid + vec2<f32>(size, 0.0));
+        let hu = ground_height(mid - vec2<f32>(0.0, size));
+        let hd = ground_height(mid + vec2<f32>(0.0, size));
+        let slope = normalize(vec3<f32>(-(hr - hl) / (2.0 * size * stride), 1.0, -(hd - hu) / (2.0 * size * stride)));
         var sum = vec3<f32>(0.0);
         var count = 0.0;
         let into_side = hit.normal.y < 0.5;
+        // How much of a cliff the side is, as for a column (see `tall`
+        // above): the steps of a slope are the hillside here too. Lit as
+        // walls, they drew a line across the hills, darker beyond, where
+        // these squares take over.
+        var cliff = 0.0;
+        if (into_side) {
+            let drop = ground_height(mid) - ground_height(mid + size * hit.normal.xz);
+            cliff = smoothstep(1.0, 2.5, drop / max(2.0 * hit.t * g.cam_k.z, 1.0e-4));
+        }
         for (var k = 0; k < 4; k++) {
             let q = corner + size * vec2<f32>(0.25 + 0.5 * f32(k & 1), 0.25 + 0.5 * f32(k >> 1u));
             let col = column(vec2<i32>(floor(q)));
@@ -3666,8 +3681,12 @@ fn fs_trace(in: TraceOut) -> TraceFrag {
                 // A real branch, not `select`: that would call both and
                 // keep one, doing a cliff's heavier texture sample on
                 // every far pixel of ordinary flat ground too.
-                if (into_side) {
-                    sum += far_side(col, p.y, hit.normal);
+                if (cliff > 0.0) {
+                    var side = far_side(col, p.y, hit.normal);
+                    if (cliff < 1.0) {
+                        side = mix(far_top(col, q), side, cliff);
+                    }
+                    sum += side;
                 } else {
                     sum += far_top(col, q);
                 }
@@ -3675,14 +3694,7 @@ fn fs_trace(in: TraceOut) -> TraceFrag {
             }
         }
         base = select(textureLoad(palette, vec2<i32>(0, 0), 0).rgb, sum / max(count, 1.0), count > 0.0);
-        let mid = corner + vec2<f32>(size * 0.5);
-        let hl = ground_height(mid - vec2<f32>(size, 0.0));
-        let hr = ground_height(mid + vec2<f32>(size, 0.0));
-        let hu = ground_height(mid - vec2<f32>(0.0, size));
-        let hd = ground_height(mid + vec2<f32>(0.0, size));
-        if (hit.normal.y > 0.5) {
-            normal = normalize(vec3<f32>(-(hr - hl) / (2.0 * size * stride), 1.0, -(hd - hu) / (2.0 * size * stride)));
-        }
+        normal = normalize(mix(slope, hit.normal, cliff));
     }
     let world = vec3<f32>(p.x * stride + terrain.origin.x, p.y, p.z * stride + terrain.origin.y);
     haze_xz = world.xz;
@@ -6009,11 +6021,10 @@ impl Camera {
         let eye = local(self.eye());
         let target = local(self.target);
         let extent = extent.max(256.0);
-        let far = self.distance + extent * 1.6 + 600.0;
         // At a player's eyes, near: their body keeps 0.3 block from walls.
         let near = near.unwrap_or(if self.distance < 2.0 { 0.1 } else { (self.distance * 0.01).clamp(0.2, 8.0) });
         let aspect = aspect.max(0.01);
-        let proj = perspective(fov, aspect, near, far);
+        let proj = perspective(fov, aspect, near, FAR);
         let view = look_at(eye, target, Vec3::Y);
         let sun = sun();
         let f = (target - eye).normalize();
@@ -6055,6 +6066,12 @@ impl Camera {
         }
     }
 }
+
+/// How far the views draw, in blocks: past any map, from wherever it is
+/// seen. Told from the point looked at, it fell short of the map for eyes
+/// that flew far off it, and the sea ended in a line across the map. The
+/// depth loses nothing to it (see [`perspective`]).
+const FAR: f32 = 1.0e7;
 
 /// Right-handed perspective projection with a reversed 0..1 depth range
 /// (wgpu): 1 at `near`, 0 at `far`. With a float depth buffer, reversed,
@@ -6113,6 +6130,14 @@ fn map_rect(doc: &Document) -> Option<(f64, f64, f64, f64)> {
     let (lo, hi) = doc.dimension().bounds()?;
     let t = TILE_SIZE as f64;
     Some((lo.x as f64 * t, lo.z as f64 * t, (hi.x + 1) as f64 * t, (hi.z + 1) as f64 * t))
+}
+
+/// How far `eye` is from the box of the map `rect` (see [`map_rect`]), up
+/// to `top`: 0 over it, under its top.
+fn off_map(rect: (f64, f64, f64, f64), top: f64, eye: [f64; 3]) -> f64 {
+    let (x0, z0, x1, z1) = rect;
+    let (dx, dz) = (eye[0] - eye[0].clamp(x0, x1), eye[2] - eye[2].clamp(z0, z1));
+    (dx * dx + dz * dz + (eye[1] - top).max(0.0).powi(2)).sqrt()
 }
 
 /// Where the wheel takes the view: the land the ray `o + t d` meets, or,
@@ -6430,7 +6455,7 @@ fn build_glimpse(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Til
 }
 
 fn build_coarse(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: TilePos, stride: i32, style: Style) -> TileBuild {
-    build_sampled(dim, reg, sea, seed, cell, stride, 1, style)
+    build_sampled(dim, reg, sea, seed, cell, stride, 1, style, true)
 }
 
 /// A first look at grid cell `cell` (`stride` × `stride` tiles), a column
@@ -6438,7 +6463,7 @@ fn build_coarse(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Tile
 /// the whole map is up at once, rightly shaped and coloured, before every
 /// column is read (see [`ROUGH`]).
 fn build_rough(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: TilePos, stride: i32, style: Style) -> TileBuild {
-    build_sampled(dim, reg, sea, seed, cell, stride, ROUGH, style)
+    build_sampled(dim, reg, sea, seed, cell, stride, ROUGH, style, stride > 1)
 }
 
 /// The passes of a large build (see [`View3d::start_builder`]).
@@ -6457,8 +6482,11 @@ enum Pass {
 /// column every 8 of its places, a 64th of the reading.
 const ROUGH: usize = 8;
 
+/// The columns of a cell, one read every `stride × rough` blocks. Water is
+/// as high columns of a flat blue when `raised` (a coarse grid, which has no
+/// faces); else its surface, as near the eyes, over the floor it lies on.
 #[allow(clippy::too_many_arguments)]
-fn build_sampled(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: TilePos, stride: i32, rough: usize, style: Style) -> TileBuild {
+fn build_sampled(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: TilePos, stride: i32, rough: usize, style: Style, raised: bool) -> TileBuild {
     let n = TILE_SIZE as usize;
     // Columns read along a tile, and every how many blocks.
     let step = stride as usize * rough;
@@ -6469,6 +6497,9 @@ fn build_sampled(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Til
     let mut pairs: Vec<Skin> = Vec::new();
     let water_pair = if style.lava { Skin::flat([207, 92, 20], [160, 60, 10]) } else { Skin::flat([52, 96, 200], [40, 70, 160]) };
     let mut water_at: Option<u16> = None;
+    // The top of the water over each place, and whether it is frozen, when
+    // it is not raised.
+    let mut wet_at: Vec<Option<(i32, bool)>> = vec![None; if raised { 0 } else { n * n }];
     // The colour of the columns the meshes draw (overhangs, caves, levels)
     // in a tile the tracer draws none of: rock.
     let rock = reg.block(reg.well_known.stone).color;
@@ -6483,6 +6514,8 @@ fn build_sampled(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Til
             pairs.extend(&b.pairs);
             // Places of the cell a tile covers, along each side.
             let places = n / stride as usize;
+            // The columns read: height, colour, and the top of its water.
+            let mut read: Vec<Option<(u16, u16, Option<i32>)>> = vec![None; per * per];
             for j in 0..per {
                 for i in 0..per {
                     let (lx, lz) = (i * step + step / 2, j * step + step / 2);
@@ -6505,31 +6538,86 @@ fn build_sampled(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: Til
                             });
                         }
                     }
-                    if style.water && fluid != NO_FLUID && fluid as f32 > top + 0.3 {
+                    let wet = (style.water && fluid != NO_FLUID && fluid as f32 > top + 0.3).then_some(fluid as i32);
+                    if raised && wet.is_some() {
                         h = (fluid as i32 - dim.min_y).clamp(1, HEIGHT_MASK as i32) as u16;
                         col = *water_at.get_or_insert_with(|| {
                             pairs.push(water_pair);
                             (pairs.len() - 1) as u16
                         });
                     }
+                    read[j * per + i] = Some((h, col, wet));
+                }
+            }
+            for j in 0..per {
+                for i in 0..per {
+                    let Some((h, col, wet)) = read[j * per + i] else { continue };
+                    let cover = view.cover.get((j * step + step / 2) * n + i * step + step / 2);
+                    let frozen = !style.lava && reg.cover(cover).is_some_and(|d| !d.hidden && d.frost);
                     for dj in 0..rough {
                         for di in 0..rough {
                             let k = (rz as usize * places + j * rough + dj) * n + rx as usize * places + i * rough + di;
-                            heights[k] = h;
+                            heights[k] = if raised && wet.is_some() { h } else { between(&read, per, (i, j), h as f32, (di, dj), rough) };
                             colors[k] = col;
+                            if !raised {
+                                wet_at[k] = wet.map(|y| (y, frozen));
+                            }
                         }
                     }
                 }
             }
         }
     }
+    let mut faces = ChunkFaces::default();
+    if !raised {
+        let color = |frozen: bool| if frozen { ICE } else if style.lava { LAVA } else { WATER_BLUE };
+        greedy(n, |i, j| wet_at[j * n + i], |i, j, w, h, (y, frozen)| faces.water.push(Face { x: i as u8, z: j as u8, dir: UP, len: w as u8, y: y as i16, h: h as i16, color: color(frozen), mat: SOURCE_DROPS, pad: 0 }));
+        faces.lay();
+    }
     TileBuild {
         heights,
         colors,
         pairs,
         airs: Vec::new(),
-        faces: ChunkFaces::default(),
+        faces,
     }
+}
+
+/// The colours of water, of ice and of lava, and how far a source's top lies under
+/// its block's (see `corners` in [`build_tile_part`]).
+const WATER_BLUE: [u8; 4] = [26, 92, 150, 205];
+const ICE: [u8; 4] = [168, 200, 240, 255];
+const LAVA: [u8; 4] = [238, 112, 22, 255];
+const SOURCE_DROPS: u16 = 0x2222;
+
+/// The height of the land at place `d` of the `rough` × `rough` ones of the
+/// column read at `at`, `h` high, between it and those read around it: `h`
+/// itself at the middle, where it was read. Steps `rough` blocks wide and
+/// as high stood out on the hills from the ring of detail where they began.
+/// The shore stays where it was read, between land and water; past the
+/// tile's edge the slope goes on.
+fn between(read: &[Option<(u16, u16, Option<i32>)>], per: usize, at: (usize, usize), h: f32, d: (usize, usize), rough: usize) -> u16 {
+    let (i, j) = (at.0 as i32, at.1 as i32);
+    let inside = |i: i32, j: i32| (0..per as i32).contains(&i) && (0..per as i32).contains(&j);
+    let wet = |k: usize| read[k].is_some_and(|c| c.2.is_some());
+    let own = wet(at.1 * per + at.0);
+    let land = |i: i32, j: i32| {
+        let k = j as usize * per + i as usize;
+        read[k].filter(|_| wet(k) == own).map_or(h, |c| c.0 as f32)
+    };
+    let toward = |di: i32, dj: i32| match (inside(i + di, j + dj), inside(i - di, j - dj)) {
+        (true, _) => land(i + di, j + dj),
+        (_, true) => 2.0 * h - land(i - di, j - dj),
+        _ => h,
+    };
+    let part = |d: usize| (d as f32 - (rough / 2) as f32) / rough as f32;
+    let (u, v) = (part(d.0), part(d.1));
+    let (si, sj) = (if u < 0.0 { -1 } else { 1 }, if v < 0.0 { -1 } else { 1 });
+    let (a, b) = (toward(si, 0), toward(0, sj));
+    let c = if inside(i + si, j + sj) { land(i + si, j + sj) } else { a + b - h };
+    let (u, v) = (u.abs(), v.abs());
+    let y = (h * (1.0 - u) + a * u) * (1.0 - v) + (b * (1.0 - u) + c * u) * v;
+    y.round().clamp(1.0, HEIGHT_MASK as f32) as u16
 }
 
 /// What the view knows of a tile it built.
@@ -6657,7 +6745,7 @@ fn build_level(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, cell: TileP
     if level == 0 {
         build_cell(dim, reg, sea, seed, cell, stride, style)
     } else {
-        build_sampled(dim, reg, sea, seed, cell, stride, 1 << level.min(crate::lod::max_level(stride)), style)
+        build_sampled(dim, reg, sea, seed, cell, stride, 1 << level.min(crate::lod::max_level(stride)), style, stride > 1)
     }
 }
 
@@ -6674,7 +6762,7 @@ pub fn far_columns(dim: &Dimension, reg: &Registry, sea: f32, seed: i64, lava: b
     let step = TILE_SIZE as usize / size;
     let level = step.trailing_zeros() as u8;
     let style = Style { mode: MapMode::Terrain, water: true, lava, notes: None, caves: massif_core::compose::Caves::Openings, xray: false, objects: false, density: false };
-    let b = build_level(dim, reg, sea, seed, tile, 1, level, style);
+    let b = if level == 0 { build_tile(dim, reg, sea, seed, tile, style) } else { build_sampled(dim, reg, sea, seed, tile, 1, step, style, true) };
     let n = TILE_SIZE as usize;
     let mut heights = Vec::with_capacity(size * size);
     let mut colours = Vec::with_capacity(size * size);
@@ -8555,9 +8643,9 @@ impl View3d {
         None
     }
 
-    /// Where the view stands, for the 2D map to show: the player's eyes
-    /// while walking, else the point it turns about, in block coordinates
-    /// `(x, z)`; the way it looks over the land, a unit vector `(x, z)`; and
+    /// Where the view stands, for the 2D map to show: the player while
+    /// walking, else the camera (not the point it looks at, which a drag or
+    /// flight leaves anywhere ahead of it), in block coordinates `(x, z)`; the way it looks over the land, a unit vector `(x, z)`; and
     /// whether it is the player.
     pub fn map_marker(&self) -> ([f64; 2], [f32; 2], bool) {
         let (eye, target) = (self.camera.eye(), self.camera.target);
@@ -8567,8 +8655,20 @@ impl View3d {
         let dir = if len > 1e-4 { [dx / len, dz / len] } else { [-self.camera.yaw.sin(), -self.camera.yaw.cos()] };
         match &self.walk {
             Some(walk) => ([walk.player.feet[0], walk.player.feet[2]], dir, true),
-            None => ([target[0], target[2]], dir, false),
+            None => ([eye[0], eye[2]], dir, false),
         }
+    }
+
+    /// The view's mark dragged on the 2D map to `(x, z)`: the player is
+    /// taken there, or the camera, as high and looking the same way.
+    pub fn stand_at(&mut self, doc: &Document, x: f64, z: f64) {
+        if self.walk.is_some() {
+            return self.go_to(doc, x, z, false);
+        }
+        let eye = self.camera.eye();
+        self.look_goal = None;
+        self.camera.target[0] += x - eye[0];
+        self.camera.target[2] += z - eye[2];
     }
 
     /// Sent from the 2D map: look at block `(x, z)` (on the ground there),
@@ -9144,6 +9244,15 @@ impl View3d {
             }
         };
         let mut globals = self.camera.globals_with(fov, near, origin, rect.width() / rect.height().max(1.0), extent, sky, still_height);
+        // Flown far off the map, the haze begins at the map, not at the
+        // point looked at, close to the eyes: it veiled the whole of it.
+        let map = map_rect(doc);
+        let off = map.map_or(0.0, |r| off_map(r, doc.dimension().max_y as f64, eye)) as f32;
+        if !under_water {
+            let more = (off - self.camera.distance).max(0.0);
+            globals.fog[0] += more;
+            globals.fog[1] += more;
+        }
         if let Some(sun) = drive.and_then(|d| d.sun) {
             globals.sun[0..3].copy_from_slice(&sun);
         }
@@ -9186,7 +9295,11 @@ impl View3d {
         let load = crate::graphics::loading();
         if !load.whole && graphics.fog && !self.studio && !under_water {
             let d = load.distance as f32;
-            let (tx, tz) = (self.camera.target[0] - origin.0 as f64, self.camera.target[2] - origin.1 as f64);
+            let (mut tx, mut tz) = (self.camera.target[0], self.camera.target[2]);
+            if let Some((x0, z0, x1, z1)) = map {
+                (tx, tz) = (tx.clamp(x0, x1), tz.clamp(z0, z1));
+            }
+            (tx, tz) = (tx - origin.0 as f64, tz - origin.1 as f64);
             globals.edge = [tx as f32, tz as f32, d, d * 8.0];
         }
         // The game's textures (Settings ▸ Graphics), in the player's view and
@@ -9207,7 +9320,7 @@ impl View3d {
             if !under_water && graphics.fog {
                 // The game's fog: the land fades into the horizon far off.
                 let reach = (extent * 0.45).max(1536.0);
-                globals.fog = [192.0, reach, globals.fog[2], globals.fog[3]];
+                globals.fog = [192.0 + off, reach + off, globals.fog[2], globals.fog[3]];
             }
             let wk = doc.world.registry.well_known;
             globals.rock = [wk.stone.0 as f32, wk.deepslate.0 as f32, fluids[0] as f32, fluids[1] as f32];
@@ -9974,6 +10087,120 @@ mod tests {
         }
     }
 
+    /// `w` drawn from each of `cameras`, its tiles built by `build`, with
+    /// neither haze nor fog.
+    fn seen(w: &World, build: &(dyn Fn(TilePos) -> TileBuild + Sync), cameras: &[Camera], size: [u32; 2]) -> Option<Vec<Vec<u8>>> {
+        use rayon::prelude::*;
+        let (device, queue) = gpu()?;
+        let dim = &w.dims[0];
+        let shape = GridShape::of(dim, PAGE_BUDGET).unwrap();
+        assert_eq!(shape.stride, 1);
+        let mut renderer = Renderer3d::new(&device, &queue);
+        renderer.set_grid(shape.stride, shape.page0, shape.pages, &shape.present).unwrap();
+        let tiles: Vec<TilePos> = dim.ground().positions().collect();
+        let built: Vec<(TilePos, TileBuild)> = tiles.par_iter().map(|&t| (t, build(t))).collect();
+        let mut pairs = Pairs::default();
+        for (t, b) in &built {
+            renderer.upload_columns(*t, &pairs.pack(b));
+            renderer.upload(*t, &b.faces);
+        }
+        renderer.flush();
+        renderer.set_palette(pairs.list());
+        renderer.ensure_target(size);
+        let substrate = Substrate { stone: [128; 3], deepslate: [80; 3], bedrock: [60; 3], bedrock_mat: 0, whole: false };
+        Some(
+            cameras
+                .iter()
+                .map(|c| {
+                    let origin = (c.target[0].floor() as i32, c.target[2].floor() as i32);
+                    let mut globals = c.globals(origin, size[0] as f32 / size[1] as f32, 512.0, Sky::flat([255, 0, 255]), size[1]);
+                    globals.mist[3] = 0.0;
+                    renderer.render(&globals, origin, &tiles, dim.min_y, substrate, size);
+                    renderer.wait();
+                    renderer.read_image().unwrap().2
+                })
+                .collect(),
+        )
+    }
+
+    /// The eyes far off the map with the point looked at close to them, as
+    /// flight leaves them, see what they see with that point on the map: the
+    /// sea was cut off along a line a set distance past the point.
+    #[test]
+    fn the_sea_shows_whole_from_far_off_the_map() {
+        let w = generate(&GenParams { tiles_x: 4, tiles_z: 4, landform: Landform::Islands, seed: 3, ..GenParams::default() });
+        let on = Camera { target: [0.0, 63.0, 0.0], yaw: 0.6, pitch: 0.5, distance: 2500.0 };
+        let (eye, k) = (on.eye(), 3.0 / 2500.0);
+        let near = Camera { target: std::array::from_fn(|i| eye[i] + (on.target[i] - eye[i]) * k), distance: 3.0, ..on };
+        let build = |t| build_tile(&w.dims[0], &w.registry, w.meta.sea_level as f32, w.meta.seed, t, STYLE);
+        let Some(shots) = seen(&w, &build, &[on, near], [960, 640]) else { return };
+        let blue = |p: &[u8]| p[2] as i32 > p[0] as i32 + 30 && p[0] < 200;
+        let (sea, lost) = shots[0].chunks(4).zip(shots[1].chunks(4)).filter(|(p, _)| blue(p)).fold((0, 0), |(n, l), (p, q)| (n + 1, l + (0..3).any(|i| p[i].abs_diff(q[i]) > 24) as u32));
+        eprintln!("{lost} pixels of {sea} of sea changed");
+        assert!(sea > 2000 && lost * 20 < sea, "{lost} of {sea} pixels of sea changed");
+        assert_eq!(off_map((-10.0, -10.0, 10.0, 10.0), 100.0, [0.0, 90.0, 0.0]), 0.0);
+        assert_eq!(off_map((-10.0, -10.0, 10.0, 10.0), 100.0, [13.0, 90.0, -14.0]), 5.0);
+        assert_eq!(off_map((-10.0, -10.0, 10.0, 10.0), 100.0, [0.0, 107.0, 0.0]), 7.0);
+    }
+
+    /// The land is as light in the coarser rings of detail as block by
+    /// block: a line showed on the hillsides where they began, darker
+    /// beyond, by the sides of steps as wide and high as the columns were
+    /// apart ("stepped", as they were built), and by the squares under a pixel, whose
+    /// sides were lit as walls.
+    #[test]
+    fn coarser_land_is_as_light_as_the_whole() {
+        let w = generate(&GenParams { tiles_x: 4, tiles_z: 4, landform: Landform::Mountains, seed: 7, ..GenParams::default() });
+        let style = Style { water: false, objects: false, ..STYLE };
+        let level = |t, l| build_level(&w.dims[0], &w.registry, w.meta.sea_level as f32, w.meta.seed, t, 1, l, style);
+        let stepped = |t, l: u8| {
+            let mut b = level(t, l);
+            let (n, step) = (TILE_SIZE as usize, 1usize << l);
+            let flat = b.heights.clone();
+            for (k, h) in b.heights.iter_mut().enumerate() {
+                let (x, z) = (k % n / step * step + step / 2, k / n / step * step + step / 2);
+                *h = flat[z * n + x];
+            }
+            b
+        };
+        let camera = Camera { target: [0.0, 100.0, 0.0], yaw: 0.6, pitch: 0.35, distance: 900.0 };
+        // The mean light of the land (the sky is magenta).
+        let light_at = |build: &(dyn Fn(TilePos) -> TileBuild + Sync), size: [u32; 2]| {
+            let shot = seen(&w, build, &[camera], size)?.remove(0);
+            let land: Vec<f32> = shot.chunks(4).filter(|p| !(p[0] > 200 && p[2] > 200 && p[1] < 60)).map(|p| p[0] as f32 + p[1] as f32 + p[2] as f32).collect();
+            Some(land.iter().sum::<f32>() / land.len() as f32)
+        };
+        let light = |build: &(dyn Fn(TilePos) -> TileBuild + Sync)| light_at(build, [960, 640]);
+        let Some(whole) = light(&|t| level(t, 0)) else { return };
+        // A pixel over two to four blocks, then four to eight.
+        for size in [[384, 256], [192, 128]] {
+            let now = light_at(&|t| level(t, 0), size).unwrap() / whole - 1.0;
+            eprintln!("{size:?}: light {:+.1} %", now * 100.0);
+            assert!(now.abs() < 0.03, "{size:?}: the light changes by {:.1} %", now * 100.0);
+        }
+        for l in [1, 2, 3] {
+            let (now, before) = (light(&|t| level(t, l)).unwrap() / whole - 1.0, light(&|t| stepped(t, l)).unwrap() / whole - 1.0);
+            eprintln!("level {l}: light {:+.1} %, stepped {:+.1} %", now * 100.0, before * 100.0);
+            assert!(now.abs() < 0.03, "level {l}: the light changes by {:.1} % (stepped {:.1} %)", now * 100.0, before * 100.0);
+        }
+    }
+
+    /// Far off, the sea is the water of near the eyes: its surface as high,
+    /// over a floor under it.
+    #[test]
+    fn the_far_sea_is_water() {
+        let w = world();
+        let tile = TilePos::new(-1, 0);
+        let whole = build_tile(&w.dims[0], &w.registry, 63.0, w.meta.seed, tile, STYLE);
+        let far = build_level(&w.dims[0], &w.registry, 63.0, w.meta.seed, tile, 1, 2, STYLE);
+        assert!(!far.faces.water.is_empty());
+        let floor = |b: &TileBuild, f: &Face| b.heights[f.z as usize * TILE_SIZE as usize + f.x as usize] as i32 + w.dims[0].min_y;
+        for f in &far.faces.water {
+            assert!(f.dir == UP && whole.faces.water.iter().any(|n| (n.dir, n.y, n.color, n.mat) == (UP, f.y, f.color, f.mat)), "{f:?}");
+            assert!(floor(&far, f) < f.y as i32 + 1, "{f:?} over {}", floor(&far, f));
+        }
+    }
+
     /// A tile none of whose columns the tracer draws (a slab floating over
     /// the whole of it: two spans a column) has no colours of its own; on a
     /// grid of a column every few blocks its columns took the colour after
@@ -9995,7 +10222,7 @@ mod tests {
         for stride in [2, 4] {
             let cell = grid_tile(tile, stride);
             for rough in [1, ROUGH] {
-                let b = build_sampled(dim, &w.registry, 63.0, 1, cell, stride, rough, style);
+                let b = build_sampled(dim, &w.registry, 63.0, 1, cell, stride, rough, style, true);
                 assert!(b.heights.iter().any(|&h| h > 0), "drawn");
                 for (k, &h) in b.heights.iter().enumerate() {
                     if h > 0 {
