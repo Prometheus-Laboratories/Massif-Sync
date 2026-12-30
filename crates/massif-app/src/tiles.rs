@@ -90,7 +90,7 @@ pub struct TileStore {
     /// Order the tiles in memory came in, to forget the oldest.
     order: Mutex<VecDeque<TileKey>>,
     recent: Mutex<VecDeque<Recent>>,
-    queue: Mutex<Vec<TileKey>>,
+    queue: Mutex<VecDeque<TileKey>>,
     wake: Condvar,
     workers: OnceLock<()>,
     /// Requests under way, at most [`AT_ONCE`].
@@ -147,6 +147,20 @@ impl TileStore {
         self.used(key);
     }
 
+    /// A store no thread serves: what is asked for stays in the queue.
+    #[cfg(test)]
+    pub fn unserved() -> Arc<Self> {
+        let store = Self::new(None, false);
+        store.workers.set(()).expect("just made");
+        Arc::new(store)
+    }
+
+    /// What is asked for and not begun, the next first.
+    #[cfg(test)]
+    pub fn waiting(&self) -> Vec<TileKey> {
+        self.queue.lock().expect("not poisoned").iter().copied().collect()
+    }
+
     /// Tile `key` is the last to leave the memory: each is there once, so
     /// that those that fail again and again do not push out those in view.
     fn used(&self, key: TileKey) {
@@ -177,7 +191,7 @@ impl TileStore {
             slots.insert(key, Slot::Asked);
         }
         *self.ctx.lock().expect("not poisoned") = Some(ctx.clone());
-        self.queue.lock().expect("not poisoned").push(key);
+        self.queue.lock().expect("not poisoned").push_back(key);
         self.wake.notify_one();
         self.workers.get_or_init(|| {
             for k in 0..UI_WORKERS {
@@ -193,8 +207,9 @@ impl TileStore {
         matches!(self.slots.lock().expect("not poisoned").get(&key), Some(Slot::Failed(_)))
     }
 
-    /// Forget what is asked for and not begun: the dialog moved on. A tile
-    /// had meanwhile (put in memory) stays.
+    /// Forget what is asked for and not begun: the dialog moved on, or asks
+    /// again for what it shows now. A tile had meanwhile (put in memory)
+    /// stays.
     pub fn forget_queue(&self) {
         let mut slots = self.slots.lock().expect("not poisoned");
         for key in self.queue.lock().expect("not poisoned").drain(..) {
@@ -209,8 +224,9 @@ impl TileStore {
             let key = {
                 let mut queue = self.queue.lock().expect("not poisoned");
                 loop {
-                    // The last asked first: what is in view now.
-                    if let Some(k) = queue.pop() {
+                    // The first asked first: the dialog asks for the tiles of
+                    // its map before those of its preview.
+                    if let Some(k) = queue.pop_front() {
                         break k;
                     }
                     queue = self.wake.wait(queue).expect("not poisoned");
