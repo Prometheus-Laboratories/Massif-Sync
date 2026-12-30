@@ -251,36 +251,44 @@ impl Reading {
         }
         let data = self.buffer.get_mapped_range(..).ok()?;
         let words: &[u32] = bytemuck::cast_slice(&data);
-        let n = (w * h) as usize;
-        let (mut color, mut albedo, mut normal, mut depth) = (Vec::with_capacity(n * 3), Vec::with_capacity(n * 3), Vec::with_capacity(n * 3), Vec::with_capacity(n));
-        let half = |u: u32| -> [f32; 2] { [f16_to_f32(u as u16), f16_to_f32((u >> 16) as u16)] };
-        let snorm = |u: u32| -> [f32; 2] { [(u as u16 as i16) as f32 / 32767.0, ((u >> 16) as u16 as i16) as f32 / 32767.0] };
-        for i in 0..n {
-            let a = &words[i * 8..i * 8 + 8];
-            let count = f32::from_bits(a[3]).max(1.0);
-            for &bits in &a[..3] {
-                let v = f32::from_bits(bits) / count;
-                color.push(if v.is_finite() { v.max(0.0) } else { 0.0 });
-            }
-            let (rg, bd) = (half(a[4]), half(a[5]));
-            albedo.extend_from_slice(&[rg[0].clamp(0.0, 1.0), rg[1].clamp(0.0, 1.0), bd[0].clamp(0.0, 1.0)]);
-            depth.push(bd[1]);
-            // The normal, octahedral; none (the sky) as zero.
-            let e = snorm(a[7]);
-            let sky = bd[1] >= 15000.0;
-            let mut nv = [e[0], e[1], 1.0 - e[0].abs() - e[1].abs()];
-            if nv[2] < 0.0 {
-                let (x, y) = (nv[0], nv[1]);
-                nv[0] = (1.0 - y.abs()) * x.signum();
-                nv[1] = (1.0 - x.abs()) * y.signum();
-            }
-            let len = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt().max(1e-6);
-            normal.extend(nv.map(|c| if sky { 0.0 } else { c / len }));
-        }
+        let (color, albedo, normal, depth) = decode(&words[..(w * h) as usize * 8]);
         drop(data);
         self.buffer.unmap();
         Some(Samples { width: w, height: h, samples: self.samples, tone: self.tone, color, albedo, normal, depth })
     }
+}
+
+/// The colours, albedos, normals and depths of the samples as the shader
+/// keeps them, eight words a pixel.
+fn decode(words: &[u32]) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    use rayon::prelude::*;
+    let n = words.len() / 8;
+    let (mut color, mut albedo, mut normal, mut depth) = (vec![0.0; n * 3], vec![0.0; n * 3], vec![0.0; n * 3], vec![0.0; n]);
+    let half = |u: u32| -> [f32; 2] { [f16_to_f32(u as u16), f16_to_f32((u >> 16) as u16)] };
+    let snorm = |u: u32| -> [f32; 2] { [(u as u16 as i16) as f32 / 32767.0, ((u >> 16) as u16 as i16) as f32 / 32767.0] };
+    let guides = albedo.as_chunks_mut::<3>().0.par_iter_mut().zip(normal.as_chunks_mut::<3>().0).zip(&mut depth);
+    color.as_chunks_mut::<3>().0.par_iter_mut().zip(guides).zip(words.as_chunks::<8>().0).with_min_len(4096).for_each(|((color, ((albedo, normal), depth)), a)| {
+        let count = f32::from_bits(a[3]).max(1.0);
+        for (c, &bits) in color.iter_mut().zip(&a[..3]) {
+            let v = f32::from_bits(bits) / count;
+            *c = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+        let (rg, bd) = (half(a[4]), half(a[5]));
+        *albedo = [rg[0].clamp(0.0, 1.0), rg[1].clamp(0.0, 1.0), bd[0].clamp(0.0, 1.0)];
+        *depth = bd[1];
+        // The normal, octahedral; none (the sky) as zero.
+        let e = snorm(a[7]);
+        let sky = bd[1] >= 15000.0;
+        let mut nv = [e[0], e[1], 1.0 - e[0].abs() - e[1].abs()];
+        if nv[2] < 0.0 {
+            let (x, y) = (nv[0], nv[1]);
+            nv[0] = (1.0 - y.abs()) * x.signum();
+            nv[1] = (1.0 - x.abs()) * y.signum();
+        }
+        let len = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt().max(1e-6);
+        *normal = nv.map(|c| if sky { 0.0 } else { c / len });
+    });
+    (color, albedo, normal, depth)
 }
 
 /// A half float's value.
@@ -538,7 +546,7 @@ pub fn keep_looks_for_the_check() {
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, extent: Extent) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("massif render trace"), source: wgpu::ShaderSource::Wgsl(massif_core::shader_texts::made("massif render trace", trace_source(None)).into()) });
+        let module = crate::shaders::module(device, "massif render trace", trace_source(None));
         let lut = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -717,7 +725,7 @@ impl Renderer {
 
     fn make_denoiser(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
         let source = crate::shaders::source(&[("params.wgsl", include_str!("params.wgsl")), ("tone.wgsl", crate::color::TONE_WGSL), ("denoise.wgsl", include_str!("denoise.wgsl"))]);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("massif render denoise"), source: wgpu::ShaderSource::Wgsl(massif_core::shader_texts::made("massif render denoise", source).into()) });
+        let module = crate::shaders::module(device, "massif render denoise", source);
         let buffer = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -1051,7 +1059,11 @@ impl Renderer {
             let (cx, cz) = ((x - e.x0) as i64, (z - e.z0) as i64);
             (-1..=1).flat_map(move |dz| (-1..=1).map(move |dx| (cx + dx, cz + dz))).filter(move |&(x, z)| x >= 0 && z >= 0 && x < w && z < d).map(move |(x, z)| (z * w + x) as usize)
         };
-        for (&(x, z), list) in &self.chunk_lights {
+        // In one order, whatever the map's: the lights are picked by their
+        // place in the lists, and an image is to be the same at each run.
+        let mut chunks: Vec<_> = self.chunk_lights.iter().map(|(&at, list)| (at, list)).collect();
+        chunks.sort_unstable_by_key(|&(at, _)| at);
+        for &((x, z), list) in &chunks {
             for c in near(x, z) {
                 count[c] += list.len() as u32;
             }
@@ -1064,7 +1076,7 @@ impl Renderer {
         }
         let mut entries = vec![0u32; at as usize * 4];
         let mut fill = vec![0u32; cells];
-        for (&(x, z), list) in &self.chunk_lights {
+        for ((x, z), list) in chunks {
             for c in near(x, z) {
                 for l in list {
                     let k = (words[c * 2] + fill[c]) as usize * 4;
@@ -1889,5 +1901,36 @@ mod mirror_tests {
         m.mark(0, 900_000);
         m.cpu.truncate(1000);
         m.flush(&device, &queue, 1 << 30).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    /// Decoded side by side, each pixel is what it is alone, whatever its
+    /// bits: no numbers, infinities, the sky, normals of either half.
+    #[test]
+    fn samples_are_decoded_the_same_side_by_side() {
+        let mut x = 7u32;
+        let mut words: Vec<u32> = (0..100_003 * 8).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        }).collect();
+        // Half of them as samples are: light that may be, counted.
+        for a in words.as_chunks_mut::<8>().0.iter_mut().step_by(2) {
+            for w in &mut a[..3] {
+                *w = ((*w % 4000) as f32 / 100.0).to_bits();
+            }
+            a[3] = ((a[3] % 64) as f32).to_bits();
+        }
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let (color, albedo, normal, depth) = decode(&words);
+        for (i, a) in words.as_chunks::<8>().0.iter().enumerate() {
+            let one = decode(a);
+            assert_eq!((bits(&one.0), bits(&one.1), bits(&one.2), bits(&one.3)), (bits(&color[i * 3..][..3]), bits(&albedo[i * 3..][..3]), bits(&normal[i * 3..][..3]), bits(&depth[i..=i])), "pixel {i}");
+        }
     }
 }

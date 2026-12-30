@@ -5875,6 +5875,16 @@ impl MassifApp {
         }
     }
 
+    /// Open `doc` in place of the map open, which is let go away from the
+    /// frames: giving back a large map and its history takes a while.
+    fn replace_doc(&mut self, doc: Document) {
+        let before = std::mem::replace(&mut self.doc, doc);
+        std::thread::spawn(move || {
+            drop(before);
+            crate::memory::freed();
+        });
+    }
+
     fn poll_jobs(&mut self, ctx: &egui::Context) {
         // A WorldPainter world just imported whose covers of layers become
         // the ground's own: once the mods chosen are read, so that their
@@ -5927,18 +5937,16 @@ impl MassifApp {
                 }
             }
             match outcome {
-                Outcome::World { mut world, path, note } => {
+                Outcome::World { mut world, path, held, note } => {
                     self.next_generation += 1;
                     let name = world.meta.name.clone();
-                    // Before the map's check changes anything of it.
-                    let held = path.as_ref().and_then(|p| massif_format::Held::of(p, &world));
                     if let Some(place) = self.place.take().filter(|p| path.as_ref() == Some(&p.map)) {
                         world.meta.cameras = place.cameras;
                         for (area, center, zoom) in place.areas {
                             self.maps.insert(area, MapView::with_framing(crate::map_view::Framing::at(center, zoom, self.next_generation)));
                         }
                     }
-                    self.doc = Document::new(world, path.clone(), self.next_generation);
+                    self.replace_doc(Document::new(world, path.clone(), self.next_generation));
                     self.doc.held = held.map(std::sync::Arc::new);
                     self.rename = None;
                     self.home = None;
@@ -5983,7 +5991,7 @@ impl MassifApp {
                 Outcome::Recovered { world, backup } => {
                     self.next_generation += 1;
                     let name = world.meta.name.clone();
-                    self.doc = Document::new(world, backup.info.path.clone(), self.next_generation);
+                    self.replace_doc(Document::new(world, backup.info.path.clone(), self.next_generation));
                     // Not what its file holds: changes to save.
                     self.doc.mark_changed();
                     self.rename = None;
@@ -6086,7 +6094,7 @@ impl MassifApp {
                         world.meta.smooth.on = true;
                     }
                     self.next_generation += 1;
-                    self.doc = Document::new(world, None, self.next_generation);
+                    self.replace_doc(Document::new(world, None, self.next_generation));
                     self.ground_after_import = options.filter(|o| o.ground).map(|_| self.next_generation);
                     self.rename = None;
                     self.home = None;
@@ -12334,6 +12342,9 @@ mod view3d_structure_shots;
 #[cfg(test)]
 #[path = "player_tests.rs"]
 mod player_tests;
+#[cfg(test)]
+#[path = "render_times_tests.rs"]
+mod render_times_tests;
 
 #[cfg(test)]
 #[path = "structure_hand_tests.rs"]
@@ -13432,7 +13443,7 @@ mod tests {
         h.state_mut().place = Some(place);
         let world = h.state().doc.world.clone();
         let ctx = h.ctx.clone();
-        h.state_mut().jobs.push(Job::ready(&ctx, jobs::JobKind::Open, Outcome::World { world, path: Some(path), note: None }));
+        h.state_mut().jobs.push(Job::ready(&ctx, jobs::JobKind::Open, Outcome::World { world, path: Some(path), held: None, note: None }));
         h.run_steps(5);
         let view = &h.state().maps[&area];
         assert_eq!((view.center, view.zoom), ([37.5, -21.25], 3.5), "not framed whole again");
@@ -14905,7 +14916,7 @@ mod tests {
     }
 
     /// [`harness_with`] on a map `tiles` tiles a side.
-    fn harness_sized(theme: ThemeChoice, ppp: f32, tiles: i32) -> egui_kittest::Harness<'static, MassifApp> {
+    pub(super) fn harness_sized(theme: ThemeChoice, ppp: f32, tiles: i32) -> egui_kittest::Harness<'static, MassifApp> {
         egui_kittest::Harness::builder()
             .with_size(vec2(1600.0, 1000.0))
             .with_pixels_per_point(ppp)
