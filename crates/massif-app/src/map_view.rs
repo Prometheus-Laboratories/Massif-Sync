@@ -1742,7 +1742,7 @@ impl MapView {
         }
         if self.view3d_grab {
             match (view3d.as_deref_mut(), world_pointer) {
-                (Some(v), Some((x, z))) if down[0] => v.go_to(doc, x, z, false),
+                (Some(v), Some((x, z))) if down[0] => v.stand_at(doc, x, z),
                 _ => self.view3d_grab = false,
             }
         }

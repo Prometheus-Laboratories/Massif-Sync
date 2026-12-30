@@ -385,6 +385,9 @@ impl RealForm {
         let pal = Palette::of(ui);
         let mut choice = Choice::Keep;
         ui.set_width(840.0);
+        // Only what shows now is waited for: each place the map is dragged
+        // over asks for tiles, and those behind held up those in view.
+        self.store.forget_queue();
         self.take_search();
         ui.horizontal(|ui| {
             ui.label(RichText::new(theme::glyph(Icon::Earth).to_string()).size(17.0).color(pal.accent));
@@ -948,6 +951,7 @@ impl RealForm {
         let outline = vec![corner(-w / 2.0, -d / 2.0), corner(w / 2.0, -d / 2.0), corner(w / 2.0, d / 2.0), corner(-w / 2.0, d / 2.0)];
         painter.add(egui::Shape::convex_polygon(outline.clone(), pal.accent.gamma_multiply(0.12), egui::Stroke::NONE));
         painter.add(egui::Shape::closed_line(outline, egui::Stroke::new(1.5, pal.accent)));
+        round_corners(&painter, rect, ui.visuals().window_fill);
         painter.rect_stroke(rect, theme::TILE_RADIUS, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
     }
 
@@ -1252,6 +1256,23 @@ fn tile_picture(tile: &DemTile, water: Color32) -> ColorImage {
 }
 
 
+/// Cover the corners of what is drawn in `rect` past the rounded frame.
+fn round_corners(painter: &egui::Painter, rect: Rect, colour: Color32) {
+    let r = theme::TILE_RADIUS as f32;
+    for (corner, dir) in [(rect.left_top(), vec2(1.0, 1.0)), (rect.right_top(), vec2(-1.0, 1.0)), (rect.right_bottom(), vec2(-1.0, -1.0)), (rect.left_bottom(), vec2(1.0, -1.0))] {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(corner, colour);
+        for k in 0..=8 {
+            let a = k as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+            mesh.colored_vertex(corner + dir * (r * vec2(1.0 - a.cos(), 1.0 - a.sin())), colour);
+            if k > 0 {
+                mesh.add_triangle(0, k, k + 1);
+            }
+        }
+        painter.add(mesh);
+    }
+}
+
 /// A small note under a setting, in `colour`.
 fn note(ui: &mut Ui, text: &str, colour: Color32) {
     ui.add(egui::Label::new(RichText::new(text).size(11.0).color(colour)).wrap());
@@ -1286,6 +1307,31 @@ pub mod tests {
                 store.insert(key, Arc::new(DemTile { metres }));
             }
         }
+    }
+
+    /// Dragged across a country, the dialog waits for the tiles of where it
+    /// is only, those of the map before those of the preview: the hundreds
+    /// of the places passed over left rows of the map blank.
+    #[test]
+    fn a_map_dragged_far_waits_only_for_what_it_shows() {
+        let asked = |lons: &[f64]| {
+            let store = TileStore::unserved();
+            let mut form = RealForm::new(Target::NewWorld, 63, None, store.clone(), BlockPalette::vanilla(), Vec::new());
+            for &lon in lons {
+                (form.area.lat, form.area.lon) = (66.4, lon);
+                let ctx = egui::Context::default();
+                theme::set_typeface(&ctx, theme::typeface());
+                ctx.run_ui(Default::default(), |ui| {
+                    form.fitted_for = form.area.metres();
+                    form.view_zoom = 4.2;
+                    form.ui(ui);
+                }).textures_delta.clear();
+            }
+            store.waiting()
+        };
+        let far = asked(&[4.0, 6.0, 8.0, 10.0, 12.0, 14.0]);
+        assert_eq!(far, asked(&[14.0]));
+        assert!(far.len() > 4 && far[0].z == 4 && far.last().unwrap().z > 4, "the map first: {far:?}");
     }
 
     /// Real places made worlds as the job makes them and drawn on the 2D

@@ -14146,7 +14146,12 @@ mod tests {
             };
             let id = h.state().maps.keys().next().copied().expect("a map view");
             for (spot, x) in [("land", land), ("water", water)] {
-                h.state_mut().view3d.camera = crate::view3d::Camera { target: [x, 70.0, 0.5], yaw: 0.6, pitch: 0.55, distance: 300.0 };
+                // The camera over the spot, whatever it looks at.
+                let mut camera = crate::view3d::Camera { target: [x, 70.0, 0.5], yaw: 0.6, pitch: 0.55, distance: 300.0 };
+                let eye = camera.eye();
+                camera.target[0] -= eye[0] - x;
+                camera.target[2] -= eye[2] - 0.5;
+                h.state_mut().view3d.camera = camera;
                 {
                     let view = h.state_mut().maps.get_mut(&id).unwrap();
                     view.center = [x, 0.5];
@@ -14180,11 +14185,11 @@ mod tests {
             }
             h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
             h.run_steps(2);
-            let target = h.state().view3d.camera.target;
-            assert!((target[0] - (water + 30.0)).abs() < 1.0 && (target[2] - 20.5).abs() < 1.0, "the 3D View looks at {target:?}");
+            let eye = h.state().view3d.camera.eye();
+            assert!((eye[0] - (water + 30.0)).abs() < 1.0 && (eye[2] - 20.5).abs() < 1.0, "the 3D View stands at {eye:?}");
             assert_eq!(h.state().doc.revision, revision, "the land was painted");
             let (at, _, player) = h.state().view3d.map_marker();
-            assert!(!player && (at[0] - target[0]).abs() < 1e-6, "the mark is at {at:?}");
+            assert!(!player && (at[0] - eye[0]).abs() < 1e-6 && (at[1] - eye[2]).abs() < 1e-6, "the mark is at {at:?}");
         }
     }
 
