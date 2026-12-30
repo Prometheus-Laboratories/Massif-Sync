@@ -2624,7 +2624,7 @@ dependencies = [
 
 [[package]]
 name = "massif-vcs"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "log",
  "massif-core",
