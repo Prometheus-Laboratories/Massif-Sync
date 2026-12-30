@@ -10395,7 +10395,7 @@ mod tests {
 
     /// A graphics card to draw on, if the machine has one.
     fn card() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return None;
@@ -11762,7 +11762,7 @@ mod perf {
     fn a_huge_map_on_the_gpu() {
         use rayon::prelude::*;
         let Some(path) = std::env::var_os("MASSIF_HUGE_WORLD") else { return };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).unwrap();
         let world = massif_format::load(std::path::Path::new(&path)).unwrap();
@@ -11841,7 +11841,7 @@ mod perf {
         if std::env::var_os("MASSIF_PERF").is_none() {
             return;
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -11906,7 +11906,7 @@ mod perf {
         if std::env::var_os("MASSIF_PERF").is_none() {
             return;
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12201,7 +12201,7 @@ mod graphics_perf {
     fn graphics_settings_on_the_gpu() {
         use rayon::prelude::*;
         let Some(path) = std::env::var_os("MASSIF_GRAPHICS_WORLD") else { return };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
         eprintln!("{:?}", adapter.get_info());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).unwrap();
@@ -12334,7 +12334,7 @@ mod gradient_shots {
     /// is left as the bare layers draw it.
     #[test]
     fn water_over_layers_does_not_flicker() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12410,7 +12410,7 @@ mod gradient_shots {
     /// soil over stone without it.
     #[test]
     fn cover_steep_terrain_shows_on_the_cliffs() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12475,7 +12475,7 @@ mod gradient_shots {
     /// option (Jack: "it shouldn't matter what kind of terrain is painted").
     #[test]
     fn cover_steep_terrain_textures_the_cliffs() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12709,7 +12709,7 @@ mod gradient_shots {
             eprintln!("needs Minecraft: skipping");
             return;
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12755,7 +12755,7 @@ mod gradient_shots {
         let cat = modded.unwrap_or(vanilla);
         let shared = std::sync::Arc::new(cat.clone());
         crate::blocks::note_catalogue(Some(&shared));
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12796,7 +12796,7 @@ mod gradient_shots {
             eprintln!("needs Minecraft: skipping");
             return;
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12829,7 +12829,7 @@ mod gradient_shots {
             eprintln!("needs Minecraft: skipping");
             return;
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12876,7 +12876,7 @@ mod gradient_shots {
             return;
         };
         let cat = cr.unwrap_or(vanilla);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12917,7 +12917,7 @@ mod gradient_shots {
             eprintln!("needs Minecraft: skipping");
             return;
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -12962,7 +12962,7 @@ mod gradient_shots {
         };
         let cat = std::sync::Arc::new(cat);
         crate::blocks::note_catalogue(Some(&cat));
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -13218,7 +13218,7 @@ mod gradient_shots {
             eprintln!("needs Minecraft: skipping");
             return;
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -13266,7 +13266,7 @@ mod gradient_shots {
             eprintln!("needs Minecraft: skipping");
             return;
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -13311,7 +13311,7 @@ mod gradient_shots {
         };
         let shared = std::sync::Arc::new(cat.clone());
         crate::blocks::note_catalogue(Some(&shared));
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -13369,7 +13369,7 @@ mod gradient_shots {
         };
         let shared = std::sync::Arc::new(cat.clone());
         crate::blocks::note_catalogue(Some(&shared));
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -13407,7 +13407,7 @@ mod gradient_shots {
         };
         let shared = std::sync::Arc::new(cat.clone());
         crate::blocks::note_catalogue(Some(&shared));
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
@@ -13455,7 +13455,7 @@ mod gradient_shots {
             eprintln!("needs Minecraft and MASSIF_CONQUEST_JAR: skipping");
             return;
         };
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU adapter: skipping");
             return;
