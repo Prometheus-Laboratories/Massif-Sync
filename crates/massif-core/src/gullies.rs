@@ -187,7 +187,7 @@ impl Gullies {
             let t = ((steep - GENTLE.0) / (GENTLE.1 - GENTLE.0)).clamp(0.0, 1.0);
             // The first octave's slope is the data's: flat there, flat all
             // the way.
-            if !(t > 0.0) {
+            if t <= 0.0 || t.is_nan() {
                 break;
             }
             let high = DEPTH * self.strength * calm * here * t * t * (3.0 - 2.0 * t) * steep.min(most).min(STEEPEST) * wave as f32 * self.metres_per_block * 0.5;
@@ -228,7 +228,7 @@ fn stripes(x: f64, z: f64, across: [f32; 2], salt: u64) -> (f32, f32) {
     let (mut cos, mut sin, mut weight) = (0.0f32, 0.0f32, 0.0f32);
     for dz in -1..=1i32 {
         for dx in -1..=1i32 {
-            let h = crate::noise::hash(cx as i64 + dx as i64, cz as i64 + dz as i64, 0x6a11_1e5 ^ salt);
+            let h = crate::noise::hash(cx as i64 + dx as i64, cz as i64 + dz as i64, 0x06a1_11e5 ^ salt);
             let part = |shift: u32| ((h >> shift) & 0xffff) as f32 / 65535.0;
             // The point, within a quarter of the middle of its cell.
             let (px, pz) = (fx - dx as f32 - 0.25 - 0.5 * part(0), fz - dz as f32 - 0.25 - 0.5 * part(16));
