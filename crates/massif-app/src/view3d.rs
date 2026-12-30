@@ -10089,7 +10089,7 @@ mod tests {
 
     /// `w` drawn from each of `cameras`, its tiles built by `build`, with
     /// neither haze nor fog.
-    fn seen(w: &World, build: &(dyn Fn(TilePos) -> TileBuild + Sync), cameras: &[Camera], size: [u32; 2]) -> Option<Vec<Vec<u8>>> {
+    fn drawn_from(w: &World, build: &(dyn Fn(TilePos) -> TileBuild + Sync), cameras: &[Camera], size: [u32; 2]) -> Option<Vec<Vec<u8>>> {
         use rayon::prelude::*;
         let (device, queue) = gpu()?;
         let dim = &w.dims[0];
@@ -10133,7 +10133,7 @@ mod tests {
         let (eye, k) = (on.eye(), 3.0 / 2500.0);
         let near = Camera { target: std::array::from_fn(|i| eye[i] + (on.target[i] - eye[i]) * k), distance: 3.0, ..on };
         let build = |t| build_tile(&w.dims[0], &w.registry, w.meta.sea_level as f32, w.meta.seed, t, STYLE);
-        let Some(shots) = seen(&w, &build, &[on, near], [960, 640]) else { return };
+        let Some(shots) = drawn_from(&w, &build, &[on, near], [960, 640]) else { return };
         let blue = |p: &[u8]| p[2] as i32 > p[0] as i32 + 30 && p[0] < 200;
         let (sea, lost) = shots[0].chunks(4).zip(shots[1].chunks(4)).filter(|(p, _)| blue(p)).fold((0, 0), |(n, l), (p, q)| (n + 1, l + (0..3).any(|i| p[i].abs_diff(q[i]) > 24) as u32));
         eprintln!("{lost} pixels of {sea} of sea changed");
@@ -10166,7 +10166,7 @@ mod tests {
         let camera = Camera { target: [0.0, 100.0, 0.0], yaw: 0.6, pitch: 0.35, distance: 900.0 };
         // The mean light of the land (the sky is magenta).
         let light_at = |build: &(dyn Fn(TilePos) -> TileBuild + Sync), size: [u32; 2]| {
-            let shot = seen(&w, build, &[camera], size)?.remove(0);
+            let shot = drawn_from(&w, build, &[camera], size)?.remove(0);
             let land: Vec<f32> = shot.chunks(4).filter(|p| !(p[0] > 200 && p[2] > 200 && p[1] < 60)).map(|p| p[0] as f32 + p[1] as f32 + p[2] as f32).collect();
             Some(land.iter().sum::<f32>() / land.len() as f32)
         };
