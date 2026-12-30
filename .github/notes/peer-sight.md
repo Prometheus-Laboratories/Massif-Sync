@@ -1,0 +1,3 @@
+**See where the others look, and how high they are**
+
+Working together, each person in a 3D view now shows the same way everywhere: on the 2D map, the land their view really covers, as wide as their window opens; in the 3D view, the way their view opens and a line down to a ring on the land under them, as in Minecraft. Their height is written after their name (`Ann · y 187`), on the map, in 3D and in the game, and after the name of the game's players on the 2D map. The arrow of their pointer always lies along the line that leads to it, also when that line is short on the screen or comes from behind you, and the outline of what someone's 2D map shows follows the land.

@@ -162,7 +162,7 @@ public final class MassifServer {
 	}
 
 	static void left(Who p) {
-		eye(p, new int[0]);
+		eye(p, new CompoundTag());
 		Session s = session(p);
 		if (s != null) team(p, s, new ListTag());
 		after(p, () -> commit(p));
@@ -224,7 +224,7 @@ public final class MassifServer {
 					paced.every = Math.max(0, m.getIntOr("every", paced.every * 50)) / 50;
 					paced.limit = Math.max(1, m.getIntOr("limit", paced.limit));
 				}
-				if (session(p) != null && journal.allowed(p.id(), admin)) eye(p, m.getIntArray("view").orElse(new int[0]));
+				if (session(p) != null && journal.allowed(p.id(), admin)) eye(p, m);
 			}
 			case "team" -> {
 				Session s = session(p);
@@ -780,8 +780,8 @@ public final class MassifServer {
 		return m;
 	}
 
-	/** Where a player's Massif looks ({@code Bridge.Seen#pack}; empty for closed), for the others in their level to see, in their colour. */
-	private static void eye(Who p, int[] view) {
+	/** Where a player's Massif looks ({@link Remote#tell}; empty for closed), for the others in their level to see, in their colour. */
+	private static void eye(Who p, CompoundTag view) {
 		if (journal != null) eye(p, p.key(), p.name(), journal.member(p.id(), p.name()).color, view);
 	}
 
@@ -795,13 +795,14 @@ public final class MassifServer {
 			if (name.isEmpty()) continue;
 			name = name.substring(0, Math.min(name.length(), 40));
 			UUID key = UUID.nameUUIDFromBytes((p.key() + "/" + name).getBytes(StandardCharsets.UTF_8));
-			if (now.add(key)) eye(p, key, name, t.getIntOr("color", 0xFFFFFF) & 0xFFFFFF, t.getIntArray("view").orElse(new int[0]));
+			if (now.add(key)) eye(p, key, name, t.getIntOr("color", 0xFFFFFF) & 0xFFFFFF, t);
 		}
-		for (UUID gone : s.mates) if (!now.contains(gone)) eye(p, gone, "", 0, new int[0]);
+		for (UUID gone : s.mates) if (!now.contains(gone)) eye(p, gone, "", 0, new CompoundTag());
 		s.mates = now;
 	}
 
-	private static void eye(Who p, UUID key, String name, int color, int[] view) {
+	private static void eye(Who p, UUID key, String name, int color, CompoundTag told) {
+		int[] view = told.getIntArray("view").orElse(new int[0]), open = told.getIntArray("open").orElse(new int[0]);
 		// Closed, a 2D map's or a 3D view's.
 		if (view.length != 0 && view.length != 6 && view.length != 9 && view.length != 10) return;
 		CompoundTag m = Net.op("eye");
@@ -809,6 +810,7 @@ public final class MassifServer {
 		m.putString("name", name);
 		m.putInt("color", color);
 		m.putIntArray("view", view);
+		if (open.length == 2) m.putIntArray("open", open);
 		for (Who q : everyone(p.level().getServer())) if (!q.key().equals(p.key()) && q.level() == p.level()) q.send(m);
 	}
 

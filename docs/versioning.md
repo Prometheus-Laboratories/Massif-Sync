@@ -60,9 +60,10 @@ Roles: the host (on a server, its admins) is the **owner**: they give each
 person a role and can remove them. An **editor** draws; a **viewer** watches,
 their map read-only. Everyone sees the others where they look: on the 2D map,
 a sphere in their colour with their name, and the outline of what their map
-shows (a wedge for a 3D view); in the 3D views, the sphere where their camera
-is, their name over it, and their map's outline on the land. Undo takes back
-your own strokes only. Everyone needs the same version of Massif. What goes
+shows (for a 3D view, the land it sees, and its height after their name); in
+the 3D views, the sphere where their camera is, their name and height over it,
+the way their view opens and a line down to the land, or their map's outline on
+the land. Undo takes back your own strokes only. Everyone needs the same version of Massif. What goes
 between Massifs is the land's tiles, as with Live collab in the game: not
 the map's settings, sculpted chunks, caves or structures.
 

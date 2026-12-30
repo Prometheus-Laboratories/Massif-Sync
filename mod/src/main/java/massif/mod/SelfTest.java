@@ -124,6 +124,9 @@ final class SelfTest {
 		int y = level.getHeight(Heightmap.Types.WORLD_SURFACE, 8, 8);
 		BlockPos foot = new BlockPos(8, y, 8), beside = foot.east(3);
 		p.setPos(foot.getX(), foot.getY(), foot.getZ());
+		// Facing east, the way it walks: a new player faces anywhere, and the body turns no farther than the head lets it.
+		p.setYRot(-90);
+		p.setYHeadRot(-90);
 		Net.modded = q -> q == p;
 		Net.toClient = (q, m) -> heard.add(m.body());
 		MassifServer.online = s -> List.of(p);
@@ -197,8 +200,8 @@ final class SelfTest {
 					if (q == other) heard.add(m.body());
 				};
 				MassifServer.online = s -> List.of(p, other);
-				Link.View view = new Link.View(new double[] {1, 90, 2}, new double[] {3, 64, 4}, null, 0, null, new double[] {5, 64, 6});
-				send(p, "view", m -> m.putIntArray("view", Remote.pack(view)));
+				Link.View view = new Link.View(new double[] {1, 90, 2}, new double[] {3, 64, 4}, null, 0, null, new double[] {5, 64, 6}, new double[] {0.5, 0.25});
+				send(p, "view", m -> Remote.tell(m, view));
 				MassifServer.receive(p, Link.told(List.of(new Link.Mate("Test 2", 0xFF8C42, view))));
 			},
 			() -> looks("SelfTest", 9) && looks("Test 2", 9)));

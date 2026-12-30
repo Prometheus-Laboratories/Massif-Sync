@@ -6869,6 +6869,9 @@ pub struct View3d {
     pub players: Option<std::sync::Arc<crate::game_players::Shown>>,
     /// The others at work on the map (see `team`).
     pub peers: std::sync::Arc<Vec<crate::team::Peer>>,
+    /// How wide and how high the view opens, as last drawn: the tangents of
+    /// half its angles, told to the others.
+    pub open: [f64; 2],
     /// The linked game's time and weather, which the view follows (set every
     /// frame, see `game_events`).
     pub events: Option<crate::game_events::Events>,
@@ -7122,6 +7125,7 @@ impl Default for View3d {
             annotations: true,
             players: None,
             peers: Default::default(),
+            open: [(FOV_Y as f64 / 2.0).tan() * 16.0 / 9.0, (FOV_Y as f64 / 2.0).tan()],
             events: None,
             camera: Camera::default(),
             #[cfg(test)]
@@ -9274,7 +9278,10 @@ impl View3d {
                 near
             }
         };
-        let mut globals = self.camera.globals_with(fov, near, origin, rect.width() / rect.height().max(1.0), extent, sky, still_height);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let mut globals = self.camera.globals_with(fov, near, origin, aspect, extent, sky, still_height);
+        let high = (fov as f64 / 2.0).tan();
+        self.open = [high * aspect as f64, high];
         // Flown far off the map, the haze begins at the map, not at the
         // point looked at, close to the eyes: it veiled the whole of it.
         let map = map_rect(doc);
@@ -9474,7 +9481,7 @@ impl View3d {
         }
         if !self.peers.is_empty() {
             let m = Mat4::from_cols_array_2d(&globals.view_proj);
-            crate::team::draw_3d(&painter, &self.peers, eye, |p| {
+            crate::team::draw_3d(&painter, &self.peers, eye, |x, z| ground_at(doc, x, z), |p| {
                 let v = m * Vec4::new((p[0] - origin.0 as f64) as f32, p[1] as f32, (p[2] - origin.1 as f64) as f32, 1.0);
                 (v.w > 0.1).then(|| pos2(rect.center().x + v.x / v.w * rect.width() * 0.5, rect.center().y - v.y / v.w * rect.height() * 0.5))
             });

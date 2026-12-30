@@ -196,7 +196,7 @@ final class Remote implements Who {
 			}
 			case "eye" -> {
 				String who = m.getStringOr("player", "");
-				Link.View v = unpack(m.getIntArray("view").orElse(new int[0]));
+				Link.View v = told(m);
 				if (v == null) {
 					seen.remove(who);
 					return;
@@ -654,7 +654,7 @@ final class Remote implements Who {
 			told = view;
 			viewAt = now;
 			CompoundTag m = Net.op("view");
-			m.putIntArray("view", pack(view));
+			tell(m, view);
 			if (view != null && view.limit() != null) {
 				m.putInt("every", view.every());
 				m.putInt("limit", view.limit());
@@ -843,7 +843,21 @@ final class Remote implements Who {
 		}
 	}
 
-	/** A view in sixteenths of a block, as {@code Bridge.Seen} packs it (not loaded on a dedicated server). */
+	/** Puts a view in a message; how wide a 3D view opens goes beside it, which an older mod does not read. */
+	static void tell(CompoundTag m, Link.View v) {
+		m.putIntArray("view", pack(v));
+		if (v != null && v.open() != null) m.putIntArray("open", Arrays.stream(v.open()).mapToInt(d -> (int) Math.round(Math.clamp(d, 0.01, 100) * 1000)).toArray());
+	}
+
+	/** The view of a message, or null. */
+	static Link.View told(CompoundTag m) {
+		Link.View v = unpack(m.getIntArray("view").orElse(new int[0]));
+		int[] open = m.getIntArray("open").orElse(new int[0]);
+		if (v == null || open.length != 2) return v;
+		return new Link.View(v.eye(), v.target(), v.area(), 0, null, v.center(), Arrays.stream(open).mapToDouble(i -> Math.clamp(i, 10, 100_000) / 1000.0).toArray());
+	}
+
+	/** A view in sixteenths of a block: the eye, the point looked at, and the 2D map's area (10 numbers) or a 3D view's middle (9); none for Massif closed. */
 	static int[] pack(Link.View v) {
 		if (v == null) return new int[0];
 		double[] more = v.area() != null && v.area().length == 4 ? v.area() : v.center() != null ? v.center() : new double[0];
@@ -853,6 +867,6 @@ final class Remote implements Who {
 	static Link.View unpack(int[] p) {
 		if (p.length != 6 && p.length != 9 && p.length != 10) return null;
 		double[] d = Arrays.stream(p).mapToDouble(i -> i / 16.0).toArray();
-		return new Link.View(Arrays.copyOfRange(d, 0, 3), Arrays.copyOfRange(d, 3, 6), d.length == 10 ? Arrays.copyOfRange(d, 6, 10) : null, 0, null, d.length == 9 ? Arrays.copyOfRange(d, 6, 9) : null);
+		return new Link.View(Arrays.copyOfRange(d, 0, 3), Arrays.copyOfRange(d, 3, 6), d.length == 10 ? Arrays.copyOfRange(d, 6, 10) : null, 0, null, d.length == 9 ? Arrays.copyOfRange(d, 6, 9) : null, null);
 	}
 }

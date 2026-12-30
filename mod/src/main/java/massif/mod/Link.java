@@ -39,12 +39,13 @@ final class Link {
 
 	/**
 	 * Where Massif looks, in blocks: its eye (above the middle of its 2D map, or a 3D view's camera), the point it
-	 * looks at (the block under its pointer), and what its 2D map shows, {@code [x0, z0, x1, z1]}, or null.
+	 * looks at (the block under its pointer), what its 2D map shows, {@code [x0, z0, x1, z1]}, or null, and a 3D view's
+	 * middle and how wide and high it opens (the tangents of half its angles), or null.
 	 */
-	record View(double[] eye, double[] target, double[] area, int every, Integer limit, double[] center) {
+	record View(double[] eye, double[] target, double[] area, int every, Integer limit, double[] center, double[] open) {
 		/** A view without a pace: another player's eye. */
 		View(double[] eye, double[] target, double[] area) {
-			this(eye, target, area, 0, null, null);
+			this(eye, target, area, 0, null, null, null);
 		}
 	}
 
@@ -127,7 +128,7 @@ final class Link {
 	}
 
 	private static boolean reads(View v) {
-		return v != null && v.eye() != null && v.eye().length == 3 && v.target() != null && v.target().length == 3 && (v.center() == null || v.center().length == 3);
+		return v != null && v.eye() != null && v.eye().length == 3 && v.target() != null && v.target().length == 3 && (v.center() == null || v.center().length == 3) && (v.open() == null || v.open().length == 2);
 	}
 
 	/** The guests of the session Massif hosts ({@code team.json}): the same list until Massif wrote it again, empty once it has not for a while. */
@@ -153,7 +154,7 @@ final class Link {
 			CompoundTag t = new CompoundTag();
 			t.putString("name", m.name());
 			t.putInt("color", m.color());
-			t.putIntArray("view", Remote.pack(m.view()));
+			Remote.tell(t, m.view());
 			all.add(t);
 		}
 		CompoundTag m = Net.op("team");

@@ -5277,7 +5277,7 @@ impl MassifApp {
         // On water, its surface: the eye and what it points at stay above the sea, not on its floor.
         let ground = |x: f64, z: f64| crate::tools::probe(&self.doc, x.floor() as i32, z.floor() as i32).map(|p| if p.fluid != massif_core::tile::NO_FLUID { p.height.max(p.fluid as f32) } else { p.height } as f64);
         let pointed = |or: [f64; 3]| self.hover.and_then(|(x, z)| ground(x as f64 + 0.5, z as f64 + 0.5).map(|y| [x as f64 + 0.5, y, z as f64 + 0.5])).unwrap_or(or);
-        let camera = |v: &View3d| crate::game_link::Pov { eye: v.camera.eye(), target: pointed(v.camera.target), area: None, center: Some(v.camera.target), every: self.settings.sync_every_ms, limit: self.settings.sync_limit };
+        let camera = |v: &View3d| crate::game_link::Pov { eye: v.camera.eye(), target: pointed(v.camera.target), area: None, center: Some(v.camera.target), open: Some(v.open), every: self.settings.sync_every_ms, limit: self.settings.sync_limit };
         let of = |from: PovFrom| match from {
             PovFrom::Map(id) => {
                 let view = self.maps.get(&id)?;
@@ -5285,7 +5285,7 @@ impl MassifApp {
                 let [x, z] = view.center;
                 let y = ground(x, z).unwrap_or(self.doc.world.meta.sea_level as f64);
                 let eye = [x, y + ((x1 - x0).max(z1 - z0) * 0.6).clamp(16.0, 320.0), z];
-                Some(crate::game_link::Pov { eye, target: pointed([x, y, z]), area: Some([x0, z0, x1, z1]), center: None, every: self.settings.sync_every_ms, limit: self.settings.sync_limit })
+                Some(crate::game_link::Pov { eye, target: pointed([x, y, z]), area: Some([x0, z0, x1, z1]), center: None, open: None, every: self.settings.sync_every_ms, limit: self.settings.sync_limit })
             }
             PovFrom::View3d(id) => match self.slots3d.get(&id).copied().unwrap_or(0) {
                 0 => Some(camera(&self.view3d)),
@@ -13240,7 +13240,7 @@ mod tests {
         // In the editor, where Ann looks and points reaches the views.
         h.state_mut().team_ui.open = false;
         h.state_mut().home = None;
-        let view = crate::team::View { eye: [20.0, 200.0, 220.0], target: [200.0, 80.0, 40.0], area: Some([0.0, 0.0, 256.0, 256.0]), center: None };
+        let view = crate::team::View { eye: [20.0, 200.0, 220.0], target: [200.0, 80.0, 40.0], area: Some([0.0, 0.0, 256.0, 256.0]), center: None, open: None };
         step_until(&mut h, &mut |app| {
             friend.take();
             friend.show(Some(view), Some([300.0, 120.0]));
@@ -13249,6 +13249,17 @@ mod tests {
         h.run_steps(4);
         if let Some(dir) = &out {
             h.render().unwrap().save(dir.join("team-arrow.png")).unwrap();
+        }
+        // From a 3D view: what it sees, and how high she is.
+        let view = crate::team::View { eye: [60.0, 150.0, 200.0], target: [140.0, 70.0, 90.0], area: None, center: Some([120.0, 64.0, 100.0]), open: Some([0.6, 0.47]) };
+        step_until(&mut h, &mut |app| {
+            friend.take();
+            friend.show(Some(view), Some([300.0, 120.0]));
+            app.peers.iter().any(|p| p.name == "Ann" && p.view == Some(view))
+        });
+        h.run_steps(4);
+        if let Some(dir) = &out {
+            h.render().unwrap().save(dir.join("team-sight.png")).unwrap();
         }
         h.state_mut().layout.switch_side(true);
         h.run_steps(8);

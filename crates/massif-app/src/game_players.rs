@@ -437,7 +437,7 @@ pub fn draw_3d(painter: &Painter, shown: &Shown, eye: V3, pointer: Option<Pos2>,
 }
 
 /// Draws the players over a 2D map, `to_screen` placing block coordinates
-/// `(x, z)` on it: their face where they stand, their name under it.
+/// `(x, z)` on it: their face where they stand, their name and height under it.
 pub fn draw_heads(painter: &Painter, shown: &Shown, to_screen: impl Fn(f64, f64) -> Pos2) {
     const SIDE: f32 = 18.0;
     for p in shown.players() {
@@ -445,7 +445,7 @@ pub fn draw_heads(painter: &Painter, shown: &Shown, to_screen: impl Fn(f64, f64)
         let face = Rect::from_center_size(at, vec2(SIDE, SIDE));
         painter.rect_filled(face.expand(1.5), crate::theme::MIN_RADIUS / 2, Color32::from_black_alpha(160));
         head(painter, shown.skins.get(&p.skin).copied(), face, 255);
-        name_tag(painter, &short_name(&p.name), at + vec2(0.0, SIDE / 2.0 + 10.0));
+        name_tag(painter, &format!("{} · y {:.0}", short_name(&p.name), p.at[1].floor()), at + vec2(0.0, SIDE / 2.0 + 10.0));
     }
 }
 

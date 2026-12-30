@@ -93,11 +93,15 @@ pub struct View {
     pub target: [f64; 3],
     pub area: Option<[f64; 4]>,
     pub center: Option<[f64; 3]>,
+    /// How wide and how high their 3D view opens: the tangents of half its
+    /// angles. None from a game's mod that does not tell.
+    #[serde(default)]
+    pub open: Option<[f64; 2]>,
 }
 
 impl From<&crate::game_link::Pov> for View {
     fn from(p: &crate::game_link::Pov) -> View {
-        View { eye: p.eye, target: p.target, area: p.area, center: p.center }
+        View { eye: p.eye, target: p.target, area: p.area, center: p.center, open: p.open }
     }
 }
 
@@ -959,6 +963,74 @@ fn pointer(v: &View) -> Option<[f64; 3]> {
     ((v.target[0] - middle[0]).abs() > 1.5 || (v.target[2] - middle[1]).abs() > 1.5).then_some(v.target)
 }
 
+/// The directions a 3D view sees through its corners (up left, up right,
+/// down right, down left), each one long along the way it looks, and how far
+/// ahead its middle is. The game draws the same (the mod's `Eye`).
+fn sight(v: &View) -> Option<([[f64; 3]; 4], f64)> {
+    let m = v.center?;
+    let d: [f64; 3] = std::array::from_fn(|k| m[k] - v.eye[k]);
+    let length = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if length < 1e-3 {
+        return None;
+    }
+    let a = d.map(|x| x / length);
+    let flat = a[0].hypot(a[2]);
+    let side = if flat > 1e-6 { [-a[2] / flat, 0.0, a[0] / flat] } else { [1.0, 0.0, 0.0] };
+    let up = [side[1] * a[2] - side[2] * a[1], side[2] * a[0] - side[0] * a[2], side[0] * a[1] - side[1] * a[0]];
+    // Untold: Massif's camera, 70 degrees walking (its middle within 2 blocks), else 50, on a 16:9 screen.
+    let [w, h] = v.open.unwrap_or_else(|| {
+        let h = (if length < 2.0 { 35f64 } else { 25.0 }).to_radians().tan();
+        [h * 16.0 / 9.0, h]
+    });
+    Some(([(-w, h), (w, h), (w, -h), (-w, -h)].map(|(x, y)| std::array::from_fn(|k| a[k] + side[k] * x + up[k] * y)), length))
+}
+
+/// The land a 3D view sees, in blocks `(x, z)`: where its corners meet the
+/// height of its middle, no farther than twice as far as that middle; from
+/// the eye on, unless it looks down on land under itself.
+fn footprint(v: &View) -> Option<Vec<[f64; 2]>> {
+    let (rays, length) = sight(v)?;
+    // A walker's middle is a step ahead of their eyes: the ground is under their feet.
+    let drop = (v.eye[1] - v.center?[1]).max(1.6);
+    let most = (length * 2.0).max(48.0);
+    let [ul, ur, dr, dl] = rays.map(|r| {
+        let t = (if r[1] < 0.0 { drop / -r[1] } else { f64::INFINITY }).min(most / r[0].hypot(r[2]).max(1e-9));
+        [v.eye[0] + r[0] * t, v.eye[2] + r[2] * t]
+    });
+    // Ahead: the way the middle of the view's top is from the middle of its bottom.
+    let (top, bottom) = ([rays[0][0] + rays[1][0], rays[0][2] + rays[1][2]], [rays[2][0] + rays[3][0], rays[2][2] + rays[3][2]]);
+    let ahead = bottom[0] * (top[0] - bottom[0]) + bottom[1] * (top[1] - bottom[1]) > 0.0 || rays[0][1] >= 0.0;
+    Some(if ahead { vec![[v.eye[0], v.eye[2]], dl, ul, ur, dr] } else { vec![dl, ul, ur, dr] })
+}
+
+/// Their name, and how high they are: a 2D map's eye stands nowhere.
+fn who(p: &Peer) -> String {
+    match &p.view {
+        Some(v) if v.center.is_some() => format!("{} · y {:.0}", p.name, v.eye[1].floor()),
+        _ => p.name.clone(),
+    }
+}
+
+/// The part of the line from `a` to `b` before the camera, on the screen:
+/// `to_screen` is none behind it.
+fn in_sight(a: [f64; 3], b: [f64; 3], to_screen: impl Fn([f64; 3]) -> Option<egui::Pos2>) -> Option<[egui::Pos2; 2]> {
+    let at = |t: f64| to_screen(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t));
+    let (from, to) = (at(0.0), at(1.0));
+    if let (Some(from), Some(to)) = (from, to) {
+        return Some([from, to]);
+    }
+    let (mut seen, mut hidden) = if from.is_some() { (0.0, 1.0) } else { (1.0, 0.0) };
+    let mut edge = from.or(to)?;
+    for _ in 0..24 {
+        let t = (seen + hidden) / 2.0;
+        match at(t) {
+            Some(p) => (seen, edge) = (t, p),
+            None => hidden = t,
+        }
+    }
+    Some([from.unwrap_or(edge), to.unwrap_or(edge)])
+}
+
 /// Their name on their colour, at `at`.
 fn tag(painter: &egui::Painter, at: egui::Pos2, anchor: egui::Align2, c: egui::Color32, name: &str) {
     use egui::{Color32, FontId, vec2};
@@ -968,11 +1040,11 @@ fn tag(painter: &egui::Painter, at: egui::Pos2, anchor: egui::Align2, c: egui::C
 }
 
 /// Their pointer on the land: an arrow with its tip at `at`, heading as they
-/// look (from their eye's side, `from`), their name behind it.
+/// look (along the line from `from`, their eye's side), their name behind it.
 fn arrow(painter: &egui::Painter, at: egui::Pos2, from: Option<egui::Pos2>, c: egui::Color32, name: &str) {
     use egui::{Color32, Shape, Stroke, vec2};
-    // Seen straight from above, or with no eye on screen: as a mouse pointer leans.
-    let dir = from.map(|f| at - f).filter(|d| d.length() > 4.0).map_or(vec2(-0.5, -0.866), |d| d.normalized());
+    // Seen from end to end, the line is a point: as a mouse pointer leans.
+    let dir = from.map(|f| at - f).filter(|d| d.length() > 0.5).map_or(vec2(-0.5, -0.866), |d| d.normalized());
     let side = vec2(-dir.y, dir.x);
     let back = at - dir * 18.0;
     let (left, right, notch) = (back + side * 9.0, back - side * 9.0, at - dir * 12.0);
@@ -1002,8 +1074,8 @@ fn cursor(painter: &egui::Painter, at: egui::Pos2, c: egui::Color32, name: &str)
 }
 
 /// The others' eye, name and view on the 2D map: the view's outline (the
-/// blocks a 2D map shows), or for a 3D view a wedge from the eye to where
-/// it looks; the eye a sphere in their colour with their name under it.
+/// blocks a 2D map shows), or the land a 3D view sees; the eye a sphere in
+/// their colour with their name under it, and its height for a 3D view.
 pub fn draw_2d(painter: &egui::Painter, peers: &[Peer], to_screen: impl Fn(f64, f64) -> egui::Pos2) {
     use egui::{Align2, Color32, FontId, Stroke};
     for p in peers {
@@ -1014,18 +1086,16 @@ pub fn draw_2d(painter: &egui::Painter, peers: &[Peer], to_screen: impl Fn(f64, 
             let r = egui::Rect::from_two_pos(to_screen(x0, z0), to_screen(x1, z1));
             painter.rect_stroke(r, 0.0, Stroke::new(2.0, c), egui::StrokeKind::Middle);
             painter.rect_filled(r, 0.0, c.gamma_multiply(0.06));
-        } else if let Some(m) = v.center {
-            let to = to_screen(m[0], m[2]);
-            let d = to - eye;
-            let side = egui::vec2(-d.y, d.x) * 0.35;
-            painter.add(egui::Shape::convex_polygon(vec![eye, to + side, to - side], c.gamma_multiply(0.12), Stroke::new(1.5, c)));
+        } else if let Some(land) = footprint(v) {
+            painter.add(egui::Shape::convex_polygon(land.iter().map(|q| to_screen(q[0], q[1])).collect(), c.gamma_multiply(0.12), Stroke::new(1.5, c)));
         }
         painter.line_segment([eye, to_screen(v.target[0], v.target[2])], Stroke::new(1.0, c.gamma_multiply(0.7)));
         sphere(painter, eye, 7.0, c);
-        let galley = painter.layout_no_wrap(p.name.clone(), FontId::proportional(12.0), Color32::WHITE);
+        let name = who(p);
+        let galley = painter.layout_no_wrap(name.clone(), FontId::proportional(12.0), Color32::WHITE);
         let at = eye + egui::vec2(0.0, 11.0);
         painter.rect_filled(Align2::CENTER_TOP.anchor_size(at, galley.size()).expand2(egui::vec2(4.0, 1.0)), 3.0, Color32::from_black_alpha(150));
-        painter.text(at, Align2::CENTER_TOP, &p.name, FontId::proportional(12.0), Color32::WHITE);
+        painter.text(at, Align2::CENTER_TOP, &name, FontId::proportional(12.0), Color32::WHITE);
         if let Some(t) = pointer(v) {
             arrow(painter, to_screen(t[0], t[2]), Some(eye), c, &p.name);
         }
@@ -1039,42 +1109,73 @@ fn sphere(painter: &egui::Painter, at: egui::Pos2, r: f32, c: egui::Color32) {
 }
 
 /// The others in a 3D view: their eye a sphere where their camera is, sized
-/// by its distance, their name over it, a line to what they look at, and
-/// the outline on the land of what their 2D map shows. `to_screen` is none
-/// for a point behind the camera.
-pub fn draw_3d(painter: &egui::Painter, peers: &[Peer], eye: [f64; 3], to_screen: impl Fn([f64; 3]) -> Option<egui::Pos2>) {
+/// by its distance, their name and height over it, a line down to a ring on
+/// the land under it, a line to what they look at, the way their 3D view
+/// opens, or the outline on the land of what their 2D map shows: as the game
+/// draws them (the mod's `Eye`). `ground` is the land's height at `(x, z)`,
+/// `to_screen` none for a point behind the camera.
+pub fn draw_3d(painter: &egui::Painter, peers: &[Peer], eye: [f64; 3], ground: impl Fn(f64, f64) -> Option<f64>, to_screen: impl Fn([f64; 3]) -> Option<egui::Pos2>) {
     use egui::{Align2, Color32, FontId, Stroke};
     for p in peers {
         let c = Color32::from_rgb(p.color[0], p.color[1], p.color[2]);
         let Some(v) = &p.view else { continue };
+        let line = |a, b, wide: f32, strong: f32| {
+            if let Some(ends) = in_sight(a, b, &to_screen) {
+                painter.line_segment(ends, Stroke::new(wide, c.gamma_multiply(strong)));
+            }
+        };
         if let Some([x0, z0, x1, z1]) = v.area {
-            let y = v.target[1];
-            let corners = [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]];
-            for k in 0..4 {
-                if let (Some(a), Some(b)) = (to_screen(corners[k]), to_screen(corners[(k + 1) % 4])) {
-                    painter.line_segment([a, b], Stroke::new(2.0, c));
-                }
-                if let (Some(a), Some(b)) = (to_screen(v.eye), to_screen(corners[k])) {
-                    painter.line_segment([a, b], Stroke::new(1.0, c.gamma_multiply(0.5)));
+            // Laid on the land, off the map as high as last met.
+            const STEPS: usize = 16;
+            let corners = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]];
+            let mut y = v.target[1];
+            let outline: Vec<[f64; 3]> = (0..=4 * STEPS)
+                .map(|k| {
+                    let (a, b, t) = (corners[k / STEPS % 4], corners[(k / STEPS + 1) % 4], (k % STEPS) as f64 / STEPS as f64);
+                    let (x, z) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                    y = ground(x, z).unwrap_or(y);
+                    [x, y, z]
+                })
+                .collect();
+            for (k, ends) in outline.windows(2).enumerate() {
+                line(ends[0], ends[1], 2.0, 1.0);
+                if k % STEPS == 0 {
+                    line(v.eye, ends[0], 1.0, 0.5);
                 }
             }
+        } else if let Some((rays, length)) = sight(v) {
+            let depth = length.clamp(8.0, 48.0);
+            let corners = rays.map(|r| std::array::from_fn(|k| v.eye[k] + r[k] * depth));
+            for k in 0..4 {
+                line(v.eye, corners[k], 1.5, 0.55);
+                line(corners[k], corners[(k + 1) % 4], 1.5, 0.55);
+            }
+            // How high they are over the land.
+            if let Some(y) = ground(v.eye[0], v.eye[2]).filter(|y| *y < v.eye[1]) {
+                line(v.eye, [v.eye[0], y, v.eye[2]], 1.5, 0.5);
+                let ring: Vec<[f64; 3]> = (0..=24)
+                    .map(|k| {
+                        let (s, o) = (k as f64 * std::f64::consts::TAU / 24.0).sin_cos();
+                        let (x, z) = (v.eye[0] + 6.8 * o, v.eye[2] + 6.8 * s);
+                        [x, ground(x, z).unwrap_or(y), z]
+                    })
+                    .collect();
+                ring.windows(2).for_each(|ends| line(ends[0], ends[1], 2.0, 0.9));
+            }
         }
+        line(v.eye, v.target, 1.5, 0.8);
         if let Some((t, at)) = pointer(v).and_then(|t| Some((t, to_screen(t)?))) {
-            // A step from the tip towards their eye gives the heading, even with the eye behind the camera.
-            let from = to_screen(std::array::from_fn(|k| t[k] + (v.eye[k] - t[k]) * 0.05));
-            arrow(painter, at, from, c, &p.name);
+            arrow(painter, at, in_sight(v.eye, t, &to_screen).map(|l| l[0]), c, &p.name);
         }
         let Some(at) = to_screen(v.eye) else { continue };
-        if let Some(t) = to_screen(v.target) {
-            painter.line_segment([at, t], Stroke::new(1.5, c.gamma_multiply(0.8)));
-        }
         let d = (0..3).map(|k| (v.eye[k] - eye[k]).powi(2)).sum::<f64>().sqrt().max(1.0);
         let r = (600.0 / d as f32).clamp(5.0, 40.0);
         sphere(painter, at, r, c);
         let label = at - egui::vec2(0.0, r + 4.0);
-        let galley = painter.layout_no_wrap(p.name.clone(), FontId::proportional(13.0), Color32::WHITE);
+        let name = who(p);
+        let galley = painter.layout_no_wrap(name.clone(), FontId::proportional(13.0), Color32::WHITE);
         painter.rect_filled(Align2::CENTER_BOTTOM.anchor_size(label, galley.size()).expand2(egui::vec2(4.0, 1.0)), 3.0, Color32::from_black_alpha(150));
-        painter.text(label, Align2::CENTER_BOTTOM, &p.name, FontId::proportional(13.0), Color32::WHITE);
+        painter.text(label, Align2::CENTER_BOTTOM, &name, FontId::proportional(13.0), Color32::WHITE);
     }
 }
 
@@ -1103,12 +1204,47 @@ mod tests {
 
     #[test]
     fn the_pointer_shows_only_off_the_middle_of_their_view() {
-        let mut v = View { eye: [0.0; 3], target: [8.0, 64.0, 8.0], area: Some([0.0, 0.0, 16.0, 16.0]), center: None };
+        let mut v = View { eye: [0.0; 3], target: [8.0, 64.0, 8.0], area: Some([0.0, 0.0, 16.0, 16.0]), center: None, open: None };
         assert_eq!(pointer(&v), None);
         v.target = [2.5, 64.0, 8.5];
         assert_eq!(pointer(&v), Some(v.target));
         v.center = Some([2.0, 64.0, 8.0]);
         assert_eq!(pointer(&v), None);
+    }
+
+    /// A 3D view sees the land ahead of it, as wide as it opens, whichever
+    /// way it is turned; from high above, the land under it.
+    #[test]
+    fn the_land_a_3d_view_sees_lies_the_way_it_looks() {
+        let mut v = View { eye: [0.0, 100.0, 0.0], target: [0.0; 3], area: None, center: Some([100.0, 0.0, 0.0]), open: Some([0.5, 0.25]) };
+        let land = footprint(&v).unwrap();
+        assert_eq!((land.len(), land[0]), (5, [0.0, 0.0]), "from the eye on");
+        // Down 45 degrees: the bottom meets the land at 100 × 0.75 / 1.25, the top at 100 × 1.25 / 0.75.
+        assert!((land[1][0] - 60.0).abs() < 1e-6 && (land[2][0] - 166.666).abs() < 0.01, "{land:?}");
+        assert!((land[1][1] + land[4][1]).abs() < 1e-9 && (land[2][1] + land[3][1]).abs() < 1e-9, "as far on both sides");
+        v.center = Some([1.0, 0.0, 0.0]);
+        assert_eq!(footprint(&v).unwrap().len(), 4, "looking down, what is around");
+        // Level, or up: as far as is drawn, no farther.
+        v.center = Some([0.0, 110.0, 50.0]);
+        assert!(footprint(&v).unwrap().iter().all(|q| q[0].hypot(q[1]) < 102.1 && q[1] >= 0.0));
+        // Untold by an older mod: 16:9.
+        v.open = None;
+        assert!(footprint(&v).is_some());
+        let old: View = serde_json::from_str(r#"{"eye":[0,1,2],"target":[0,1,2],"area":null,"center":null}"#).unwrap();
+        assert_eq!(old.open, None);
+    }
+
+    /// A line to a point behind the camera is drawn up to the screen's
+    /// edge, still along itself.
+    #[test]
+    fn a_line_is_cut_where_it_passes_behind_the_camera() {
+        let screen = |p: [f64; 3]| (p[2] > 0.1).then(|| egui::pos2((p[0] / p[2]) as f32, (p[1] / p[2]) as f32));
+        let (a, b) = ([1.0, 1.0, 1.0], [1.0, 1.0, -1.0]);
+        let [from, to] = in_sight(a, b, screen).unwrap();
+        assert_eq!(from, egui::pos2(1.0, 1.0));
+        assert!((to.x - 10.0).abs() < 0.01 && (to.x - to.y).abs() < 1e-4, "{to:?}");
+        assert_eq!(in_sight(b, a, screen).unwrap()[1], from);
+        assert!(in_sight(b, b, screen).is_none());
     }
 
     #[test]
@@ -1219,8 +1355,8 @@ mod tests {
         assert_eq!(height(&world, 300), 64.0);
 
         // Views go round.
-        editor.show(Some(View { eye: [1.0, 2.0, 3.0], target: [0.0; 3], area: None, center: None }), None);
-        host.show(Some(View { eye: [9.0, 9.0, 9.0], target: [0.0; 3], area: Some([0.0, 0.0, 8.0, 8.0]), center: None }), Some([5.0, 6.0]));
+        editor.show(Some(View { eye: [1.0, 2.0, 3.0], target: [0.0; 3], area: None, center: None, open: None }), None);
+        host.show(Some(View { eye: [9.0, 9.0, 9.0], target: [0.0; 3], area: Some([0.0, 0.0, 8.0, 8.0]), center: None, open: None }), Some([5.0, 6.0]));
         wait_for(|| {
             host.poll(&mut world, &mut host_session);
             viewer.take();
@@ -1292,7 +1428,7 @@ mod tests {
         let mut host = Host::start(0, "Test").unwrap();
         host.address = "127.0.0.1".into();
         let mut session = Session::new(&mut world);
-        let looking = |x: f64| Some(View { eye: [x, 90.0, 0.0], target: [0.0; 3], area: None, center: None });
+        let looking = |x: f64| Some(View { eye: [x, 90.0, 0.0], target: [0.0; 3], area: None, center: None, open: None });
         let away = Peer { name: "Zoe".into(), color: [1, 2, 3], view: looking(7.0), graph: None };
         host.show_game(vec![away.clone()]);
         let mut guest = Guest::connect(host.invite(Role::Editor), "Test");

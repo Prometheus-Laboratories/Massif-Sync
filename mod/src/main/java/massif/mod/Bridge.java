@@ -13,9 +13,7 @@ import java.io.UncheckedIOException;
 import java.lang.ProcessBuilder.Redirect;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.stream.Stream;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -93,19 +91,6 @@ public final class Bridge {
 		String name;
 		int color;
 		long time;
-
-		/** A view in sixteenths of a block: the eye, the point looked at, and the 2D map's area (10 numbers) or a 3D view's middle (9); none for Massif closed. */
-		static int[] pack(Link.View v) {
-			if (v == null) return new int[0];
-			double[] more = v.area() != null && v.area().length == 4 ? v.area() : v.center() != null ? v.center() : new double[0];
-			return Stream.of(v.eye(), v.target(), more).flatMapToDouble(Arrays::stream).mapToInt(d -> (int) Math.round(Math.clamp(d, -1e8, 1e8) * 16)).toArray();
-		}
-
-		static Link.View unpack(int[] p) {
-			if (p.length != 6 && p.length != 9 && p.length != 10) return null;
-			double[] d = Arrays.stream(p).mapToDouble(i -> i / 16.0).toArray();
-			return new Link.View(Arrays.copyOfRange(d, 0, 3), Arrays.copyOfRange(d, 3, 6), d.length == 10 ? Arrays.copyOfRange(d, 6, 10) : null, 0, null, d.length == 9 ? Arrays.copyOfRange(d, 6, 9) : null);
-		}
 	}
 
 	/** The other players' Massifs, by player. */
@@ -280,7 +265,7 @@ public final class Bridge {
 				} catch (IllegalArgumentException e) {
 					return;
 				}
-				Link.View v = Seen.unpack(m.getIntArray("view").orElse(new int[0]));
+				Link.View v = Remote.told(m);
 				if (v == null) {
 					seen.remove(who);
 					return;
@@ -653,7 +638,7 @@ public final class Bridge {
 		told = view;
 		toldAt = now;
 		CompoundTag m = Net.op("view");
-		m.putIntArray("view", Seen.pack(view));
+		Remote.tell(m, view);
 		// Massif's pace for what comes back to it.
 		if (view != null && view.limit() != null) {
 			m.putInt("every", view.every());

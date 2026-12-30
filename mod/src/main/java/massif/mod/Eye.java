@@ -85,13 +85,14 @@ final class Eye {
 			Gizmos.arrow(eye.add(ahead.scale(R * 1.05)), look, line, 2);
 			Gizmos.circle(look.add(0, 0.05, 0), 1.5f, GizmoStyle.strokeAndFill(line, 2, 0x40000000 | color));
 		}
-		label(mc, cam, shown, afar);
+		// How high a 3D view's camera is, as Massif writes it; a 2D map's eye stands nowhere.
+		label(mc, cam, shown, afar, middle == null ? name : name + " · y " + (int) Math.floor(eye.y));
 		if (middle != null && !afar) sight(0x90000000 | color);
 		if (view.area() != null && view.area().length == 4) area(mc.level, view.area(), 0x90000000 | color);
 	}
 
 	/** The name, one size on the screen however far, larger under the player's crosshair, a shadow behind it. */
-	private void label(Minecraft mc, Vec3 cam, Vec3 shown, boolean afar) {
+	private void label(Minecraft mc, Vec3 cam, Vec3 shown, boolean afar, String name) {
 		var camera = Compat.camera(mc);
 		Vector3fc f = camera.forwardVector(), u = camera.upVector();
 		Vec3 forward = new Vec3(f.x(), f.y(), f.z()), top = new Vec3(u.x(), u.y(), u.z());
@@ -128,9 +129,9 @@ final class Eye {
 		Vec3 ahead = axis.scale(1 / length), side = ahead.cross(new Vec3(0, 1, 0));
 		side = side.lengthSqr() < 1e-6 ? new Vec3(1, 0, 0) : side.normalize();
 		Vec3 up = side.cross(ahead);
-		// Massif's camera: 70 degrees walking (its middle within 2 blocks), else 50.
-		// shortcut: the view's shape is taken for 16:9; send it from Massif if that misleads.
-		double depth = Math.clamp(length, 8, 48), h = Math.tan(Math.toRadians(length < 2 ? 70 : 50) / 2) * depth, w = h * 16 / 9;
+		// Untold by an older Massif: its camera, 70 degrees walking (its middle within 2 blocks), else 50, on a 16:9 screen.
+		double[] open = view.open();
+		double depth = Math.clamp(length, 8, 48), h = (open != null ? open[1] : Math.tan(Math.toRadians(length < 2 ? 70 : 50) / 2)) * depth, w = open != null ? open[0] * depth : h * 16 / 9;
 		Vec3 mid = eye.add(ahead.scale(depth)), right = side.scale(w), top = up.scale(h);
 		Vec3[] c = {mid.add(right).add(top), mid.subtract(right).add(top), mid.subtract(right).subtract(top), mid.add(right).subtract(top)};
 		for (int k = 0; k < 4; k++) {
