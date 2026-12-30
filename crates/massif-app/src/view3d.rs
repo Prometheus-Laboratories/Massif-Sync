@@ -10798,7 +10798,7 @@ mod tests {
         let camera = in_the_glint([400.0, 63.0, 380.0], 0.3, size[1]);
         let [a, b] = [(400, 380), (347, 451)].map(|origin| {
             let globals = camera.globals(origin, size[0] as f32 / size[1] as f32, 512.0, Sky::GAME, size[1]);
-            renderer.render(&globals, origin, &tiles, -64, Substrate { stone: [128; 3], deepslate: [80; 3], whole: false }, size);
+            renderer.render(&globals, origin, &tiles, -64, Substrate { stone: [128; 3], deepslate: [80; 3], bedrock: [60; 3], bedrock_mat: 0, whole: false }, size);
             renderer.wait();
             renderer.read_image().expect("the image").2
         });
